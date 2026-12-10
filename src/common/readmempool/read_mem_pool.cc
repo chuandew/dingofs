@@ -18,6 +18,9 @@
 
 #include <glog/logging.h>
 
+#include <utility>
+#include <vector>
+
 namespace dingofs {
 
 // Note: ReadBuf::Reset() is defined in read_buf.cc.
@@ -112,6 +115,101 @@ void ReadMemPool::ReleaseExternal(void* p) {
     int order = buddy_->OrderAt(off);  // capture before FreeBuddy mutates tags
     FreeBuddy(off, order);
     OnFreed(OrderBytes(order));
+  }
+}
+
+WaitResult ReadMemPool::TryEnqueueWaiter(double watermark,
+                                         std::shared_ptr<WaiterTicket> ticket,
+                                         size_t max_waiters) {
+  std::lock_guard<std::mutex> lock(waiter_mutex_);
+  if (stopping_) return WaitResult::kStopping;
+  if (ticket->claimed.load() ||
+      (ticket->cancelled &&
+       ticket->cancelled->load(std::memory_order_acquire))) {
+    return WaitResult::kCancelled;
+  }
+
+  // Publish interest before sampling usage. OnFreed publishes capacity before
+  // sampling interest, so one side always observes the other.
+  waiter_count_.fetch_add(1);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (UsageRatio() <= watermark) {
+    waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+    return WaitResult::kProceedNow;
+  }
+  if (waiters_.size() >= max_waiters) {
+    waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+    return WaitResult::kQueueFull;
+  }
+  wake_watermark_.store(std::min(watermark, wake_watermark_.load()));
+  waiters_.push_back({watermark, std::move(ticket)});
+  return WaitResult::kEnqueued;
+}
+
+void ReadMemPool::EraseWaiterLocked(std::deque<Waiter>::iterator it) {
+  const double removed = it->watermark;
+  waiters_.erase(it);
+  waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+  if (waiters_.empty()) {
+    wake_watermark_.store(1.0);
+  } else if (removed == wake_watermark_.load() &&
+             waiters_.front().watermark != removed) {
+    // The usual single configured watermark needs no scan.
+    double lowest = 1.0;
+    for (const auto& w : waiters_) {
+      lowest = std::min(lowest, w.watermark);
+      if (lowest == removed) break;
+    }
+    wake_watermark_.store(lowest);
+  }
+}
+
+void ReadMemPool::MaybeWakeWaiters() {
+  if (AsyncWaiterCount() == 0 || UsageRatio() > wake_watermark_.load()) return;
+  std::vector<std::shared_ptr<WaiterTicket>> ready;
+  {
+    std::lock_guard<std::mutex> lock(waiter_mutex_);
+    while (!waiters_.empty() && UsageRatio() <= wake_watermark_.load()) {
+      auto& ticket = waiters_.front().ticket;
+      if (!ticket->claimed.exchange(true, std::memory_order_acq_rel)) {
+        ready.push_back(std::move(ticket));
+      }
+      EraseWaiterLocked(waiters_.begin());
+    }
+  }
+  for (auto& ticket : ready) ticket->wake_cb(Status::OK());
+}
+
+bool ReadMemPool::CancelWaiter(const std::shared_ptr<WaiterTicket>& ticket,
+                               const Status& status) {
+  {
+    std::lock_guard<std::mutex> lock(waiter_mutex_);
+    auto it = std::find_if(waiters_.begin(), waiters_.end(),
+                           [&](const Waiter& w) { return w.ticket == ticket; });
+    if (it == waiters_.end() ||
+        ticket->claimed.exchange(true, std::memory_order_acq_rel)) {
+      return false;
+    }
+    EraseWaiterLocked(it);
+  }
+  // Removing the lowest watermark may unblock the remaining waiters.
+  MaybeWakeWaiters();
+  ticket->wake_cb(status);
+  return true;
+}
+
+void ReadMemPool::DrainAsyncWaiters(const Status& status) {
+  std::deque<Waiter> drained;
+  {
+    std::lock_guard<std::mutex> lock(waiter_mutex_);
+    stopping_ = true;
+    drained.swap(waiters_);
+    waiter_count_.store(0, std::memory_order_relaxed);
+  }
+  for (auto& w : drained) {
+    if (!w.ticket->claimed.exchange(true, std::memory_order_acq_rel)) {
+      w.ticket->wake_cb(status);
+    }
   }
 }
 

@@ -48,6 +48,9 @@ namespace vfs {
 
 class WriterTable;  // forward decl; full include lives in vfs_hub.cc
 class ReaderRegistry;
+class CompletionLane;
+class BlockingLane;
+class CleanupExecutor;
 
 class VFSHub {
  public:
@@ -58,6 +61,11 @@ class VFSHub {
   virtual Status Start(bool skip_mount) = 0;
 
   virtual Status Stop(bool skip_unmount) = 0;
+
+  virtual CompletionLane* GetCompletionLane() { return nullptr; }
+  virtual BlockingLane* GetBlockingLane() { return nullptr; }
+  virtual CleanupExecutor* GetCleanupExecutor() { return nullptr; }
+  virtual void OnQuiescing() {}
 
   virtual ClientId GetClientId() = 0;
 
@@ -113,6 +121,15 @@ class VFSHubImpl : public VFSHub {
   Status Start(bool skip_mount) override;
 
   Status Stop(bool skip_unmount) override;
+
+  CompletionLane* GetCompletionLane() override {
+    return completion_lane_.get();
+  }
+  BlockingLane* GetBlockingLane() override { return blocking_lane_.get(); }
+  CleanupExecutor* GetCleanupExecutor() override {
+    return cleanup_executor_.get();
+  }
+  void OnQuiescing() override;
 
   ClientId GetClientId() override { return client_id_; }
 
@@ -219,13 +236,8 @@ class VFSHubImpl : public VFSHub {
   }
 
  private:
-  // started_ means "serviceable to FUSE ops" (set when Start completes, cleared
-  // when Stop begins). stopped_ is the teardown-needed gate: it starts true (a
-  // freshly constructed, never-started hub owns nothing to tear down), Start()
-  // arms it (false) before creating any component, and Stop() disarms it (back
-  // to true) exactly once. So the destructor's Stop() tears down a half-started
-  // hub yet is a clean no-op for a never-started or already-stopped one,
-  // without relying on the "no Start() after Stop()" invariant.
+  // Keep getters serviceable through the last callback. A partial Start or
+  // failed backend drain still needs teardown on the next Stop.
   std::atomic_bool started_{false};
   std::atomic_bool stopped_{true};
 
@@ -252,6 +264,9 @@ class VFSHubImpl : public VFSHub {
   // ReaderRegistry and WriterTable must therefore remain alive until
   // HandleManager has been destroyed, including partial-Start/error paths
   // where the normal explicit Stop() sequence may not have completed.
+  std::unique_ptr<CompletionLane> completion_lane_;
+  std::unique_ptr<BlockingLane> blocking_lane_;
+  std::unique_ptr<CleanupExecutor> cleanup_executor_;
   std::unique_ptr<WriterTable> writer_table_;
   std::unique_ptr<ReaderRegistry> reader_registry_;
   std::unique_ptr<HandleManager> handle_manager_;

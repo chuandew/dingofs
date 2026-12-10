@@ -63,6 +63,7 @@ class MetaSystem {
 
   virtual Status Init(bool skip_mount) = 0;
 
+  virtual void StopCompactProcessor() {}
   virtual void Stop(bool skip_unmount) = 0;
 
   virtual bool Dump(ContextSPtr ctx, Json::Value& value) = 0;

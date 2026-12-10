@@ -169,17 +169,22 @@ CompactProcessor::CompactProcessor()
                 FLAGS_vfs_compact_worker_max_pending_num,
                 FLAGS_vfs_compact_worker_use_pthread) {}
 
-bool CompactProcessor::Init() { return executor_.Init(); }
+bool CompactProcessor::Init() {
+  if (!executor_.Init()) return false;
+  state_.store(State::kRunning, std::memory_order_release);
+  return true;
+}
 
 void CompactProcessor::Stop() {
-  is_stopped_.store(true);
-
+  if (state_.exchange(State::kStopped) != State::kRunning) return;
   executor_.Stop();
 }
 
 Status CompactProcessor::LaunchCompact(Ino ino, InodeSPtr inode,
                                        ChunkSPtr& chunk, MDSClient& mds_client,
                                        Compactor& compactor, bool is_async) {
+  if (state_.load() != State::kRunning)
+    return Status::Stop("compact processor stopped");
   auto task =
       CompactChunkTask::New(ino, inode, chunk, mds_client, compactor, *this);
 

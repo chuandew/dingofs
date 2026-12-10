@@ -79,6 +79,7 @@ class MDSMetaSystem : public vfs::MetaSystem {
 
   Status Init(bool skip_mount) override;
 
+  void StopCompactProcessor() override;
   void Stop(bool skip_unmount) override;
 
   bool GetSummary(Json::Value& value) override;

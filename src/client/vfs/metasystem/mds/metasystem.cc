@@ -160,6 +160,8 @@ Status MDSMetaSystem::Init(bool skip_mount) {
   return Status::OK();
 }
 
+void MDSMetaSystem::StopCompactProcessor() { compact_processor_.Stop(); }
+
 void MDSMetaSystem::Stop(bool skip_unmount) {
   LOG(INFO) << fmt::format("[meta.fs] stopping metasystem, skip_unmount({}).",
                            skip_unmount);

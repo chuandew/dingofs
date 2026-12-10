@@ -86,9 +86,8 @@ class WriterTable {
   FileWriter* PeekWriter(uint64_t ino);
 
   // Drop one holder. If it was the last holder, the entry is erased from
-  // the map, Close() is called on the writer (so its self-managed
-  // periodic flush stops re-arming), and finally ReleaseRef() is invoked
-  // (which may delete-this once refs_ reaches 0).
+  // the map. CleanupExecutor takes the final ref and closes the writer,
+  // or the caller closes it inline once cleanup admission has stopped.
   void ReleaseWriter(FileWriter* writer);
 
   // Number of live entries (best-effort, for metrics / tests).

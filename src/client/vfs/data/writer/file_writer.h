@@ -44,7 +44,7 @@ class FileWriter {
 
   Status Open();
 
-  void Close();
+  Status Close();
 
   Status Write(ContextSPtr ctx, const char* buf, uint64_t size, uint64_t offset,
                uint64_t* out_wsize);
@@ -88,6 +88,7 @@ class FileWriter {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   bool closed_{false};
+  bool close_complete_{false};
   int64_t writers_count_{0};
   // Generations are a final-close invariant, not an exact account of what an
   // arbitrary concurrent Flush happened to include. Lifecycle owners must

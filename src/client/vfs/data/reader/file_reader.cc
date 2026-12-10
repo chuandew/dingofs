@@ -223,11 +223,10 @@ void FileReader::SchedulePeriodicShrink() {
   }
 
   AcquireRef();
+  std::shared_ptr<FileReader> guard(this,
+                                    [](FileReader* p) { p->ReleaseRef(); });
   vfs_hub_->GetReadCleanupExecutor()->Schedule(
-      [this] {
-        RunPeriodicShrink();
-        ReleaseRef();
-      },
+      [guard = std::move(guard)] { guard->RunPeriodicShrink(); },
       FLAGS_vfs_periodic_flush_interval_ms);
 }
 

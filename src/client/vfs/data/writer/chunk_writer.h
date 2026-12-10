@@ -72,7 +72,7 @@ class ChunkWriter {
 
   ~ChunkWriter();
 
-  void Stop();
+  Status Stop();
 
   // chunk_offset is the offset in the chunk, not in the file.
   Status Write(ContextSPtr ctx, const char* buf, int32_t size,
@@ -137,7 +137,7 @@ class ChunkWriter {
 
   Status CommitSlices(ContextSPtr ctx, const std::vector<Slice>& slices);
 
-  void DoSyncFlush();
+  Status DoSyncFlush();
 
   void DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id);
   void FlushTaskDone(FlushTask* flush_task, Status s);

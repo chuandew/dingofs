@@ -84,6 +84,15 @@ DEFINE_validator(vfs_tiny_file_max_size, brpc::PassValidate);
 DEFINE_int32(vfs_flush_thread, 4, "number of background flush threads");
 DEFINE_validator(vfs_flush_thread, brpc::PassValidate);
 
+DEFINE_int32(vfs_completion_lane_shards, 16,
+             "number of ino-sharded completion lane workers");
+DEFINE_int32(vfs_blocking_lane_threads, 64,
+             "number of blocking lane threads for sync RPCs");
+DEFINE_int32(vfs_blocking_lane_max_pending, 4096,
+             "max queued IO-producer tasks in blocking lane");
+DEFINE_int32(vfs_cleanup_executor_threads, 4,
+             "number of writer cleanup executor threads");
+
 DEFINE_int32(vfs_read_executor_thread, 16, "number of read executor threads");
 DEFINE_validator(vfs_read_executor_thread, brpc::PassValidate);
 

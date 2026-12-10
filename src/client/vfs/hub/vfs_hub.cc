@@ -25,6 +25,9 @@
 #include "cache/infiniband/memory.h"
 #include "client/vfs/blockstore/block_store_impl.h"
 #include "client/vfs/blockstore/fake_block_store.h"
+#include "client/vfs/common/blocking_lane.h"
+#include "client/vfs/common/cleanup_executor.h"
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/compaction/compactor_impl.h"
 #include "client/vfs/components/prefetch_manager.h"
@@ -100,7 +103,8 @@ VFSHubImpl::~VFSHubImpl() {
   // never touches a peer's mount). A successful handover already ran an
   // explicit Stop(/*skip_unmount=*/true), so this is a no-op there and does not
   // override it.
-  Stop(/*skip_unmount=*/false);
+  Status status = Stop(/*skip_unmount=*/false);
+  CHECK(stopped_.load()) << "Undrained block backend: " << status.ToString();
 
   if (handle_manager_ != nullptr) {
     handle_manager_.reset();
@@ -256,6 +260,17 @@ Status VFSHubImpl::Start(bool skip_mount) {
                                                           blockaccess_options_);
     DINGOFS_RETURN_NOT_OK(block_accesser_->Init());
   }
+
+  completion_lane_ =
+      std::make_unique<CompletionLane>(FLAGS_vfs_completion_lane_shards);
+  blocking_lane_ = std::make_unique<BlockingLane>(
+      FLAGS_vfs_blocking_lane_threads,
+      std::max(0, FLAGS_vfs_blocking_lane_max_pending));
+  cleanup_executor_ =
+      std::make_unique<CleanupExecutor>(FLAGS_vfs_cleanup_executor_threads);
+  completion_lane_->Start();
+  blocking_lane_->Start();
+  cleanup_executor_->Start();
 
   // writer table — must start before handle_manager since NewHandle calls
   // GetWriterTable()->AcquireWriter for writable opens.
@@ -415,129 +430,74 @@ Status VFSHubImpl::Start(bool skip_mount) {
 }
 
 // NOTE: the stop sequence is important, please do not change it lightly.
+void VFSHubImpl::OnQuiescing() {
+  if (read_mem_pool_) read_mem_pool_->DrainAsyncWaiters();
+}
+
 Status VFSHubImpl::Stop(bool skip_unmount) {
-  // Teardown-once gate. The first caller runs the full quiescence; later
-  // callers (the destructor after a normal Stop, or a second handover Stop)
-  // no-op. Gated on stopped_ rather than started_ so a half-started hub (e.g.
-  // Start failed after components came up because the brpc dummy server could
-  // not bind) still tears its live components down instead of leaking them into
-  // a destructor that would hang (~BatchProcessor destroying an in-use
-  // condition variable). NOTE: assumes Stop() calls are sequential (they are on
-  // the teardown path); concurrent Stop() would need a wait-for-completion
-  // guard, not exchange.
-  if (stopped_.exchange(true)) {
-    return Status::OK();
-  }
+  // Lifecycle calls are sequential. Keep teardown armed on a backend error
+  // so a later Stop (including the destructor) can finish draining it.
+  if (stopped_.load()) return Status::OK();
 
   LOG(INFO) << fmt::format("[vfs.hub] stopping vfs hub, skip_unmount({}).",
                            skip_unmount);
 
-  if (uid_gid_mapper_ != nullptr) {
-    uid_gid_mapper_->StopWatching();
-  }
+  if (uid_gid_mapper_) uid_gid_mapper_->StopWatching();
+  if (meta_wrapper_) meta_wrapper_->StopCompactProcessor();
+  if (compactor_) compactor_->Stop();
 
-  if (compactor_ != nullptr) {
-    compactor_->Stop();
+  Status status;
+  if (handle_manager_) status = handle_manager_->Stop();
+  if (skip_unmount && !status.ok()) {
+    LOG(FATAL) << "Handover writer flush failed: " << status.ToString();
   }
-
-  Status handle_stop_status;
-  if (handle_manager_ != nullptr) {
-    handle_stop_status = handle_manager_->Stop();
-  }
-
-  // A handover must never publish state after dirty data failed to flush. The
-  // old process is already quiesced at this point, so treat this as an
-  // unrecoverable handover failure rather than letting VFSWrapper dump state.
-  if (skip_unmount && !handle_stop_status.ok()) {
-    LOG(FATAL) << fmt::format("Handover writer flush failed: {}",
-                              handle_stop_status.ToString());
-  }
-
-  // HandleManager::Stop has already flushed all writers before releasing its
-  // detached resources. Stop new writer acquires before tearing down
-  // executors/meta/block-store.
-  if (writer_table_ != nullptr) {
-    writer_table_->Stop();
-  }
-
-  if (read_executor_ != nullptr) {
-    read_executor_->Stop();
-  }
-
-  // Writer-side background tasks may call meta_system/block_store or enqueue
-  // flush work, so drain them while those dependencies are still alive.
-  if (write_background_executor_ != nullptr) {
-    write_background_executor_->Stop();
-  }
-
-  // DoFlush is the last writer-side producer of BlockStore uploads. Drain it
-  // before shutting BlockStore down. Upload completion no longer schedules
-  // work back to FlushExecutor, so this dependency is one-way.
-  if (flush_executor_ != nullptr) {
-    flush_executor_->Stop();
-  }
-
-  if (warmup_manager_ != nullptr) {
-    // VFSWrapper has already rejected new public operations and drained all
-    // existing operations before VFSHub::Stop, so no Open trigger can race
-    // with this detach.
-    if (meta_wrapper_ != nullptr) {
-      meta_wrapper_->SetWarmupManager(nullptr);
+  if (writer_table_) writer_table_->Stop();
+  if (cleanup_executor_) {
+    Status close_status = cleanup_executor_->DrainAndStopIoPhase();
+    if (skip_unmount && !close_status.ok()) {
+      LOG(FATAL) << "Handover writer close failed: " << close_status.ToString();
     }
-    CHECK(warmup_manager_->Stop().ok());
+    if (status.ok()) status = std::move(close_status);
   }
 
-  if (prefetch_manager_ != nullptr) {
-    prefetch_manager_->Stop();
+  if (read_executor_) read_executor_->Stop();
+  if (write_background_executor_) write_background_executor_->Stop();
+  if (flush_executor_) flush_executor_->Stop();
+  if (blocking_lane_) blocking_lane_->DrainIoProducers();
+
+  if (meta_wrapper_) meta_wrapper_->SetWarmupManager(nullptr);
+  if (warmup_manager_) CHECK(warmup_manager_->Stop().ok());
+  if (prefetch_manager_) prefetch_manager_->Stop();
+  OnQuiescing();
+
+  // Keep the accesser and completion workers alive until every accepted I/O
+  // has delivered its callback, including on a failed cache drain.
+  if (block_store_) {
+    Status bs_status = block_store_->Shutdown();
+    if (!bs_status.ok()) {
+      LOG_IF(FATAL, skip_unmount)
+          << "Handover block store shutdown failed: " << bs_status.ToString();
+      return bs_status;
+    }
+  }
+  if (block_accesser_) {
+    DINGOFS_RETURN_NOT_OK(block_accesser_->Destroy());
   }
 
-  // Block cache read/prefetch completions run in cache-owned bthreads and may
-  // schedule read cleanup work. Keep read_cleanup_executor_ alive until
-  // block_store_->Shutdown() has joined those bthreads.
-  if (block_store_ != nullptr) {
-    block_store_->Shutdown();
-  }
+  if (completion_lane_) completion_lane_->Stop();
+  if (cb_executor_) cb_executor_->Stop();
+  if (blocking_lane_) blocking_lane_->Stop();
+  if (cleanup_executor_) cleanup_executor_->Stop();
+  if (read_cleanup_executor_) read_cleanup_executor_->Stop();
+  if (meta_wrapper_) meta_wrapper_->Stop(skip_unmount);
+  if (trace_manager_ && FLAGS_enable_trace) trace_manager_->Stop();
+  if (logclean_manager_) logclean_manager_->Stop();
 
-  // BlockStore::Shutdown has invoked every accepted upload callback. Drain
-  // CBExecutor while MetaSystem is still available to completion callbacks.
-  if (cb_executor_ != nullptr) {
-    cb_executor_->Stop();
-  }
-
-  // read_cleanup_executor_ is the consumer of read completions (it erases
-  // finished read requests); stop it only after block_store_ has joined every
-  // read bthread, otherwise a straggler completion submits to a dead executor.
-  if (read_cleanup_executor_ != nullptr) {
-    read_cleanup_executor_->Stop();
-  }
-
-  // meta_wrapper_ can stop after block_store_: the metasystem flushes to MDS
-  // via RPC and never pushes data through block_store_, and its only background
-  // producer (write_background_executor_'s slice_id pre-allocation) was already
-  // drained above. Block-store completions are drained by CBExecutor above.
-  if (meta_wrapper_ != nullptr) {
-    meta_wrapper_->Stop(skip_unmount);
-  }
-
-  if (trace_manager_ != nullptr) {
-    if (FLAGS_enable_trace) trace_manager_->Stop();
-  }
-
-  if (logclean_manager_ != nullptr) {
-    logclean_manager_->Stop();
-  }
-
+  started_.store(false, std::memory_order_relaxed);
+  stopped_.store(true);
   LOG(INFO) << fmt::format("[vfs.hub] stopped vfs hub, skip_unmount({}).",
                            skip_unmount);
-
-  // Mark not-serving only after every component is stopped. GetFsInfo() /
-  // GetBlockAccesserOptions() CHECK(started_), and a draining background task
-  // (e.g. an in-flight compaction the compactor is joining) may still call them
-  // while the components are being torn down. Clearing started_ at the top of
-  // Stop() would CHECK-fail (SIGABRT) such a late caller mid-teardown.
-  started_.store(false, std::memory_order_relaxed);
-
-  return handle_stop_status;
+  return status;
 }
 
 }  // namespace vfs

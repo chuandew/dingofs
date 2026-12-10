@@ -56,9 +56,9 @@ ChunkWriter::~ChunkWriter() {
   slices_.clear();
 }
 
-void ChunkWriter::Stop() {
+Status ChunkWriter::Stop() {
   if (stopped_.load(std::memory_order_relaxed)) {
-    return;
+    return GetErrorStatus();
   }
 
   int64_t writers_count = WritersCount();
@@ -70,7 +70,7 @@ void ChunkWriter::Stop() {
     writers_count = WritersCount();
   }
 
-  DoSyncFlush();
+  Status status = DoSyncFlush();
 
   int64_t flush_tasks_count = FlushTasksCount();
   while (flush_tasks_count > 0) {
@@ -83,6 +83,7 @@ void ChunkWriter::Stop() {
   }
 
   stopped_.store(true, std::memory_order_relaxed);
+  return status.ok() ? GetErrorStatus() : status;
 }
 
 Status ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
@@ -540,7 +541,7 @@ void ChunkWriter::DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id) {
   VLOG(4) << fmt::format("End FlushAsync chunk_flush_id: {}", chunk_flush_id);
 }
 
-void ChunkWriter::DoSyncFlush() {
+Status ChunkWriter::DoSyncFlush() {
   uint64_t chunk_flush_id =
       chunk_flush_id_gen.fetch_add(1, std::memory_order_relaxed);
   Status s;
@@ -552,6 +553,7 @@ void ChunkWriter::DoSyncFlush() {
         "{} DoSyncFlush failed, chunk_flush_id: {}, status: {}", UUID(),
         chunk_flush_id, s.ToString());
   }
+  return s;
 }
 
 void ChunkWriter::FlushAsync(StatusCallback cb) {

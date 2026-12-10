@@ -738,7 +738,7 @@ Status MemoryMetaSystem::GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
     return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
   }
 
-  LOG(INFO) << fmt::format("ino: {}", inode.ShortDebugString());
+  VLOG(9) << fmt::format("ino: {}", inode.ShortDebugString());
 
   *attr = ToAttr(inode);
 

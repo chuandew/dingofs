@@ -78,6 +78,10 @@ DECLARE_uint32(vfs_meta_inode_attr_ttl_s);
 DECLARE_uint64(vfs_tiny_file_max_size);
 
 // vfs read
+DECLARE_int32(vfs_completion_lane_shards);
+DECLARE_int32(vfs_blocking_lane_threads);
+DECLARE_int32(vfs_blocking_lane_max_pending);
+DECLARE_int32(vfs_cleanup_executor_threads);
 DECLARE_int32(vfs_read_executor_thread);
 DECLARE_int32(vfs_read_max_retry_block_not_found);
 DECLARE_int64(vfs_read_buffer_total_mb);

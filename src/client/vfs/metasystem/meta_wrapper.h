@@ -63,6 +63,8 @@ class MetaWrapper {
     return s;
   }
 
+  void StopCompactProcessor();
+
   // Idempotent: shields the underlying (unbounded) FlushAllFile and the batch
   // processor join from any repeated Stop().
   void Stop(bool skip_unmount) {

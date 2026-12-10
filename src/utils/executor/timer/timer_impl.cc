@@ -49,6 +49,7 @@ bool TimerImpl::Start() {
 }
 
 bool TimerImpl::Stop() {
+  decltype(heap_) dropped;
   {
     std::lock_guard<std::mutex> lk(mutex_);
     if (!running_) {
@@ -56,10 +57,7 @@ bool TimerImpl::Stop() {
     }
 
     running_ = false;
-    while (!heap_.empty()) {
-      // TODO: add debug log
-      heap_.pop();
-    }
+    dropped.swap(heap_);
 
     cv_.notify_all();
   }

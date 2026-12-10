@@ -22,7 +22,9 @@
 #include <utility>
 #include <vector>
 
+#include "client/vfs/common/cleanup_executor.h"
 #include "client/vfs/data/writer/file_writer.h"
+#include "client/vfs/hub/vfs_hub.h"
 
 namespace dingofs {
 namespace client {
@@ -138,9 +140,11 @@ void WriterTable::ReleaseWriter(FileWriter* writer) {
 
   uint64_t ino = writer->Ino();
   bool need_close = false;
+  bool is_stopped;
   {
     auto& shard = ShardFor(ino);
     std::lock_guard<std::mutex> lock(shard.mutex);
+    is_stopped = shard.stopped;
     auto it = shard.writers.find(ino);
     if (it == shard.writers.end()) {
       // Defensive: shouldn't happen if Acquire/Release are balanced. Still
@@ -158,15 +162,22 @@ void WriterTable::ReleaseWriter(FileWriter* writer) {
     }
   }
 
-  // Close + ReleaseRef are intentionally outside the table mutex:
-  //   - Close drains any inflight flush task; if held under mutex_ it
-  //     would block all other Acquire/Release.
-  //   - ReleaseRef may transitively call delete-this; doing it outside
-  //     also keeps the table mutex's critical section short.
-  if (need_close) {
-    writer->Close();  // flips closed_ so SchedulePeriodicFlush stops arming
+  if (!need_close) {
+    writer->ReleaseRef();
+    return;
   }
-  writer->ReleaseRef();  // may delete-this once refs_ reaches 0
+
+  auto close = [writer] {
+    Status status = writer->Close();
+    writer->ReleaseRef();
+    return status;
+  };
+  auto* cleanup =
+      !is_stopped && vfs_hub_ ? vfs_hub_->GetCleanupExecutor() : nullptr;
+  if (cleanup && !cleanup->IsOnCleanupExecutor() && cleanup->PostClose(close)) {
+    return;
+  }
+  close();
 }
 
 }  // namespace vfs
