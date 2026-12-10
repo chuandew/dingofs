@@ -148,6 +148,7 @@ class MDSMetaSystem : public vfs::MetaSystem {
                  Attr* attr) override;
   Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) override;
 
+  bool TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) override;
   Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) override;
   bool IsInodeInTrash(ContextSPtr ctx, Ino ino) override;
   Status SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& attr,

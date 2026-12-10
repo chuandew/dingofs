@@ -105,6 +105,20 @@ DEFINE_validator(vfs_read_max_retry_block_not_found, brpc::PassValidate);
 
 DEFINE_int64(vfs_read_buffer_total_mb, 8192, "total read buffer size in MB");
 
+DEFINE_bool(fuse_use_single_thread, false, "use single thread for libfuse");
+DEFINE_validator(fuse_use_single_thread, brpc::PassValidate);
+
+DEFINE_bool(vfs_fuse_async_read, false,
+            "enable async libfuse reply for FuseOpRead");
+DEFINE_bool(vfs_read_waiter_v2, true,
+            "enable C++17 non-blocking ReadMemPool async backpressure and "
+            "immutable read slots");
+DEFINE_uint32(vfs_read_mempool_max_waiters, 1024,
+              "max queued async waiters when read mempool is above watermark");
+DEFINE_uint32(
+    vfs_read_mempool_wait_timeout_ms, 2000,
+    "absolute deadline in ms for read mempool async backpressure wait");
+
 DEFINE_double(vfs_read_mempool_readahead_watermark, 0.80,
               "read mempool usage ratio above which readahead is suppressed "
               "and idle readahead buffers are eagerly reclaimed");

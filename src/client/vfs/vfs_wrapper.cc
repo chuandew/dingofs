@@ -301,7 +301,8 @@ VFSWrapper::OperationLease::~OperationLease() {
 std::optional<VFSWrapper::OperationLease> VFSWrapper::TryAcquireOperation() {
   {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (lifecycle_state_ != LifecycleState::kRunning) {
+    if (lifecycle_state_ != LifecycleState::kRunning ||
+        handover_admit_paused_) {
       g_rejected_public_operations << 1;
       return std::nullopt;
     }
@@ -320,7 +321,8 @@ void VFSWrapper::ReleaseOperation() {
   CHECK_GT(active_public_operations_, 0);
   --active_public_operations_;
   if (active_public_operations_ == 0 &&
-      lifecycle_state_ == LifecycleState::kQuiescing) {
+      (lifecycle_state_ == LifecycleState::kQuiescing ||
+       handover_drain_waiters_ > 0)) {
     lifecycle_cv_.notify_all();
   }
 }
@@ -457,6 +459,38 @@ Status VFSWrapper::Start(const DingofsConfig& config, int upgrade_from_pid) {
   return Status::OK();
 }
 
+Status VFSWrapper::WaitHandoverDrain(
+    std::chrono::steady_clock::time_point deadline) {
+  std::unique_lock<std::mutex> lock(lifecycle_mutex_);
+  auto stopping = [&] {
+    return lifecycle_state_ != LifecycleState::kRunning ||
+           handover_drain_cancelled_;
+  };
+  if (stopping()) return Status::Stop("not running");
+  handover_admit_paused_ = true;
+  ++handover_drain_waiters_;
+  lifecycle_cv_.wait_until(lock, deadline, [&] {
+    return stopping() || active_public_operations_ == 0;
+  });
+  --handover_drain_waiters_;
+  if (!stopping() && active_public_operations_ == 0) return Status::OK();
+  handover_admit_paused_ = false;
+  return stopping() ? Status::Stop("not running")
+                    : Status::Timeout("handover drain timed out");
+}
+
+void VFSWrapper::ResumeHandoverAdmit() {
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+  handover_admit_paused_ = false;
+}
+
+void VFSWrapper::CancelHandoverDrain() {
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+  handover_drain_cancelled_ = true;
+  handover_admit_paused_ = false;
+  lifecycle_cv_.notify_all();
+}
+
 Status VFSWrapper::Stop(bool handover) {
   {
     std::unique_lock<std::mutex> lock(lifecycle_mutex_);
@@ -492,6 +526,10 @@ Status VFSWrapper::Stop(bool handover) {
     CHECK(lifecycle_state_ == LifecycleState::kRunning);
     lifecycle_state_ = LifecycleState::kQuiescing;
     stop_handover_ = handover;
+    lifecycle_cv_.notify_all();
+    lock.unlock();
+    vfs_->OnQuiescing();
+    lock.lock();
     while (active_public_operations_ != 0) {
       if (lifecycle_cv_.wait_for(lock, std::chrono::seconds(30)) ==
           std::cv_status::timeout) {
@@ -1012,6 +1050,81 @@ Status VFSWrapper::Create(const Context& ctx, Ino parent,
   if (!s.ok()) op_metric.FailOp();
 
   return s;
+}
+
+struct VFSWrapper::AsyncOpToken::State {
+  Context ctx;
+  Ino ino;
+  uint64_t size, offset, fh;
+  SpanScopeSPtr span;
+  bool record_metric;
+  Status status;
+  uint64_t bytes{0};
+  ClientOpMetricGuard op;
+  VFSRWMetricGuard rw;
+
+  State(const Context& ctx, Ino ino, uint64_t size, uint64_t offset,
+        uint64_t fh, SpanScopeSPtr span,
+        metrics::client::ClientOpMetric* metric)
+      : ctx(ctx),
+        ino(ino),
+        size(size),
+        offset(offset),
+        fh(fh),
+        span(std::move(span)),
+        record_metric(!IsInternalIno(ino)),
+        op({&metric->opRead, &metric->opAll}, record_metric),
+        rw(&status, &g_rw_metric.read, &bytes, record_metric) {}
+};
+
+VFSWrapper::AsyncOpToken::AsyncOpToken() = default;
+VFSWrapper::AsyncOpToken::AsyncOpToken(AsyncOpToken&&) noexcept = default;
+VFSWrapper::AsyncOpToken::~AsyncOpToken() = default;
+
+void VFSWrapper::AsyncOpToken::Finish(const Status& s, uint64_t bytes,
+                                      int reply_rc) {
+  auto state = std::move(state_);
+  if (!state) return;
+  auto& st = *state;
+  st.status =
+      s.ok() && reply_rc != 0 ? Status::IoError("FUSE reply failed") : s;
+  st.bytes = bytes;
+  if (!st.status.ok()) st.op.FailOp();
+  SpanScope::SetStatus(st.span, st.status);
+  SpanScope::End(st.span);
+  auto elapsed = butil::cpuwide_time_us() - st.op.start_;
+  if (st.record_metric && FLAGS_vfs_access_logging &&
+      elapsed >= FLAGS_vfs_access_log_threshold_us && logger) {
+    logger->info("[{}] read ({},{},{}): {} ({}) [fh:{} reply:{}] <{:.6f}>",
+                 st.ctx.ToShortString(), st.ino, st.size, st.offset,
+                 s.ToString(), bytes, st.fh, reply_rc, elapsed / 1e6);
+  }
+}
+
+void VFSWrapper::ReadAsync(
+    const Context& ctx, Ino ino, DataBuffer* buffer, uint64_t size,
+    uint64_t offset, uint64_t fh, std::atomic<bool>* cancelled,
+    std::function<void(Status, uint64_t, AsyncOpToken)> cb,
+    vfs::RegisterReadInterrupt on_wait) {
+  auto lease = TryAcquireOperation();
+  if (!lease) return cb(Status::Stop("vfs not running"), 0, {});
+  struct PendingReply {
+    std::atomic<bool> delivered{false};
+    AsyncOpToken token;
+  };
+  auto pending = std::make_shared<PendingReply>();
+  auto& token = pending->token;
+  auto span = vfs_->GetTraceManager()->StartSpan("VFSWrapper::ReadAsync");
+  token.lease_.emplace(std::move(*lease));
+  token.state_ = std::make_unique<AsyncOpToken::State>(
+      ctx, ino, size, offset, fh, span, client_op_metric_.get());
+  vfs_->ReadAsync(
+      SpanScope::GetContext(span), ino, buffer, size, offset, fh, cancelled,
+      [pending, cb = std::move(cb)](Status s, uint64_t bytes) {
+        if (!pending->delivered.exchange(true))
+          cb(std::move(s), bytes, std::move(pending->token));
+      },
+      std::move(on_wait));
 }
 
 Status VFSWrapper::Read(const Context& ctx, Ino ino, DataBuffer* data_buffer,

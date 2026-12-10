@@ -26,9 +26,12 @@ class ReaderRegistryTest : public test::VFSTestBase {
 
   void ReadAtEof(FileReader* reader) {
     DataBuffer out;
-    uint64_t n = 1;
-    EXPECT_TRUE(reader->Read(ctx_, &out, 1, 0, &n).ok());
-    EXPECT_EQ(0u, n);
+    std::promise<Status> result;
+    reader->ReadAsync(ctx_, &out, 1, 0, nullptr, [&](Status s, uint64_t n) {
+      EXPECT_EQ(0u, n);
+      result.set_value(s);
+    });
+    EXPECT_TRUE(result.get_future().get().ok());
   }
 
   uint64_t Epoch(FileReader* reader) {

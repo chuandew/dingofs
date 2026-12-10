@@ -45,6 +45,18 @@ class VFSImpl : public VFS {
 
   Status Start(bool skip_mount) override;
 
+  void OnQuiescing() override;
+  bool SupportsCheckpoint() const override;
+  void ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                 uint64_t size, uint64_t offset, uint64_t fh,
+                 std::atomic<bool>* cancelled, ReadCallback cb) override {
+    ReadAsync(ctx, ino, data_buffer, size, offset, fh, cancelled, std::move(cb),
+              {});
+  }
+  void ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                 uint64_t size, uint64_t offset, uint64_t fh,
+                 std::atomic<bool>* cancelled, ReadCallback cb,
+                 RegisterReadInterrupt on_wait) override;
   Status Stop(bool skip_unmount) override;
 
   bool Dump(ContextSPtr ctx, Json::Value& value) override;

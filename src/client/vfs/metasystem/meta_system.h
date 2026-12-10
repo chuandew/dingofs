@@ -164,6 +164,8 @@ class MetaSystem {
 
   virtual Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) = 0;
 
+  virtual bool SupportsCheckpoint() const { return true; }
+  virtual bool TryGetAttrLocal(ContextSPtr, Ino, Attr*) { return false; }
   virtual Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) = 0;
 
   // True iff `ino` is fully in trash, i.e. ALL of its parents are trash

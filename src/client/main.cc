@@ -268,10 +268,16 @@ int main(int argc, char* argv[]) {
   auto graceful_signal_thread = StartGracefulSignalThread(
       graceful_signal_set, &graceful_signal_thread_stopped);
 
-  auto defer_signal_thread = dingofs::MakeScopedCleanup([&]() {
+  auto defer_quiesce = dingofs::MakeScopedCleanup([&]() {
+    auto* arbiter = fuse_server->GetExitArbiter();
+    if (arbiter->TryClaimNormalExit() && fs_context.vfs) {
+      fs_context.vfs->CancelHandoverDrain();
+    }
     graceful_signal_thread_stopped.store(true);
     pthread_kill(graceful_signal_thread.native_handle(), SIGHUP);
-    if (graceful_signal_thread.joinable()) graceful_signal_thread.join();
+    graceful_signal_thread.join();
+    fuse_server->StopHandoverThreads();
+    if (fs_context.vfs) fs_context.vfs->Stop(arbiter->IsHandoverCommitted());
   });
 
   if (fuse_server->Serve() == 1) return EXIT_FAILURE;

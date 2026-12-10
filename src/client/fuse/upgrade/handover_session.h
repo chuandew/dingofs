@@ -38,6 +38,7 @@ class HandoverSession {
   // non-zero on timeout/error.
   virtual int WaitDrained(uint32_t timeout_ms) = 0;
   // Exit the session loop (fuse_session_exit).
+  virtual bool IsExited() const { return false; }
   virtual void Exit() = 0;
 };
 

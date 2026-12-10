@@ -256,6 +256,8 @@ class MemoryMetaSystem : public vfs::MetaSystem {
                  Attr* att) override;
   Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) override;
 
+  bool SupportsCheckpoint() const override { return false; }
+  bool TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) override;
   Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) override;
   Status SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& in_attr,
                  Attr* out_attr) override;

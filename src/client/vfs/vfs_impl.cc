@@ -172,6 +172,12 @@ Status VFSImpl::ResolveMountRoot() {
   return Status::OK();
 }
 
+void VFSImpl::OnQuiescing() { vfs_hub_->OnQuiescing(); }
+
+bool VFSImpl::SupportsCheckpoint() const {
+  return meta_system_->SupportsCheckpoint();
+}
+
 Status VFSImpl::Stop(bool skip_unmount) {
   DINGOFS_RETURN_NOT_OK(StopBrpcServer());
   return vfs_hub_->Stop(skip_unmount);
@@ -653,8 +659,9 @@ Status VFSImpl::Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
     size_t read_size =
         std::min(size, file_size > offset ? file_size - offset : 0);
     if (read_size > 0) {
-      data_buffer->RawIOBuffer()->AppendUserData(
-          handle->file_buffer.data.get() + offset, read_size, [](void*) {});
+      // The caller can keep its snapshot beyond RELEASE or client shutdown.
+      data_buffer->RawIOBuffer()->IOBuf().append(
+          handle->file_buffer.data.get() + offset, read_size);
     }
     *out_rsize = read_size;
 
@@ -690,6 +697,35 @@ Status VFSImpl::Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
   SpanScope::SetStatus(span, s);
 
   return s;
+}
+
+void VFSImpl::ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                        uint64_t size, uint64_t offset, uint64_t fh,
+                        std::atomic<bool>* cancelled, ReadCallback cb,
+                        RegisterReadInterrupt on_wait) {
+  if (ino == kStatsIno) {
+    uint64_t bytes = 0;
+    auto s = Read(ctx, ino, data_buffer, size, offset, fh, &bytes);
+    return cb(s, bytes);
+  }
+  auto handle = handle_manager_->FindHandlerGuard(fh);
+  if (!handle || handle->ino != ino)
+    return cb(Status::BadFd("bad read handle"), 0);
+  auto s = ValidateFileRange(vfs_hub_->GetFsInfo().chunk_size, offset, size);
+  if (!s.ok()) return cb(s, 0);
+  auto* reader = handle->resources.reader;
+  if (!reader) return cb(Status::BadFd("missing reader"), 0);
+
+  auto done = [guard = std::make_shared<HandleGuard>(std::move(handle)),
+               cb = std::move(cb)](Status s, uint64_t bytes) mutable {
+    *guard = HandleGuard();
+    cb(std::move(s), bytes);
+  };
+  handle_manager_->FlushByInoAsync(ino, [=](Status s) mutable {
+    if (!s.ok()) return done(s, 0);
+    reader->ReadAsync(ctx, data_buffer, size, offset, cancelled,
+                      std::move(done), on_wait);
+  });
 }
 
 Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,

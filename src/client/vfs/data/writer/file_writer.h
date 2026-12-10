@@ -49,6 +49,14 @@ class FileWriter {
   Status Write(ContextSPtr ctx, const char* buf, uint64_t size, uint64_t offset,
                uint64_t* out_wsize);
 
+  bool TryFastCleanCheck() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !closed_ && writers_count_ == 0 &&
+           write_generation_ == flushed_generation_ &&
+           inflight_flush_tasks_.empty() && GetStatus().ok();
+  }
+
+  void AsyncFlush(StatusCallback cb);
   Status Flush();
 
   void AcquireRef();
@@ -65,8 +73,6 @@ class FileWriter {
 
  private:
   int32_t GetChunkSize() const;
-
-  void AsyncFlush(StatusCallback cb);
 
   void SchedulePeriodicFlush();
   void RunPeriodicFlush();

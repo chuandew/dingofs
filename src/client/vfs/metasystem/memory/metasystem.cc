@@ -732,6 +732,13 @@ Status MemoryMetaSystem::ReadLink(ContextSPtr ctx, Ino ino, std::string* link) {
   return Status::OK();
 }
 
+bool MemoryMetaSystem::TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) {
+  PBInode inode;
+  if (!GetInode(ino, inode)) return false;
+  *attr = ToAttr(inode);
+  return true;
+}
+
 Status MemoryMetaSystem::GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
   PBInode inode;
   if (!GetInode(ino, inode)) {

@@ -1363,6 +1363,16 @@ Status MDSMetaSystem::ReadLink(ContextSPtr ctx, Ino ino, std::string* link) {
   return Status::OK();
 }
 
+bool MDSMetaSystem::TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) {
+  auto inode = GetInodeFromCache(ino);
+  if (!inode || !inode->IsAttrFresh() ||
+      modify_time_memo_.ModifiedSince(ino, ctx->start_time_ns))
+    return false;
+  *attr = inode->ToAttr();
+  CorrectAttrLength(*attr, "read");
+  return true;
+}
+
 Status MDSMetaSystem::GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
   AssertStop();
 

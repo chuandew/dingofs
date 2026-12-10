@@ -155,6 +155,11 @@ class MetaWrapper {
     return target_->ReadLink(ctx, ino, link);
   }
 
+  bool SupportsCheckpoint() const { return target_->SupportsCheckpoint(); }
+  bool TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) {
+    return target_->TryGetAttrLocal(ctx, ino, attr);
+  }
+
   Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
     return target_->GetAttr(ctx, ino, attr);
   }

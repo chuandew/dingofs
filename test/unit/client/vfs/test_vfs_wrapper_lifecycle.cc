@@ -29,6 +29,7 @@ namespace {
 class MockLifecycleVFS : public vfs::VFS {
  public:
   MOCK_METHOD(Status, Start, (bool), (override));
+  MOCK_METHOD(void, OnQuiescing, (), (override));
   MOCK_METHOD(Status, Stop, (bool), (override));
   MOCK_METHOD(bool, Dump, (ContextSPtr, Json::Value&), (override));
   MOCK_METHOD(bool, Load, (ContextSPtr, const Json::Value&), (override));
@@ -133,10 +134,83 @@ class VFSWrapperLifecycleTest : public ::testing::Test {
     FLAGS_vfs_access_logging = previous_access_logging_;
   }
 
+  void InitReadMetrics() {
+    wrapper_.client_op_metric_ =
+        std::make_unique<metrics::client::ClientOpMetric>();
+  }
+  auto Lease() { return wrapper_.TryAcquireOperation(); }
+  bool DrainWaiting() {
+    std::lock_guard<std::mutex> lock(wrapper_.lifecycle_mutex_);
+    return wrapper_.handover_drain_waiters_ > 0;
+  }
   VFSWrapper wrapper_;
   MockLifecycleVFS* core_{nullptr};
   bool previous_access_logging_{true};
 };
+
+TEST_F(VFSWrapperLifecycleTest, HandoverDrainPausesAndResumesAdmission) {
+  auto lease = Lease();
+  ASSERT_TRUE(lease);
+  EXPECT_TRUE(
+      wrapper_.WaitHandoverDrain(std::chrono::steady_clock::now()).IsTimeout());
+  EXPECT_TRUE(Lease());
+  lease.reset();
+  EXPECT_TRUE(
+      wrapper_.WaitHandoverDrain(std::chrono::steady_clock::now()).ok());
+  EXPECT_FALSE(Lease());
+  wrapper_.ResumeHandoverAdmit();
+  EXPECT_TRUE(Lease());
+}
+
+TEST_F(VFSWrapperLifecycleTest, CancelWakesHandoverDrain) {
+  auto lease = Lease();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto drain = std::async(std::launch::async,
+                          [&] { return wrapper_.WaitHandoverDrain(deadline); });
+  while (!DrainWaiting() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  EXPECT_TRUE(DrainWaiting());
+  EXPECT_FALSE(Lease());
+  wrapper_.CancelHandoverDrain();
+  EXPECT_TRUE(drain.get().IsStop());
+  EXPECT_TRUE(Lease());
+  EXPECT_TRUE(wrapper_.WaitHandoverDrain(deadline).IsStop());
+}
+
+TEST_F(VFSWrapperLifecycleTest, OnQuiescingReleasesParkedOperationBeforeDrain) {
+  auto lease = Lease();
+  EXPECT_CALL(*core_, OnQuiescing()).WillOnce([&] {
+    EXPECT_FALSE(Lease());
+    lease.reset();
+  });
+  EXPECT_CALL(*core_, Stop(false)).WillOnce(Return(Status::OK()));
+  EXPECT_TRUE(wrapper_.Stop(false).ok());
+}
+
+TEST_F(VFSWrapperLifecycleTest, AsyncReadLeaseLivesThroughReply) {
+  InitReadMetrics();
+  TraceManager trace;
+  ON_CALL(*core_, GetTraceManager()).WillByDefault(Return(&trace));
+  EXPECT_CALL(*core_, Read(_, 42, _, 1, 0, 2, _))
+      .WillOnce(Return(Status::OK()));
+  std::optional<VFSWrapper::AsyncOpToken> token;
+  DataBuffer data;
+  wrapper_.ReadAsync(Context{}, 42, &data, 1, 0, 2, nullptr,
+                     [&](Status s, uint64_t bytes, auto result) {
+                       EXPECT_TRUE(s.ok());
+                       token.emplace(std::move(result));
+                     });
+  ASSERT_TRUE(token);
+  EXPECT_TRUE(
+      wrapper_.WaitHandoverDrain(std::chrono::steady_clock::now()).IsTimeout());
+  token->Finish(Status::OK(), 0, 0);
+  token->Finish(Status::OK(), 0, 0);
+  EXPECT_TRUE(
+      wrapper_.WaitHandoverDrain(std::chrono::steady_clock::now()).IsTimeout());
+  token.reset();
+  EXPECT_TRUE(
+      wrapper_.WaitHandoverDrain(std::chrono::steady_clock::now()).ok());
+}
 
 TEST_F(VFSWrapperLifecycleTest, StopWaitsForAdmittedOperation) {
   std::promise<void> entered;

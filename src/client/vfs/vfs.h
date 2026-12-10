@@ -19,7 +19,9 @@
 
 #include <json/value.h>
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "client/vfs/data_buffer.h"
@@ -32,6 +34,10 @@
 namespace dingofs {
 namespace client {
 namespace vfs {
+
+using ReadCallback = std::function<void(Status, uint64_t)>;
+using PostReadInterrupt = std::function<void(std::shared_ptr<void>)>;
+using RegisterReadInterrupt = std::function<void(PostReadInterrupt)>;
 
 struct VFSConfig {
   std::string mds_addrs;
@@ -55,6 +61,8 @@ class VFS {
   virtual Status Start(bool skip_mount) = 0;
 
   // skip_unmount: if true, skip UnmountFs on MDS (old process handing off)
+  virtual void OnQuiescing() {}
+  virtual bool SupportsCheckpoint() const { return true; }
   virtual Status Stop(bool skip_unmount) = 0;
 
   virtual bool Dump(ContextSPtr ctx, Json::Value& value) = 0;
@@ -114,6 +122,23 @@ class VFS {
   virtual Status Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
                       uint64_t size, uint64_t offset, uint64_t fh,
                       uint64_t* out_rsize) = 0;
+
+  virtual void ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                         uint64_t size, uint64_t offset, uint64_t fh,
+                         std::atomic<bool>* cancelled, ReadCallback cb) {
+    uint64_t bytes = 0;
+    auto s = Read(ctx, ino, data_buffer, size, offset, fh, &bytes);
+    cb(s, bytes);
+  }
+
+  // Backends with parkable reads can publish a hint for faster interruption.
+  virtual void ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                         uint64_t size, uint64_t offset, uint64_t fh,
+                         std::atomic<bool>* cancelled, ReadCallback cb,
+                         RegisterReadInterrupt on_wait) {
+    ReadAsync(ctx, ino, data_buffer, size, offset, fh, cancelled,
+              std::move(cb));
+  }
 
   virtual Status Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
                        uint64_t offset, uint64_t fh, uint64_t* out_wsize) = 0;

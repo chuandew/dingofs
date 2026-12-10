@@ -122,6 +122,25 @@ void HandoverController::SetCheckpoint(HandoverCheckpoint checkpoint) {
   checkpoint_ = std::move(checkpoint);
 }
 
+void HandoverController::SetDrainHooks(PreDrainFn pre_drain,
+                                       SimpleFn abort_drain,
+                                       SimpleFn cancel_drain) {
+  std::lock_guard<std::mutex> lock(checkpoint_mutex_);
+  pre_drain_ = std::move(pre_drain);
+  abort_drain_ = std::move(abort_drain);
+  cancel_drain_ = std::move(cancel_drain);
+}
+
+void HandoverController::SetSupportsCheckpoint(SupportsCheckpointFn fn) {
+  std::lock_guard<std::mutex> lock(checkpoint_mutex_);
+  supports_checkpoint_ = std::move(fn);
+}
+
+void HandoverController::SetExitArbiter(ExitArbiter* arbiter) {
+  std::lock_guard<std::mutex> lock(checkpoint_mutex_);
+  exit_arbiter_ = arbiter;
+}
+
 void HandoverController::Start() {
   if (started_) return;
   started_ = true;
@@ -131,6 +150,12 @@ void HandoverController::Start() {
 void HandoverController::Stop() {
   if (!started_) return;
   shutdown_.store(true);
+  SimpleFn cancel;
+  {
+    std::lock_guard<std::mutex> lock(checkpoint_mutex_);
+    cancel = cancel_drain_;
+  }
+  if (cancel) cancel();
   request_event_->Notify();
   if (thread_.joinable()) thread_.join();
   started_ = false;
@@ -161,64 +186,65 @@ void HandoverController::Run() {
       continue;
     }
 
-    // Do NOT pause IO (drain) if there is nothing to commit yet. The checkpoint
-    // is registered by FuseOpInit during Serve(); a SIGHUP between arming this
-    // controller and that registration -- or after g_vfs->Start() failed and it
-    // is never registered -- would otherwise drain a full round only to abort.
-    // Tell the new to back off and keep serving without ever pausing.
-    bool has_checkpoint;
+    PreDrainFn pre_drain;
+    SimpleFn abort_drain;
+    SupportsCheckpointFn supports;
+    HandoverCheckpoint checkpoint;
+    ExitArbiter* arbiter;
     {
       std::lock_guard<std::mutex> lock(checkpoint_mutex_);
-      has_checkpoint = static_cast<bool>(checkpoint_);
+      pre_drain = pre_drain_;
+      abort_drain = abort_drain_;
+      supports = supports_checkpoint_;
+      checkpoint = checkpoint_;
+      arbiter = exit_arbiter_;
     }
-
-    if (!has_checkpoint) {
-      LOG(ERROR) << "hot-upgrade: handover checkpoint not registered yet; "
-                    "ignoring SIGHUP, keep serving";
+    if (!checkpoint || (supports && !supports())) {
       peer_->NotifyHandoverAbort();
       continue;
     }
 
-    // Mark kFuseUpgradeOld here, in this normal worker thread -- NOT in the
-    // SIGHUP handler. UpdateFuseState takes a mutex and is not
-    // async-signal-safe; running it from the handler risks a self-deadlock if
-    // the interrupted thread already holds that mutex. AbortHandover() reverts
-    // it on failure.
-    UpgradeStateStore::GetInstance().UpdateFuseState(
-        FuseUpgradeState::kFuseUpgradeOld);
-    LOG(INFO) << "hot-upgrade: handover requested by new process, new_pid: "
-              << peer_->PeerPid() << ", begin controlled drain";
-
-    Status s = DrainSessionForHandover();
+    auto& store = UpgradeStateStore::GetInstance();
+    const auto prior = store.GetFuseState();
+    auto s = DrainSessionForHandover(pre_drain);
+    if (s.ok() && (session_->IsExited() || shutdown_.load())) {
+      s = Status::Abort("session exiting");
+    }
+    if (s.ok() && arbiter && !arbiter->TryCommitHandover()) {
+      s = Status::Abort("normal exit won");
+    }
     if (!s.ok()) {
-      AbortHandover(s);
+      AbortHandover(s, prior, abort_drain);
       continue;
     }
-
-    // Today the registered checkpoint tears down VFS and dumps state; if that
-    // stop/dump step fails it LOG(FATAL)s because we are already past the clean
-    // rollback point. This non-OK path is still intentional for two cases:
-    // missing/unregistered checkpoint, and the future resumable checkpoint
-    // design where pre-teardown flush/dump can fail and old should resume
-    // serving.
-    s = RunCheckpoint();
+    store.UpdateFuseState(FuseUpgradeState::kFuseUpgradeOld);
+    s = checkpoint();
+    if (arbiter && (!s.ok() || !arbiter->HandoverDumpOk())) {
+      LOG(ERROR) << "handover committed without a successful dump: "
+                 << s.ToString();
+      return;
+    }
     if (!s.ok()) {
-      AbortHandover(s);
+      AbortHandover(s, prior, abort_drain);
       continue;
     }
-
     CommitHandover();
     return;
   }
 }
 
-Status HandoverController::DrainSessionForHandover() {
+Status HandoverController::DrainSessionForHandover(
+    const PreDrainFn& pre_drain) {
+  using namespace std::chrono;
+  const auto deadline =
+      steady_clock::now() + milliseconds(options_.drain_timeout_ms);
   session_->PauseReceive();
 
   StatfsWakeupLoop wakeup;
   wakeup.Start(options_.mountpoint, options_.statfs_interval_ms,
                options_.statfs_wakeup_fn);
-  int rc = session_->WaitDrained(options_.drain_timeout_ms);
+  auto remaining = ceil<milliseconds>(deadline - steady_clock::now()).count();
+  int rc = remaining > 0 ? session_->WaitDrained(remaining) : -1;
 
   if (rc != 0) {
     // Leave the session paused; the caller's AbortHandover() does the single
@@ -237,28 +263,17 @@ Status HandoverController::DrainSessionForHandover() {
   // exits once the new process serves the pending statfs, or with this process
   // on commit.
   wakeup.StopAndDetach();
-  return Status::OK();
+  return pre_drain ? pre_drain(deadline) : Status::OK();
 }
 
-Status HandoverController::RunCheckpoint() {
-  HandoverCheckpoint checkpoint;
-  {
-    std::lock_guard<std::mutex> lock(checkpoint_mutex_);
-    checkpoint = checkpoint_;
-  }
-  if (!checkpoint) {
-    return Status::InvalidParam(
-        "hot-upgrade handover checkpoint is not registered");
-  }
-  return checkpoint();
-}
-
-void HandoverController::AbortHandover(const Status& status) {
+void HandoverController::AbortHandover(const Status& status,
+                                       FuseUpgradeState prior,
+                                       const SimpleFn& abort_drain) {
+  if (abort_drain) abort_drain();
   const pid_t new_pid = peer_->PeerPid();  // cleared by NotifyHandoverAbort
   peer_->NotifyHandoverAbort();
   session_->ResumeReceive();
-  UpgradeStateStore::GetInstance().UpdateFuseState(
-      FuseUpgradeState::kFuseNormal);
+  UpgradeStateStore::GetInstance().UpdateFuseState(prior);
   LOG(ERROR) << "hot-upgrade: abort handover, old process keeps serving, "
              << "new_pid: " << new_pid << ", status: " << status.ToString();
 }
