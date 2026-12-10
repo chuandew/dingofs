@@ -20,6 +20,7 @@
 #include <absl/strings/str_format.h>
 #include <butil/time.h>
 
+#include <memory>
 #include <string>
 
 #include "utils/time.h"
@@ -49,7 +50,9 @@ struct Context {
 
   std::weak_ptr<SpanScope> trace_span;
 
-  const std::string& SessionID() const { return session_id; }  // session id
+  std::string SessionID() const {
+    return session_id.empty() ? std::to_string(start_time_ns) : session_id;
+  }
 
   SpanScopeSPtr GetTraceSpan() const { return trace_span.lock(); }
 
@@ -57,11 +60,8 @@ struct Context {
     trace_span = trace_span_ptr;
   }
 
-  Context(const std::string& session) {
-    session_id =
-        session.empty() ? std::to_string(utils::TimestampNs()) : session;
-    start_time_ns = utils::TimestampNs();
-  }
+  Context(const std::string& session)
+      : session_id(session), start_time_ns(utils::TimestampNs()) {}
 };
 
 using ContextSPtr = std::shared_ptr<Context>;

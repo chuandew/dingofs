@@ -49,6 +49,7 @@ std::unique_ptr<Arena> Arena::Create(size_t bytes, size_t align_to) {
                  << " total=" << total;
       return nullptr;
     }
+    (void)::madvise(p, total, MADV_HUGEPAGE);
   }
 
   auto* base = static_cast<uint8_t*>(p);

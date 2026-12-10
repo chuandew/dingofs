@@ -19,6 +19,7 @@
 
 #include <sys/types.h>
 
+#include <atomic>
 #include <cstdint>
 
 #include "bvar/passive_status.h"
@@ -72,20 +73,18 @@ class WriteMemPool {
 
   static int64_t UsedPages(void* arg) {
     auto* manager = reinterpret_cast<WriteMemPool*>(arg);
-    return manager->used_pages_.get_value();
+    return manager->used_pages_.load(std::memory_order_relaxed);
   }
 
   const int64_t total_bytes_{0};
   const int64_t page_size_{0};
 
-  // Outstanding pages. bvar::Adder keeps updates sharded per thread; reads
-  // aggregate only on throttle checks and bvar sampling.
-  bvar::Adder<int64_t> used_pages_;
+  std::atomic<int64_t> used_pages_{0};
 
   WritePagePoolUPtr page_pool_;
 
   // Capacity / usage. PassiveStatus is sampled on /vars dump (off the hot
-  // path); updates use the sharded reducer above.
+  // path).
   bvar::Status<int64_t> capacity_pages_;
   bvar::PassiveStatus<int64_t> used_pages_var_;
   bvar::PassiveStatus<int64_t> used_bytes_var_;

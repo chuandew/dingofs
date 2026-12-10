@@ -151,6 +151,32 @@ TEST_F(BlockDataTest, ExistingPagePartialBatchRollbackKeepsExistingPage) {
   EXPECT_EQ(copied, data);
 }
 
+TEST_F(BlockDataTest, LargeSingleBlockReservationRollsBackShortAllocation) {
+  constexpr int32_t kPages = 66;
+  constexpr int32_t kSize = kPages * kPageSize;
+  SliceDataContext context(kFsId, kIno, kChunkIndex, kChunkSize,
+                           kSize + kPageSize, kPageSize);
+  auto pool = MakePool(kPages);
+  {
+    BlockData block(context, mock_hub_, pool.get(), 0, 0);
+    ASSERT_TRUE(block.ReservePages(kPageSize, 0, nullptr).ok());
+    ASSERT_TRUE(block.ReservePages(kSize + kPageSize, 0, nullptr).IsNoSpace());
+    ASSERT_EQ(pool->GetUsedBytes(), kPageSize);
+
+    // Retry at the same offset across the 64-page scratch-buffer boundary.
+    std::vector<uint32_t> created;
+    ASSERT_TRUE(block.ReservePages(kSize, 0, &created).ok());
+    ASSERT_EQ(created.size(), kPages - 1);
+    EXPECT_EQ(created.front(), 1u);
+    EXPECT_EQ(created.back(), kPages - 1);
+    block.RollbackPages(created);
+    EXPECT_EQ(pool->GetUsedBytes(), kPageSize);
+    ASSERT_TRUE(block.ReservePages(kSize, 0, nullptr).ok());
+    EXPECT_EQ(pool->GetUsedBytes(), kSize);
+  }
+  EXPECT_EQ(pool->GetUsedBytes(), 0);
+}
+
 // RollbackPages frees exactly the named pages and nothing else.
 TEST_F(BlockDataTest, RollbackPages_FreesOnlyNamedPages) {
   auto pool = MakePool(4);

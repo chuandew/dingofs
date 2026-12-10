@@ -28,21 +28,22 @@
 namespace dingofs {
 
 Status::Status(Code code, int32_t p_errno, const StringSlice& msg,
-               const StringSlice& msg2)
-    : code_(code), errno_(p_errno) {
-  const size_t len1 = msg.size();
-  const size_t len2 = msg2.size();
+               const StringSlice& msg2) {
+  if (code == kOk && p_errno == kNone && msg.empty() && msg2.empty()) return;
 
-  msg_.reserve(len1 + (len2 ? (2 + len2) : 0));
-  msg_.insert(msg_.end(), msg.data(), msg.data() + len1);
-  if (len2) {
-    msg_.push_back(':');
-    msg_.push_back(' ');
-    msg_.insert(msg_.end(), msg2.data(), msg2.data() + len2);
+  state_ = std::make_unique<State>(State{code, p_errno, {}});
+  auto& message = state_->msg;
+  message.reserve(msg.size() + (msg2.empty() ? 0 : 2 + msg2.size()));
+  if (!msg.empty()) message.append(msg.data(), msg.size());
+  if (!msg2.empty()) {
+    message.append(": ");
+    message.append(msg2.data(), msg2.size());
   }
 }
 
 std::string Status::ToString() const {
+  if (ABSL_PREDICT_TRUE(state_ == nullptr)) return "OK";
+
   // Indexed by Code; must stay in the same order as the enum.
   static constexpr std::string_view kCodeNames[] = {
       "OK",           "Internal",        "Unknown",
@@ -61,8 +62,8 @@ std::string Status::ToString() const {
   static_assert(std::size(kCodeNames) == kDeleted + 1,
                 "kCodeNames must cover every Code value");
 
-  const size_t index = static_cast<size_t>(code_);
-  std::string unknown_name;  // backing storage when code_ is out of range
+  const size_t index = static_cast<size_t>(state_->code);
+  std::string unknown_name;  // backing storage when code is out of range
   std::string_view type;
   if (ABSL_PREDICT_TRUE(index < std::size(kCodeNames))) {
     type = kCodeNames[index];
@@ -71,17 +72,17 @@ std::string Status::ToString() const {
     type = unknown_name;
   }
 
-  const bool has_errno = (errno_ != kNone);
-  const bool has_msg = !msg_.empty();
+  const bool has_errno = (state_->err != kNone);
+  const bool has_msg = !state_->msg.empty();
 
   // fmt::format_int converts on the stack, avoiding the heap-allocated
   // temporary that fmt::format would produce.
-  fmt::format_int errno_str(errno_);
+  fmt::format_int errno_str(state_->err);
 
   // Exact size up front: at most one allocation on every path.
   std::string result;
   result.reserve(type.size() + (has_errno ? 10 + errno_str.size() : 0) +
-                 (has_msg ? 2 + msg_.size() : 0));
+                 (has_msg ? 2 + state_->msg.size() : 0));
   result.append(type);
   if (has_errno) {
     result.append(" (errno:");
@@ -91,7 +92,7 @@ std::string Status::ToString() const {
 
   if (has_msg) {
     result.append(": ");
-    result.append(msg_.data(), msg_.size());
+    result.append(state_->msg);
   }
 
   return result;

@@ -17,10 +17,10 @@
 #ifndef DINGOFS_CLIENT_VFS_DATA_SLICE_BLOCK_DATA_H_
 #define DINGOFS_CLIENT_VFS_DATA_SLICE_BLOCK_DATA_H_
 
+#include <absl/container/inlined_vector.h>
 #include <fmt/format.h>
 
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <vector>
 
@@ -48,14 +48,14 @@ class BlockData {
         block_index_(block_index),
         block_offset_(block_offset) {}
 
+  BlockData(const BlockData&) = delete;
+  BlockData& operator=(const BlockData&) = delete;
+
   ~BlockData() { FreePageData(); }
 
-  // Phase 1: ensure every page this write needs exists; allocate only, no
-  // memcpy, no len_ bump. New pages are appended to *created_pages (existing
-  // pages are skipped, not recorded). Allocates via TryAllocateBatch (never
-  // waits for capacity under the slice lock); on a short allocation returns
-  // NoSpace WITHOUT self-rollback so the caller can also undo pages it
-  // reserved in other blocks of the same SliceWriter transaction.
+  // Reserve without waiting under the slice lock. When created_pages is
+  // supplied, append newly reserved indices so the caller can roll back a
+  // multi-block write. Otherwise return any partial allocation to the pool.
   Status ReservePages(int32_t size, int32_t block_offset,
                       std::vector<uint32_t>* created_pages);
 
@@ -71,6 +71,8 @@ class BlockData {
                   int32_t block_offset);
 
   IOBuffer ToIOBuffer() const;
+
+  const SliceDataContext& GetSliceContext() const { return context_; }
 
   uint32_t BlockIndex() const { return block_index_; }
 
@@ -100,13 +102,15 @@ class BlockData {
   // Lookup only -- never allocates. Returns nullptr if the page is absent.
   PageData* FindPageData(uint32_t page_index);
 
+  void InsertPageData(PageData&& page);
+
   const SliceDataContext context_;
   VFSHub* vfs_hub_{nullptr};
   WriteMemPool* write_buffer_manager_{nullptr};
   const uint32_t block_index_;
   int32_t block_offset_{0};
   int32_t len_{0};
-  std::map<uint32_t, PageDataUPtr> pages_;  // page_index -> PageData
+  absl::InlinedVector<PageData, 4> pages_;  // sorted by page index
 };
 
 using BlockDataUPtr = std::unique_ptr<BlockData>;
