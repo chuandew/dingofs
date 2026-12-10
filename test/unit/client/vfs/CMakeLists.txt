@@ -21,6 +21,7 @@ add_subdirectory(service)
 add_subdirectory(metasystem)
 
 add_library(test_vfs_impl
+  test_vfs_async_flush.cc
   test_vfs_impl.cc
   test_vfs_wrapper_lifecycle.cc
 )

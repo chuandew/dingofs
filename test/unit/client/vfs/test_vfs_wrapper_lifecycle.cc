@@ -13,8 +13,10 @@
 #include <future>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include "client/vfs/vfs_wrapper.h"
+#include "common/const.h"
 #include "common/options/client.h"
 
 namespace dingofs {
@@ -123,6 +125,7 @@ class VFSWrapperLifecycleTest : public ::testing::Test {
     core_ = core.get();
     wrapper_.vfs_ = std::move(core);
     wrapper_.lifecycle_state_ = VFSWrapper::LifecycleState::kRunning;
+    wrapper_.UpdateAdmitBitLocked();
     wrapper_.fs_id_ = 10;
     wrapper_.max_name_length_ = 255;
     wrapper_.attr_timeout_ = 1.0;
@@ -134,15 +137,17 @@ class VFSWrapperLifecycleTest : public ::testing::Test {
     FLAGS_vfs_access_logging = previous_access_logging_;
   }
 
-  void InitReadMetrics() {
+  void InitMetrics() {
     wrapper_.client_op_metric_ =
         std::make_unique<metrics::client::ClientOpMetric>();
   }
+  auto& Metrics() { return *wrapper_.client_op_metric_; }
   auto Lease() { return wrapper_.TryAcquireOperation(); }
   bool DrainWaiting() {
     std::lock_guard<std::mutex> lock(wrapper_.lifecycle_mutex_);
-    return wrapper_.handover_drain_waiters_ > 0;
+    return wrapper_.handover_admit_paused_;
   }
+  uint64_t ActiveOperations() const { return wrapper_.ActiveOperations(); }
   VFSWrapper wrapper_;
   MockLifecycleVFS* core_{nullptr};
   bool previous_access_logging_{true};
@@ -177,6 +182,53 @@ TEST_F(VFSWrapperLifecycleTest, CancelWakesHandoverDrain) {
   EXPECT_TRUE(wrapper_.WaitHandoverDrain(deadline).IsStop());
 }
 
+TEST_F(VFSWrapperLifecycleTest, ConcurrentLeasesDrainResumeAndStop) {
+  using namespace std::chrono_literals;
+  std::atomic<bool> done{false};
+  std::atomic<unsigned> started{0};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 4; ++i) {
+    workers.emplace_back([&] {
+      EXPECT_TRUE(Lease());
+      ++started;
+      while (!done.load(std::memory_order_relaxed)) {
+        auto lease = Lease();
+        std::this_thread::yield();
+      }
+    });
+  }
+
+  while (started.load() != workers.size()) std::this_thread::yield();
+
+  for (int i = 0; i < 8; ++i) {
+    auto held = Lease();
+    EXPECT_TRUE(held);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto drain = std::async(std::launch::async, [&] {
+      return wrapper_.WaitHandoverDrain(deadline);
+    });
+    while (!DrainWaiting() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    EXPECT_TRUE(DrainWaiting());
+    held.reset();
+    EXPECT_EQ(drain.wait_until(deadline), std::future_status::ready);
+    EXPECT_TRUE(drain.get().ok());
+    EXPECT_EQ(ActiveOperations(), 0u);
+    EXPECT_FALSE(Lease());
+    wrapper_.ResumeHandoverAdmit();
+  }
+
+  EXPECT_CALL(*core_, Stop(false)).WillOnce([&](bool) {
+    EXPECT_EQ(ActiveOperations(), 0u);
+    return Status::OK();
+  });
+  EXPECT_TRUE(wrapper_.Stop().ok());
+  done.store(true, std::memory_order_relaxed);
+  for (auto& worker : workers) worker.join();
+  EXPECT_FALSE(Lease());
+  EXPECT_EQ(ActiveOperations(), 0u);
+}
+
 TEST_F(VFSWrapperLifecycleTest, OnQuiescingReleasesParkedOperationBeforeDrain) {
   auto lease = Lease();
   EXPECT_CALL(*core_, OnQuiescing()).WillOnce([&] {
@@ -188,7 +240,7 @@ TEST_F(VFSWrapperLifecycleTest, OnQuiescingReleasesParkedOperationBeforeDrain) {
 }
 
 TEST_F(VFSWrapperLifecycleTest, AsyncReadLeaseLivesThroughReply) {
-  InitReadMetrics();
+  InitMetrics();
   TraceManager trace;
   ON_CALL(*core_, GetTraceManager()).WillByDefault(Return(&trace));
   EXPECT_CALL(*core_, Read(_, 42, _, 1, 0, 2, _))
@@ -210,6 +262,66 @@ TEST_F(VFSWrapperLifecycleTest, AsyncReadLeaseLivesThroughReply) {
   token.reset();
   EXPECT_TRUE(
       wrapper_.WaitHandoverDrain(std::chrono::steady_clock::now()).ok());
+}
+
+TEST_F(VFSWrapperLifecycleTest, AsyncStatusLeaseLivesThroughReply) {
+  InitMetrics();
+  TraceManager trace;
+  EXPECT_CALL(*core_, GetTraceManager()).WillRepeatedly(Return(&trace));
+  EXPECT_CALL(*core_, Flush(_, 42, 2)).WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*core_, Fsync(_, 42, 1, 2)).WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*core_, Release(_, 42, 2)).WillOnce(Return(Status::OK()));
+  using Submit = std::function<void(VFSWrapper::StatusReply)>;
+  const std::vector<Submit> operations{
+      [&](auto cb) { wrapper_.FlushAsync({}, 42, 2, std::move(cb)); },
+      [&](auto cb) { wrapper_.FsyncAsync({}, 42, 1, 2, std::move(cb)); },
+      [&](auto cb) { wrapper_.ReleaseAsync({}, 42, 2, std::move(cb)); }};
+  for (const auto& submit : operations) {
+    std::optional<VFSWrapper::AsyncOpToken> token;
+    submit([&](Status s, auto result) {
+      EXPECT_TRUE(s.ok());
+      token.emplace(std::move(result));
+    });
+    ASSERT_TRUE(token);
+    auto drain = [&] {
+      return wrapper_.WaitHandoverDrain(std::chrono::steady_clock::now());
+    };
+    EXPECT_TRUE(drain().IsTimeout());
+    token->Finish(Status::OK(), 0, 0);
+    token->Finish(Status::OK(), 0, 0);
+    EXPECT_TRUE(drain().IsTimeout());
+    token.reset();
+    EXPECT_TRUE(drain().ok());
+    submit([](Status s, auto) { EXPECT_TRUE(s.IsStop()); });
+    wrapper_.ResumeHandoverAdmit();
+  }
+  EXPECT_CALL(*core_, Stop(false)).WillOnce(Return(Status::OK()));
+  ASSERT_TRUE(wrapper_.Stop().ok());
+  for (const auto& submit : operations) {
+    bool rejected = false;
+    submit([&](Status s, auto) { rejected = s.IsStop(); });
+    EXPECT_TRUE(rejected);
+  }
+}
+
+TEST_F(VFSWrapperLifecycleTest, AsyncStatusInternalInodeMetrics) {
+  InitMetrics();
+  TraceManager trace;
+  EXPECT_CALL(*core_, GetTraceManager()).WillRepeatedly(Return(&trace));
+  EXPECT_CALL(*core_, Flush(_, kStatsIno, 2)).WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*core_, Fsync(_, kStatsIno, 0, 2)).WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*core_, Release(_, kStatsIno, 2)).WillOnce(Return(Status::OK()));
+  auto failed_reply = [](Status s, auto token) {
+    token.Finish(s, 0, -1);
+    token.Finish(s, 0, -1);
+  };
+  wrapper_.FlushAsync({}, kStatsIno, 2, failed_reply);
+  wrapper_.FsyncAsync({}, kStatsIno, 0, 2, failed_reply);
+  wrapper_.ReleaseAsync({}, kStatsIno, 2, failed_reply);
+  EXPECT_EQ(Metrics().opFlush.ecount.get_value(), 0u);
+  EXPECT_EQ(Metrics().opFsync.ecount.get_value(), 1u);
+  EXPECT_EQ(Metrics().opRelease.ecount.get_value(), 0u);
+  EXPECT_EQ(Metrics().opAll.ecount.get_value(), 1u);
 }
 
 TEST_F(VFSWrapperLifecycleTest, StopWaitsForAdmittedOperation) {

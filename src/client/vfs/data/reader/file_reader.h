@@ -72,6 +72,7 @@ class FileReader {
 
  private:
   struct AsyncRead;
+  friend class VFSAsyncFlushTest;
   friend class FileReaderAsyncTest;
   friend class FileReaderTestPeer;
   friend class ReaderRegistryTest;

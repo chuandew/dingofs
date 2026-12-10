@@ -479,6 +479,11 @@ Status MemoryMetaSystem::Create(ContextSPtr ctx, Ino parent,
   return Open(ctx, attr->ino, flags, fh, &keep_cache);
 }
 
+bool MemoryMetaSystem::TryFlushLocal(ContextSPtr, Ino, uint64_t, Status* out) {
+  *out = Status::OK();
+  return true;
+}
+
 Status MemoryMetaSystem::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
   return Status::OK();
 }

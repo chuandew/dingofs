@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "client/vfs/common/blocking_lane.h"
 #include "client/vfs/common/client_id.h"
 #include "client/vfs/components/context.h"
 #include "client/vfs/components/warmup_manager.h"
@@ -881,29 +882,27 @@ Status MDSMetaSystem::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
   return FlushSliceAndFile(ctx, ino);
 }
 
-void MDSMetaSystem::AsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
-                               const std::string& session_id) {
-  class CloseTask;
-  using CloseTaskPtr = std::shared_ptr<CloseTask>;
+bool MDSMetaSystem::TryFlushLocal(ContextSPtr, Ino ino, uint64_t fh,
+                                  Status* out) {
+  AssertStop();
+  auto session = file_session_map_.GetSession(ino);
+  if (!session || (session->GetFlags(fh) & (O_WRONLY | O_RDWR))) return false;
+  *out = Status::OK();
+  return true;
+}
 
+TaskRunnablePtr MDSMetaSystem::MakeCloseTask(ContextSPtr ctx, Ino ino,
+                                             uint64_t fh,
+                                             const std::string& session_id) {
   class CloseTask : public TaskRunnable {
    public:
-    CloseTask(MDSMetaSystem& metasystem, MDSClient& mds_client, ContextSPtr ctx,
-              Ino ino, uint64_t fh, const std::string& session_id)
+    CloseTask(MDSMetaSystem& metasystem, ContextSPtr ctx, Ino ino, uint64_t fh,
+              const std::string& session_id)
         : metasystem_(metasystem),
-          mds_client_(mds_client),
-          ctx_(ctx),
+          ctx_(std::move(ctx)),
           ino_(ino),
           fh_(fh),
           session_id_(session_id) {}
-    ~CloseTask() override = default;
-
-    static CloseTaskPtr New(MDSMetaSystem& metasystem, MDSClient& mds_client,
-                            ContextSPtr ctx, Ino ino, uint64_t fh,
-                            const std::string& session_id) {
-      return std::make_shared<CloseTask>(metasystem, mds_client, ctx, ino, fh,
-                                         session_id);
-    }
 
     std::string Type() override { return "CLOSE"; }
     std::string Key() override {
@@ -919,7 +918,7 @@ void MDSMetaSystem::AsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
         return;
       }
 
-      auto status = mds_client_.Release(ctx_, ino_, session_id_);
+      auto status = metasystem_.mds_client_.Release(ctx_, ino_, session_id_);
       if (!status.ok()) {
         LOG(ERROR) << fmt::format("[meta.fs.{}.{}] close file fail, error({}).",
                                   ino_, fh_, status.ToString());
@@ -928,19 +927,22 @@ void MDSMetaSystem::AsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
 
    private:
     MDSMetaSystem& metasystem_;
-    MDSClient& mds_client_;
-
     ContextSPtr ctx_;
     const Ino ino_;
     const uint64_t fh_;
     const std::string session_id_;
   };
 
-  executor_.ExecuteByHash(
-      ino, CloseTask::New(*this, mds_client_, ctx, ino, fh, session_id), true);
+  return std::make_shared<CloseTask>(*this, std::move(ctx), ino, fh,
+                                     session_id);
 }
 
 Status MDSMetaSystem::Close(ContextSPtr ctx, Ino ino, uint64_t fh) {
+  return TryAsyncClose(ctx, ino, fh, nullptr);
+}
+
+Status MDSMetaSystem::TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
+                                    BlockingLane* lane) {
   AssertStop();
 
   std::string session_id = file_session_map_.GetSessionID(ino, fh);
@@ -951,12 +953,17 @@ Status MDSMetaSystem::Close(ContextSPtr ctx, Ino ino, uint64_t fh) {
     return Status::OK();
   }
 
+  auto task = MakeCloseTask(ctx, ino, fh, session_id);
   file_session_map_.Delete(ino, fh);
 
   LOG_DEBUG << fmt::format("[meta.fs.{}.{}] close file session_id({}).", ino,
                            fh, session_id);
 
-  AsyncClose(ctx, ino, fh, session_id);
+  if (executor_.ExecuteByHash(ino, task, /*retry=*/false)) return Status::OK();
+  auto retry = [this, ino, task] {
+    executor_.ExecuteByHash(ino, task, /*retry=*/true);
+  };
+  if (!lane || !lane->PostPostCommit(retry)) retry();
 
   return Status::OK();
 }

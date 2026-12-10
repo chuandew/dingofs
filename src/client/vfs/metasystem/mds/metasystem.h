@@ -111,8 +111,12 @@ class MDSMetaSystem : public vfs::MetaSystem {
   Status Open(ContextSPtr ctx, Ino ino, int flags, uint64_t fh,
               bool* keep_cache) override;
 
+  bool TryFlushLocal(ContextSPtr ctx, Ino ino, uint64_t fh,
+                     Status* out) override;
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
+  Status TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
+                       BlockingLane* lane) override;
   Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
   Status ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
@@ -182,6 +186,7 @@ class MDSMetaSystem : public vfs::MetaSystem {
 
  private:
   friend class OpenTask;
+  friend class MDSAsyncCloseTest;
 
   // Convert the backend-specific mds::FsInfoEntry into the backend-agnostic
   // vfs::FsInfo consumed by upper layers (GetFsInfo).
@@ -235,8 +240,8 @@ class MDSMetaSystem : public vfs::MetaSystem {
   void AsyncOpen(ContextSPtr ctx, Ino ino, int flags, uint64_t fh,
                  const std::string& session_id, FileSessionSPtr file_session);
 
-  void AsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
-                  const std::string& session_id);
+  TaskRunnablePtr MakeCloseTask(ContextSPtr ctx, Ino ino, uint64_t fh,
+                                const std::string& session_id);
 
   DirProfileSPtr GetDirProfile(Ino ino);
   void WarmupSmallFiles(const std::vector<Ino>& inoes);

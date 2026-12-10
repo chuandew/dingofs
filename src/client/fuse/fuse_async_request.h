@@ -50,7 +50,10 @@ class FuseAsyncRequest : public std::enable_shared_from_this<FuseAsyncRequest> {
   void FinishReadReply(Status s, uint64_t bytes,
                        VFSWrapper::AsyncOpToken token);
 
+  void FinishStatusReply(Status s, VFSWrapper::AsyncOpToken token);
+
  private:
+  bool BeginReply();
   void ArmInterrupt() {
     if (interrupt_armed_.exchange(true)) return;
     interrupt_self_ = shared_from_this();

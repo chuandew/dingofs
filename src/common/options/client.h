@@ -86,6 +86,7 @@ DECLARE_int32(vfs_read_executor_thread);
 DECLARE_int32(vfs_read_max_retry_block_not_found);
 DECLARE_int64(vfs_read_buffer_total_mb);
 DECLARE_bool(vfs_fuse_async_read);
+DECLARE_bool(vfs_fuse_async_flush);
 DECLARE_bool(vfs_read_waiter_v2);
 DECLARE_uint32(vfs_read_mempool_max_waiters);
 DECLARE_uint32(vfs_read_mempool_wait_timeout_ms);

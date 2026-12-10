@@ -159,9 +159,14 @@ class VFSWrapper {
    private:
     friend class VFSWrapper;
     struct State;
-    std::optional<OperationLease> lease_;  // destroyed last, after the reply
-    std::unique_ptr<State> state_;
+    std::shared_ptr<State> state_;
   };
+
+  using StatusReply = std::function<void(Status, AsyncOpToken)>;
+  void FlushAsync(const Context& ctx, Ino ino, uint64_t fh, StatusReply cb);
+  void FsyncAsync(const Context& ctx, Ino ino, int datasync, uint64_t fh,
+                  StatusReply cb);
+  void ReleaseAsync(const Context& ctx, Ino ino, uint64_t fh, StatusReply cb);
 
   void ReadAsync(const Context& ctx, Ino ino, DataBuffer* buffer, uint64_t size,
                  uint64_t offset, uint64_t fh, std::atomic<bool>* cancelled,
@@ -214,6 +219,7 @@ class VFSWrapper {
 
  private:
   friend class VFSWrapperLifecycleTest;
+  struct PendingReply;
 
   enum class LifecycleState {
     kCreated,
@@ -233,13 +239,19 @@ class VFSWrapper {
 
   bool Load(const Json::Value& value);
 
+  void UpdateAdmitBitLocked();
+  uint64_t ActiveOperations() const {
+    return op_state_.load(std::memory_order_acquire) & ~kAdmitClosed;
+  }
+
+  // The high bit closes admission atomically with respect to lease acquisition.
+  static constexpr uint64_t kAdmitClosed = uint64_t{1} << 63;
+  std::atomic<uint64_t> op_state_{kAdmitClosed};
   mutable std::mutex lifecycle_mutex_;
   std::condition_variable lifecycle_cv_;
   LifecycleState lifecycle_state_{LifecycleState::kCreated};
   bool handover_admit_paused_{false};
   bool handover_drain_cancelled_{false};
-  unsigned handover_drain_waiters_{0};
-  uint64_t active_public_operations_{0};
   Status stop_status_;
   bool stop_handover_{false};
   std::atomic<bool> immutable_values_published_{false};

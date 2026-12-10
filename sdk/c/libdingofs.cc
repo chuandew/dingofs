@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -62,6 +63,10 @@ struct FileEntry {
     int      flags;
     std::mutex mu;    // serialises offset reads/updates on this fd
     int64_t  offset;
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    uint32_t inflight{0};
+    bool closing{false};
 
     FileEntry(Ino i, uint64_t f, int fl)
         : ino(i), fh(f), flags(fl), offset(0) {}
@@ -91,7 +96,7 @@ struct DingoInstance {
 
     // --- file descriptor table ---
     std::mutex fd_mu;
-    std::unordered_map<int, std::unique_ptr<FileEntry>> fds;
+    std::unordered_map<int, std::shared_ptr<FileEntry>> fds;
     int next_fd = 3;         // 0/1/2 reserved by POSIX convention
 
     // --- directory handle table ---
@@ -193,7 +198,7 @@ static void split_path(const std::string& path,
 static int alloc_fd(DingoInstance* d,
                     Ino ino, uint64_t fh, int flags) {
     int fd = d->next_fd++;
-    d->fds.emplace(fd, std::make_unique<FileEntry>(ino, fh, flags));
+    d->fds.emplace(fd, std::make_shared<FileEntry>(ino, fh, flags));
     return fd;
 }
 
@@ -204,10 +209,36 @@ static uint64_t alloc_dh(DingoInstance* d, Ino ino, uint64_t fh) {
     return dh;
 }
 
-// Look up a FileEntry; returns nullptr if fd is not open.
-static FileEntry* get_file(DingoInstance* d, int fd) {
+class FileOpGuard {
+ public:
+    FileOpGuard() = default;
+    explicit FileOpGuard(std::shared_ptr<FileEntry> entry)
+        : entry_(std::move(entry)) {}
+    FileOpGuard(const FileOpGuard&) = delete;
+    FileOpGuard& operator=(const FileOpGuard&) = delete;
+    ~FileOpGuard() {
+        if (!entry_) return;
+        std::lock_guard<std::mutex> lock(entry_->gate_mu);
+        if (--entry_->inflight == 0 && entry_->closing) {
+            entry_->gate_cv.notify_all();
+        }
+    }
+    explicit operator bool() const { return entry_ != nullptr; }
+    FileEntry* operator->() const { return entry_.get(); }
+
+ private:
+    std::shared_ptr<FileEntry> entry_;
+};
+
+static FileOpGuard acquire_file(DingoInstance* d, int fd) {
+    std::lock_guard<std::mutex> table_lock(d->fd_mu);
     auto it = d->fds.find(fd);
-    return (it != d->fds.end()) ? it->second.get() : nullptr;
+    if (it == d->fds.end()) return {};
+    auto& entry = it->second;
+    std::lock_guard<std::mutex> gate_lock(entry->gate_mu);
+    if (entry->closing) return {};
+    ++entry->inflight;
+    return FileOpGuard(entry);
 }
 
 // Look up a DirState; returns nullptr if dh is not open.
@@ -433,12 +464,8 @@ ssize_t dingofs_read(uintptr_t h, int fd, void* buf, size_t count) {
     if (!h || !buf) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     std::lock_guard<std::mutex> fe_lk(fe->mu);
 
@@ -459,12 +486,8 @@ ssize_t dingofs_write(uintptr_t h, int fd,
     if (!h || !buf) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     std::lock_guard<std::mutex> fe_lk(fe->mu);
 
@@ -492,12 +515,8 @@ ssize_t dingofs_pread(uintptr_t h, int fd,
     if (!h || !buf) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
     // pread does not modify the file offset — no fe->mu needed for offset.
 
     DataBuffer data_buf;
@@ -515,12 +534,8 @@ ssize_t dingofs_pwrite(uintptr_t h, int fd,
     if (!h || !buf) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
     // pwrite does not modify the file offset — no fe->mu needed for offset.
 
     uint64_t wsize = 0;
@@ -536,12 +551,8 @@ off_t dingofs_lseek(uintptr_t h, int fd, off_t offset, int whence) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     std::lock_guard<std::mutex> fe_lk(fe->mu);
 
@@ -568,12 +579,8 @@ int dingofs_flush(uintptr_t h, int fd) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
     return to_err(d->client.Flush(fe->ino, fe->fh));
 }
 
@@ -581,12 +588,8 @@ int dingofs_fsync(uintptr_t h, int fd, int datasync) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
     return to_err(d->client.Fsync(fe->ino, datasync, fe->fh));
 }
 
@@ -594,13 +597,19 @@ int dingofs_close(uintptr_t h, int fd) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    std::unique_ptr<FileEntry> entry;
+    std::shared_ptr<FileEntry> entry;
     {
         std::lock_guard<std::mutex> lk(d->fd_mu);
         auto it = d->fds.find(fd);
         if (it == d->fds.end()) return -EBADF;
         entry = std::move(it->second);
         d->fds.erase(it);
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(entry->gate_mu);
+        entry->closing = true;
+        entry->gate_cv.wait(lock, [&] { return entry->inflight == 0; });
     }
 
     // Flush then release outside the fd table lock.
@@ -613,12 +622,8 @@ int dingofs_ftruncate(uintptr_t h, int fd, off_t length) {
     if (!h || length < 0) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     Attr in_attr{};
     in_attr.length = static_cast<uint64_t>(length);
@@ -658,12 +663,8 @@ int dingofs_fstat(uintptr_t h, int fd, struct stat* st) {
     if (!h || !st) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     Attr attr{};
     Status s = d->client.GetAttr(fe->ino, &attr);
@@ -1097,13 +1098,8 @@ int dingofs_ioctl(uintptr_t h, int fd, unsigned int cmd, void* arg) {
     if (!h || !arg) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    Ino ino;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        auto it = d->fds.find(fd);
-        if (it == d->fds.end()) return -EBADF;
-        ino = it->second->ino;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     // Decode direction and size from the cmd encoding (_IOC_DIR / _IOC_SIZE).
     //   bits 31:30 — direction: 0=none, 1=write(user→kernel), 2=read(kernel→user)
@@ -1117,6 +1113,6 @@ int dingofs_ioctl(uintptr_t h, int fd, unsigned int cmd, void* arg) {
     size_t      out_bufsz = (dir & 2u) ? size : 0;
 
     uint32_t uid = static_cast<uint32_t>(getuid());
-    return to_err(d->client.Ioctl(ino, uid, cmd, 0,
+    return to_err(d->client.Ioctl(fe->ino, uid, cmd, 0,
                                   in_buf, in_bufsz, out_buf, out_bufsz));
 }

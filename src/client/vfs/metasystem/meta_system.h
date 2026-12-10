@@ -32,6 +32,8 @@ namespace dingofs {
 namespace client {
 namespace vfs {
 
+class BlockingLane;
+
 class WarmupManager;
 
 struct DumpOption {
@@ -89,7 +91,15 @@ class MetaSystem {
 
   virtual Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
 
+  virtual bool TryFlushLocal(ContextSPtr, Ino, uint64_t, Status*) {
+    return false;
+  }
+
   virtual Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
+  virtual Status TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
+                               BlockingLane*) {
+    return Close(ctx, ino, fh);
+  }
 
   /**
    * Read the slices of a file meta

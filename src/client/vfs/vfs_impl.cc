@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "client/common/const.h"
+#include "client/vfs/common/blocking_lane.h"
 #include "client/vfs/common/file_size.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/components/uid_gid_mapper.h"
@@ -336,9 +337,11 @@ Status VFSImpl::SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& in_attr,
   // to storage first so the MDS truncate's zero-slices shadow them. Otherwise a
   // write still buffered here could land *after* the truncate and re-expose the
   // bytes the truncate was meant to drop.
+  InodeWriteBarrier::ExclusiveTicket ticket;
   if (set & kSetAttrSize) {
     DINGOFS_RETURN_NOT_OK(
         ValidateFileSize(vfs_hub_->GetFsInfo().chunk_size, in_attr.length));
+    ticket = write_barrier_.AcquireExclusive(ino);
     Status s = handle_manager_->FlushByIno(ino);
     if (!s.ok()) return s;
   }
@@ -373,6 +376,7 @@ Status VFSImpl::Fallocate(ContextSPtr ctx, Ino ino, int mode, uint64_t offset,
   // Same ordering requirement as truncate: PUNCH_HOLE / ZERO_RANGE write zero
   // slices that must shadow already-written data, so flush buffered writes
   // first — otherwise a late-flushed write lands after and survives the hole.
+  auto ticket = write_barrier_.AcquireExclusive(ino);
   Status s = handle_manager_->FlushByIno(ino);
   if (!s.ok()) return s;
 
@@ -422,6 +426,7 @@ Status VFSImpl::CopyFileRange(ContextSPtr ctx, Ino src_ino, uint64_t src_off,
 
   // Flush both files' buffered writes so MDS observes durable slices.
   // Use FlushByIno to cover all open handles for each inode.
+  auto tickets = write_barrier_.AcquireExclusivePair(src_ino, dst_ino);
   Status s = handle_manager_->FlushByIno(src_ino);
   if (!s.ok()) return s;
   if (dst_ino != src_ino) {
@@ -751,6 +756,7 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
   DINGOFS_RETURN_NOT_OK(
       ValidateFileRange(vfs_hub_->GetFsInfo().chunk_size, offset, size));
 
+  auto ticket = write_barrier_.AcquireWrite(ino);
   s = handle->resources.writer->Write(SpanScope::GetContext(span), buf, size,
                                       offset, out_wsize);
   // Use *out_wsize, not size: writer->Write may short-write (OK with
@@ -772,6 +778,102 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
   // in VFSWrapper's access log, the pool-pressure locality in SliceWriter, and
   // the failure rate in the vfs_write_buffer_alloc_fail_num metric.
   return s;
+}
+
+// The handle guard held by the caller keeps the writer alive through
+// completion.
+static void FlushWriterAsync(FileWriter* writer, bool recheck_clean_status,
+                             StatusCallback cb) {
+  if (!writer) return cb(Status::OK());
+  if (writer->TryFastCleanCheck()) {
+    return cb(recheck_clean_status ? writer->GetStatus() : Status::OK());
+  }
+  writer->AsyncFlush([writer, cb = std::move(cb)](Status s) {
+    cb(s.ok() ? writer->GetStatus() : s);
+  });
+}
+
+void VFSImpl::RunMetaFlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                                StatusCallback cb) {
+  Status s;
+  if (meta_system_->TryFlushLocal(ctx, ino, fh, &s)) return cb(s);
+  auto* lane = vfs_hub_->GetBlockingLane();
+  if (!lane || lane->IsOnBlockingLane())
+    return cb(meta_system_->Flush(ctx, ino, fh));
+
+  // Keep a callback for rejection; an accepted task owns its copy.
+  if (!lane->PostPostCommit([this, ctx, ino, fh, cb] {
+        cb(meta_system_->Flush(ctx, ino, fh));
+      })) {
+    cb(Status::Abort("blocking lane stopped"));
+  }
+}
+
+void VFSImpl::FlushFileAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                             FlushMode mode, StatusCallback cb) {
+  auto handle = handle_manager_->FindHandlerGuard(fh);
+  if (!handle || handle->ino != ino) {
+    handle = HandleGuard();
+    return cb(Status::BadFd("bad flush handle"));
+  }
+  auto* writer = handle->resources.writer;
+  auto done = [guard = std::make_shared<HandleGuard>(std::move(handle)),
+               cb = std::move(cb)](Status s) {
+    *guard = HandleGuard();
+    cb(std::move(s));
+  };
+  FlushWriterAsync(
+      writer, mode == FlushMode::kFlush,
+      [this, ctx, ino, fh, mode, done = std::move(done)](Status s) mutable {
+        if (!s.ok() || mode == FlushMode::kDataSync) return done(std::move(s));
+        RunMetaFlushAsync(ctx, ino, fh, std::move(done));
+      });
+}
+
+void VFSImpl::FsyncAsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh,
+                         StatusCallback cb) {
+  FlushFileAsync(ctx, ino, fh,
+                 datasync ? FlushMode::kDataSync : FlushMode::kFsync,
+                 std::move(cb));
+}
+
+void VFSImpl::FlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                         StatusCallback cb) {
+  if (IsInternalNode(ino)) return cb(Status::OK());
+  FlushFileAsync(ctx, ino, fh, FlushMode::kFlush, std::move(cb));
+}
+
+void VFSImpl::ReleaseAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                           StatusCallback cb) {
+  if (IsInternalNode(ino)) {
+    handle_manager_->ReleaseHandler(fh);
+    return cb(Status::OK());
+  }
+  auto handle = handle_manager_->FindHandlerForRelease(fh);
+  if (!handle) return cb(Status::OK());
+  if (handle->ino != ino) {
+    handle = HandleGuard();
+    return cb(Status::BadFd("bad release handle"));
+  }
+
+  auto* writer = handle->resources.writer;
+  auto* reader = handle->resources.reader;
+  const bool resources_detached = !reader && !writer;
+  if (reader) reader->Close();
+  auto after_flush = [this, ctx, ino, fh, resources_detached,
+                      guard = std::make_shared<HandleGuard>(std::move(handle)),
+                      cb = std::move(cb)](Status flush_status) {
+    Status close_status;
+    if (!resources_detached) {
+      close_status = meta_system_->TryAsyncClose(ctx, ino, fh,
+                                                 vfs_hub_->GetBlockingLane());
+    }
+    handle_manager_->ReleaseHandler(fh);
+    *guard = HandleGuard();
+    cb(!flush_status.ok() ? flush_status : close_status);
+  };
+  FlushWriterAsync(writer, /*recheck_clean_status=*/false,
+                   std::move(after_flush));
 }
 
 Status VFSImpl::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {

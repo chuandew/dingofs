@@ -108,6 +108,9 @@ DEFINE_int64(vfs_read_buffer_total_mb, 8192, "total read buffer size in MB");
 DEFINE_bool(fuse_use_single_thread, false, "use single thread for libfuse");
 DEFINE_validator(fuse_use_single_thread, brpc::PassValidate);
 
+DEFINE_bool(
+    vfs_fuse_async_flush, false,
+    "enable async libfuse reply for FuseOpFsync/FuseOpFlush/FuseOpRelease");
 DEFINE_bool(vfs_fuse_async_read, false,
             "enable async libfuse reply for FuseOpRead");
 DEFINE_bool(vfs_read_waiter_v2, true,

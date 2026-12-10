@@ -23,6 +23,7 @@
 #include <memory>
 
 #include "client/vfs/common/client_id.h"
+#include "client/vfs/common/inode_write_barrier.h"
 #include "client/vfs/data_buffer.h"
 #include "client/vfs/handle/handle_manager.h"
 #include "client/vfs/hub/vfs_hub.h"
@@ -115,10 +116,16 @@ class VFSImpl : public VFS {
                uint64_t offset, uint64_t fh, uint64_t* out_wsize) override;
 
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) override;
+  void FlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                  StatusCallback cb) override;
 
   Status Release(ContextSPtr ctx, Ino ino, uint64_t fh) override;
+  void ReleaseAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                    StatusCallback cb) override;
 
   Status Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) override;
+  void FsyncAsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh,
+                  StatusCallback cb) override;
 
   Status SetXattr(ContextSPtr ctx, Ino ino, const std::string& name,
                   const std::string& value, int flags) override;
@@ -163,11 +170,17 @@ class VFSImpl : public VFS {
   Status GetInfo(std::string* info) override;
 
  private:
+  friend class VFSAsyncFlushTest;
   friend class VFSImplTest;
 
   // Test-only constructor: inject a pre-built VFSHub.
   explicit VFSImpl(std::unique_ptr<VFSHub> hub);
 
+  enum class FlushMode { kFlush, kFsync, kDataSync };
+  void FlushFileAsync(ContextSPtr ctx, Ino ino, uint64_t fh, FlushMode mode,
+                      StatusCallback cb);
+  void RunMetaFlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                         StatusCallback cb);
   Status StartBrpcServer();
 
   Status StopBrpcServer();
@@ -224,6 +237,7 @@ class VFSImpl : public VFS {
   // the mount-time fs_info; runtime `updatefs --trash_days` requires remount.
   bool IsTrashVisible() const { return vfs_hub_->GetFsInfo().trash_days > 0; }
 
+  InodeWriteBarrier write_barrier_;
   const ClientId client_id_;
 
   // Filesystem-internal path mounted as the local mountpoint root.

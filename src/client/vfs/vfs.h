@@ -26,6 +26,7 @@
 
 #include "client/vfs/data_buffer.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/callback.h"
 #include "common/status.h"
 #include "common/trace/context.h"
 #include "common/trace/trace_manager.h"
@@ -144,10 +145,22 @@ class VFS {
                        uint64_t offset, uint64_t fh, uint64_t* out_wsize) = 0;
 
   virtual Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
+  virtual void FlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                          StatusCallback cb) {
+    cb(Flush(ctx, ino, fh));
+  }
 
   virtual Status Release(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
+  virtual void ReleaseAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                            StatusCallback cb) {
+    cb(Release(ctx, ino, fh));
+  }
 
   virtual Status Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) = 0;
+  virtual void FsyncAsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh,
+                          StatusCallback cb) {
+    cb(Fsync(ctx, ino, datasync, fh));
+  }
 
   virtual Status SetXattr(ContextSPtr ctx, Ino ino, const std::string& name,
                           const std::string& value, int flags) = 0;

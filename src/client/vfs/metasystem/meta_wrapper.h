@@ -110,6 +110,15 @@ class MetaWrapper {
 
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh);
 
+  bool TryFlushLocal(ContextSPtr ctx, Ino ino, uint64_t fh, Status* out) {
+    return target_->TryFlushLocal(ctx, ino, fh, out);
+  }
+
+  Status TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
+                       BlockingLane* lane) {
+    return target_->TryAsyncClose(ctx, ino, fh, lane);
+  }
+
   Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) {
     return target_->Close(ctx, ino, fh);
   }

@@ -23,6 +23,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace dingofs::client::vfs {
@@ -35,6 +36,9 @@ class BlockingLane {
   void Start();
   bool PostIoProducer(std::function<void()> fn);
   bool PostMetadata(std::function<void()> fn);
+  bool PostPostCommit(std::function<void()> fn) {
+    return PostMetadata(std::move(fn));
+  }
   void DrainIoProducers();
   void Stop();
   bool IsOnBlockingLane() const;
