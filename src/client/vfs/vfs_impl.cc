@@ -656,8 +656,8 @@ Status VFSImpl::Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
   Status s;
   auto handle = handle_manager_->FindHandlerGuard(fh);
   VFS_CHECK_HANDLE(handle.get(), ino, fh);
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("VFSImpl::Read",
-                                                          ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "VFSImpl::Read", ctx);
   // read .stats file data
   if (BAIDU_UNLIKELY(ino == kStatsIno)) {
     size_t file_size = handle->file_buffer.size;
@@ -697,8 +697,8 @@ Status VFSImpl::Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
     }
   }
 
-  s = handle->resources.reader->Read(SpanScope::GetContext(span), data_buffer,
-                                     size, offset, out_rsize);
+  s = handle->resources.reader->Read(SpanScope::GetContext(span, ctx),
+                                     data_buffer, size, offset, out_rsize);
   SpanScope::SetStatus(span, s);
 
   return s;
@@ -743,8 +743,8 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
   auto handle = handle_manager_->FindHandlerGuard(fh);
   VFS_CHECK_HANDLE(handle.get(), ino, fh);
 
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("VFSImpl::Write",
-                                                          ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "VFSImpl::Write", ctx);
 
   if (handle->resources.writer == nullptr) {
     LOG(ERROR) << "writer is null (read-only fh), ino: " << ino
@@ -757,15 +757,15 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
       ValidateFileRange(vfs_hub_->GetFsInfo().chunk_size, offset, size));
 
   auto ticket = write_barrier_.AcquireWrite(ino);
-  s = handle->resources.writer->Write(SpanScope::GetContext(span), buf, size,
-                                      offset, out_wsize);
+  s = handle->resources.writer->Write(SpanScope::GetContext(span, ctx), buf,
+                                      size, offset, out_wsize);
   // Use *out_wsize, not size: writer->Write may short-write (OK with
   // *out_wsize < size) when the page pool is exhausted mid-write. Metadata must
   // reflect only what is durable -- MetaSystem::Write extends the inode length
   // to offset + len, so passing the full size would claim bytes that were never
   // written (reads past the durable prefix would see a phantom hole).
   if (s.ok() && *out_wsize > 0) {
-    s = meta_system_->Write(SpanScope::GetContext(span), ino, buf, offset,
+    s = meta_system_->Write(SpanScope::GetContext(span, ctx), ino, buf, offset,
                             *out_wsize, fh);
     // Invalidate read cache for all handles of this inode in the written range,
     // so that no other open file descriptor can serve stale cached data.
@@ -788,9 +788,10 @@ static void FlushWriterAsync(FileWriter* writer, bool recheck_clean_status,
   if (writer->TryFastCleanCheck()) {
     return cb(recheck_clean_status ? writer->GetStatus() : Status::OK());
   }
-  writer->AsyncFlush([writer, cb = std::move(cb)](Status s) {
-    cb(s.ok() ? writer->GetStatus() : s);
-  });
+  writer->AsyncFlush([writer, cb = std::move(cb)](
+                         Status s) { cb(s.ok() ? writer->GetStatus() : s); },
+                     FLAGS_vfs_inline_submit ? ExecHint::kInlineSubmit
+                                             : ExecHint::kBackground);
 }
 
 void VFSImpl::RunMetaFlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,

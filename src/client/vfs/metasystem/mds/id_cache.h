@@ -33,6 +33,7 @@ class IdCache {
           uint32_t batch_size = FLAGS_vfs_id_cache_batch_size)
       : name_(name), mds_client_(mds_client), batch_size_(batch_size) {}
 
+  bool TryGenIDLocal(uint64_t& id);
   bool GenID(uint64_t& id);
   bool GenID(uint32_t num, uint64_t& id);
 

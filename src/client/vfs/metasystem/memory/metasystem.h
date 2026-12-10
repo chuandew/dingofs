@@ -228,6 +228,10 @@ class MemoryMetaSystem : public vfs::MetaSystem {
 
   Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
+  bool TryNewSliceIdLocal(Ino ino, uint64_t* id) override;
+  bool TryReadSliceLocal(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
+                         std::vector<Slice>* slices, uint64_t* version,
+                         Status* out) override;
   Status ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                    std::vector<Slice>* slices, uint64_t& version) override;
   Status NewSliceId(ContextSPtr ctx, Ino ino, uint64_t* id) override;

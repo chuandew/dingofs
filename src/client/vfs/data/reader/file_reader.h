@@ -65,17 +65,18 @@ class FileReader {
   // caller should ensure ReleaseRef called outside of lock
   void ReleaseRef();
 
-  Ino GetIno() const { return ino_; }
   bool HasEverRead() const {
-    return ever_read_.load(std::memory_order_acquire);
+    return ever_read_.load(std::memory_order_seq_cst);
   }
+
+  Ino GetIno() const { return ino_; }
 
  private:
   struct AsyncRead;
   friend class VFSAsyncFlushTest;
   friend class FileReaderAsyncTest;
-  friend class FileReaderTestPeer;
   friend class ReaderRegistryTest;
+  friend class FileReaderTestPeer;
 
   Status GetAttr(ContextSPtr ctx, Attr* attr);
 
@@ -90,12 +91,13 @@ class FileReader {
   int64_t UsedMem() const;
   double UsedRatio() const;
 
+  void DoReadRequstInline(ContextSPtr ctx, ReadRequestSptr req);
   // Posts DoReadRequst to the read executor; takes no locks itself.
-  void RunReadRequest(ReadRequestSptr req);
+  void RunReadRequest(ContextSPtr ctx, ReadRequestSptr req);
   // Run on executor threads WITHOUT mutex_; they only take req->mutex. This is
   // why cleanup eligibility must be re-established under mutex_ before erase.
-  void OnReadRequestComplete(ReadRequestSptr req, Status s);
-  void DoReadRequst(ReadRequestSptr req);
+  void OnReadRequestComplete(ContextSPtr ctx, ReadRequestSptr req, Status s);
+  void DoReadRequst(ContextSPtr ctx, ReadRequestSptr req);
 
   // Caller must hold mutex_.
   ReadRequestSptr NewReadRequest(int64_t s, int64_t e);
@@ -124,6 +126,10 @@ class FileReader {
   void CleanUpRequest(ContextSPtr ctx, const FileRange& frange,
                       std::vector<ReadRequestSptr>& retired);
 
+  // Caller holds mutex_ and releases retired references after unlocking.
+  void ReclaimIdleLocked(const FileRange& keep,
+                         std::vector<ReadRequestSptr>& retired);
+
   void ReleasePartialRequests(const std::vector<PartialReadRequest>& reqs);
   bool AppendReady(const FileRange& range, IOBuffer* buffer);
   VFSHub* vfs_hub_;
@@ -134,6 +140,7 @@ class FileReader {
   const int32_t block_size_{0};
 
   std::atomic<int64_t> refs_{0};
+  std::atomic<bool> ever_read_{false};
 
   // Guards the two warmup watermarks below: CheckPrefetch runs before Read
   // takes mutex_, and check-plus-advance must be atomic across readers.
@@ -142,7 +149,6 @@ class FileReader {
   uint64_t last_intime_warmup_trigger_{0};
 
   std::atomic<bool> closing_{false};
-  std::atomic<bool> ever_read_{false};
 
   // Track only active multi-slot snapshots. Each records the most recent
   // overlapping invalidation, so unrelated writes cannot evict its history.
@@ -154,6 +160,7 @@ class FileReader {
   std::vector<ReadVersion*> active_versions_;
   std::mutex mutex_;
   std::unique_ptr<ReadaheadPoclicy> policy_;
+  uint64_t last_cleanup_sec_{0};  // Guarded by mutex_.
   // TODO : use dec/inc refs
   // seq -> ReadRequestSptr
   std::map<int64_t, ReadRequestSptr> requests_;

@@ -113,6 +113,12 @@ DEFINE_bool(
     "enable async libfuse reply for FuseOpFsync/FuseOpFlush/FuseOpRelease");
 DEFINE_bool(vfs_fuse_async_read, false,
             "enable async libfuse reply for FuseOpRead");
+DEFINE_bool(vfs_inline_submit, false,
+            "submit foreground flush/read inline on caller thread without "
+            "FlushExecutor/ReadExecutor hop");
+DEFINE_bool(vfs_inline_completion, false,
+            "collapse upload/read/commit completion hops onto a single "
+            "CompletionLane handoff or inline on normal worker");
 DEFINE_bool(vfs_read_waiter_v2, true,
             "enable C++17 non-blocking ReadMemPool async backpressure and "
             "immutable read slots");

@@ -27,6 +27,13 @@ namespace meta {
 
 DEFINE_uint32(vfs_id_cache_batch_size, 100000, "id cache batch size");
 
+bool IdCache::TryGenIDLocal(uint64_t& id) {
+  utils::WriteLockGuard lk(lock_);
+  if (next_id_ >= last_alloc_id_) return false;
+  id = next_id_++;
+  return true;
+}
+
 bool IdCache::GenID(uint64_t& id) { return GenID(1, id); }
 
 bool IdCache::GenID(uint32_t num, uint64_t& id) {

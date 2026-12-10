@@ -16,6 +16,7 @@
 
 #include "client/vfs/data/writer/file_writer.h"
 
+#include <butil/compiler_specific.h>
 #include <bvar/reducer.h>
 #include <fmt/format.h>
 #include <glog/logging.h>
@@ -30,6 +31,7 @@
 
 #include "client/vfs/common/async_util.h"
 #include "client/vfs/data/writer/chunk_writer.h"
+#include "client/vfs/data/writer/task/file_flush_task.h"
 #include "client/vfs/hub/vfs_hub.h"
 #include "common/writemempool/write_mem_pool.h"
 
@@ -119,10 +121,10 @@ Status FileWriter::Close() {
 
   VLOG(9) << fmt::format("{} FileWriter closed ", uuid_);
 
-  while (writers_count_ > 0 || !inflight_flush_tasks_.empty()) {
+  while (writers_count_ > 0 || inflight_flushes_ != 0) {
     VLOG(1) << fmt::format(
         "{} Close waiting, writers_count_: {}, inflight_flush_task_count_: {}",
-        uuid_, writers_count_, inflight_flush_tasks_.size());
+        uuid_, writers_count_, inflight_flushes_);
     cv_.wait(lg);
   }
 
@@ -179,23 +181,22 @@ Status FileWriter::Write(ContextSPtr ctx, const char* buf, uint64_t size,
   // returns NoSpace -> ENOSPC instead of blocking the FUSE syscall forever.
   DINGOFS_RETURN_NOT_OK(ApplyWriteBufferThrottle(vfs_hub_->GetWriteMemPool()));
 
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_) {
-      return Status::BadFd("file already closed");
-    } else {
-      writers_count_++;
-    }
-  }
-
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("FileWriter::Write",
-                                                          ctx->GetTraceSpan());
-
   int32_t chunk_size = GetChunkSize();
   CHECK(chunk_size > 0) << "chunk size not allow 0";
 
   int64_t chunk_index = offset / chunk_size;
   int32_t chunk_offset = static_cast<int32_t>(offset % chunk_size);
+
+  ChunkWriter* chunk = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (closed_) return Status::BadFd("file already closed");
+    ++writers_count_;
+    if (size > 0) chunk = GetOrCreateChunkWriterLocked(chunk_index);
+  }
+
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileWriter::Write", ctx);
 
   VLOG(3) << "File::Write, ino: " << ino_ << ", buf: " << Helper::Char2Addr(buf)
           << ", size: " << size << ", offset: " << offset
@@ -210,8 +211,7 @@ Status FileWriter::Write(ContextSPtr ctx, const char* buf, uint64_t size,
     int32_t write_size = static_cast<int32_t>(
         std::min(size, static_cast<uint64_t>(chunk_size - chunk_offset)));
 
-    ChunkWriter* chunk = GetOrCreateChunkWriter(chunk_index);
-    s = chunk->Write(SpanScope::GetContext(span), pos, write_size,
+    s = chunk->Write(SpanScope::GetContext(span, ctx), pos, write_size,
                      chunk_offset);
     if (!s.ok()) {
       // Detail-only: this chunk stopped the write (surfaces as a short write if
@@ -236,6 +236,10 @@ Status FileWriter::Write(ContextSPtr ctx, const char* buf, uint64_t size,
     offset += write_size;
     chunk_index = static_cast<int64_t>(offset / chunk_size);
     chunk_offset = static_cast<int32_t>(offset % chunk_size);
+    if (size > 0) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      chunk = GetOrCreateChunkWriterLocked(chunk_index);
+    }
   }
 
   {
@@ -244,7 +248,8 @@ Status FileWriter::Write(ContextSPtr ctx, const char* buf, uint64_t size,
       ++write_generation_;
     }
     writers_count_--;
-    if (closed_ && writers_count_ == 0 && inflight_flush_tasks_.empty()) {
+    if (BAIDU_UNLIKELY(closed_ && writers_count_ == 0 &&
+                       inflight_flushes_ == 0)) {
       cv_.notify_all();
     }
   }
@@ -266,9 +271,7 @@ int32_t FileWriter::GetChunkSize() const {
   return vfs_hub_->GetFsInfo().chunk_size;
 }
 
-ChunkWriter* FileWriter::GetOrCreateChunkWriter(int64_t chunk_index) {
-  std::lock_guard<std::mutex> lock(mutex_);
-
+ChunkWriter* FileWriter::GetOrCreateChunkWriterLocked(int64_t chunk_index) {
   auto iter = chunk_writers_.find(chunk_index);
   if (iter != chunk_writers_.end()) {
     return iter->second;
@@ -279,111 +282,84 @@ ChunkWriter* FileWriter::GetOrCreateChunkWriter(int64_t chunk_index) {
   }
 }
 
-void FileWriter::FileFlushTaskDone(uint64_t file_flush_id,
-                                   uint64_t target_generation,
-                                   StatusCallback cb, Status status) {
-  if (!status.ok()) {
+void FileWriter::OnFlushDone(uint64_t file_flush_id, uint64_t target_generation,
+                             StatusCallback cb, Status status) {
+  if (BAIDU_UNLIKELY(!status.ok())) {
     SetStatusIfBroken(status);
+    LOG(WARNING) << "File::AsyncFlush failed, ino: " << ino_
+                 << ", file_flush_id: " << file_flush_id
+                 << ", status: " << status.ToString();
   }
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto iter = inflight_flush_tasks_.find(file_flush_id);
-    CHECK(iter != inflight_flush_tasks_.end());
-    if (!status.ok()) {
-      LOG(WARNING) << "File::AsyncFlush Failed, ino: " << ino_
-                   << ", file_flush_id: " << file_flush_id
-                   << ", flush_task: " << iter->second->ToString()
-                   << ", status: " << status.ToString();
-    }
-
     if (status.ok()) {
       flushed_generation_ = std::max(flushed_generation_, target_generation);
     }
-
-    inflight_flush_tasks_.erase(iter);
-
-    if (closed_ && writers_count_ == 0 && inflight_flush_tasks_.empty()) {
+    --inflight_flushes_;
+    if (BAIDU_UNLIKELY(closed_ && writers_count_ == 0 &&
+                       inflight_flushes_ == 0)) {
       cv_.notify_all();
     }
   }
-
-  cb(status);
+  cb(std::move(status));
 }
 
-void FileWriter::AsyncFlush(StatusCallback cb) {
-  uint64_t file_flush_id = file_flush_id_gen.fetch_add(1);
-  VLOG(3) << "File::AsyncFlush start ino: " << ino_
-          << ", file_flush_id: " << file_flush_id;
-
-  FileFlushTask* flush_task{nullptr};
-  uint64_t chunk_count = 0;
-  uint64_t target_generation = 0;
-  bool closed = false;
-
+void FileWriter::AsyncFlush(StatusCallback cb, ExecHint hint) {
+  const auto file_flush_id =
+      file_flush_id_gen.fetch_add(1, std::memory_order_relaxed);
+  ChunkWriter* single_chunk = nullptr;
+  FileFlushTask::Chunks chunks;
+  uint64_t target_generation;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    target_generation = write_generation_;
-    if (closed_) {
-      closed = true;
-      LOG(INFO) << fmt::format(
-          "{} File::AsyncFlush skip becaue file already closed", uuid_);
-    } else {
-      chunk_count = chunk_writers_.size();
-      if (chunk_count > 0) {
-        // TODO: maybe we only need chunk index
-        // copy chunk_writers_
-        auto flush_task_unique_ptr = std::make_unique<FileFlushTask>(
-            ino_, file_flush_id, chunk_writers_);
-        flush_task = flush_task_unique_ptr.get();
-
-        CHECK(inflight_flush_tasks_
-                  .emplace(file_flush_id, std::move(flush_task_unique_ptr))
-                  .second);
-      }
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (closed_ || chunk_writers_.empty()) {
+      auto status =
+          closed_ ? Status::BadFd("file already closed") : Status::OK();
+      lock.unlock();
+      cb(std::move(status));
+      return;
     }
+    if (chunk_writers_.size() == 1) {
+      single_chunk = chunk_writers_.begin()->second;
+    } else {
+      chunks.assign(chunk_writers_.begin(), chunk_writers_.end());
+    }
+    target_generation = write_generation_;
+    ++inflight_flushes_;
   }
-
-  if (closed) {
-    cb(Status::BadFd("file already closed"));
-    return;
-  }
-
-  if (flush_task == nullptr) {
-    VLOG(3) << fmt::format(
-        "{} File::AsyncFlush end file_flush_id: {}, chunk_count: {} calling "
-        "callback directly",
-        uuid_, file_flush_id, chunk_count);
-    // chunk_writers_ only grows after a successful write reaches a chunk.
-    // Therefore an empty writer has no generation that needs flushing.
-    DCHECK_EQ(target_generation, 0);
-    cb(Status::OK());
-    return;
-  }
-
-  CHECK_NOTNULL(flush_task);
 
   AcquireRef();
-  flush_task->RunAsync([this, file_flush_id, target_generation,
-                        rcb = std::move(cb)](Status status) {
-    VLOG(3) << "File::AsyncFlush end ino: " << ino_
-            << ", file_flush_id: " << file_flush_id
-            << ", status: " << status.ToString();
-    FileFlushTaskDone(file_flush_id, target_generation, rcb, std::move(status));
+  auto done = [this, file_flush_id, target_generation,
+               cb = std::move(cb)](Status s) mutable {
+    OnFlushDone(file_flush_id, target_generation, std::move(cb), std::move(s));
     ReleaseRef();
-  });
+  };
+  if (single_chunk) {
+    single_chunk->FlushAsync(std::move(done), hint);
+    return;
+  }
+  auto task =
+      std::make_shared<FileFlushTask>(ino_, file_flush_id, std::move(chunks));
+  task->RunAsync(
+      [task, done = std::move(done)](Status s) mutable { done(std::move(s)); },
+      hint);
 }
 
 Status FileWriter::Flush() {
+  ChunkWriter::AssertCanSyncFlush();
   Status s;
   Synchronizer sync;
-  AsyncFlush(sync.AsStatusCallBack(s));
+  AsyncFlush(sync.AsStatusCallBack(s), FLAGS_vfs_inline_submit
+                                           ? ExecHint::kInlineSubmit
+                                           : ExecHint::kBackground);
   sync.Wait();
   return s;
 }
 
 Status FileWriter::GetStatus() const {
-  if (!broken_.load(std::memory_order_acquire)) return Status::OK();
+  if (BAIDU_LIKELY(!broken_.load(std::memory_order_acquire)))
+    return Status::OK();
   std::lock_guard<std::mutex> lg(status_mutex_);
   return file_status_;
 }
@@ -425,12 +401,14 @@ void FileWriter::RunPeriodicFlush() {
     }
   }
 
-  AsyncFlush([this](Status s) {
-    if (!s.ok()) {
-      LOG(ERROR) << fmt::format("{} RunPeriodicFlush failed, status: {}", uuid_,
-                                s.ToString());
-    }
-  });
+  AsyncFlush(
+      [this](Status s) {
+        if (!s.ok()) {
+          LOG(ERROR) << fmt::format("{} RunPeriodicFlush failed, status: {}",
+                                    uuid_, s.ToString());
+        }
+      },
+      ExecHint::kBackground);
 
   SchedulePeriodicFlush();
 }

@@ -968,6 +968,32 @@ Status MDSMetaSystem::TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
   return Status::OK();
 }
 
+static bool ReadCompletedChunk(const ChunkSetSPtr& chunks, uint64_t index,
+                               std::vector<Slice>* slices, uint64_t& version) {
+  auto chunk = chunks->Get(index);
+  if (!chunk || !chunk->IsCompleted()) return false;
+  *slices = chunk->GetAllSlice(version);
+  return true;
+}
+
+bool MDSMetaSystem::TryNewSliceIdLocal(Ino ino, uint64_t* id) {
+  AssertStop();
+  return id_cache_.TryGenIDLocal(*id);
+}
+
+bool MDSMetaSystem::TryReadSliceLocal(ContextSPtr ctx, Ino ino, uint64_t index,
+                                      uint64_t fh, std::vector<Slice>* slices,
+                                      uint64_t* version, Status* out) {
+  AssertStop();
+  auto session = file_session_map_.GetSession(ino);
+  if (!session ||
+      !ReadCompletedChunk(session->GetChunkSet(), index, slices, *version)) {
+    return false;
+  }
+  *out = Status::OK();
+  return true;
+}
+
 Status MDSMetaSystem::ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                                 uint64_t fh, std::vector<Slice>* slices,
                                 uint64_t& version) {
@@ -1015,10 +1041,7 @@ Status MDSMetaSystem::ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
   auto chunk_set = file_session->GetChunkSet();
 
   do {
-    auto chunk = chunk_set->Get(index);
-    if (chunk != nullptr && chunk->IsCompleted()) {
-      *slices = chunk->GetAllSlice(version);
-
+    if (ReadCompletedChunk(chunk_set, index, slices, version)) {
       LOG_DEBUG << fmt::format(
           "[meta.fs.{}.{}.{}] readslice, version({}) slices({}).", ino, fh,
           index, version, Helper::ToString(*slices));

@@ -306,7 +306,9 @@ void HandleManager::FlushByInoAsync(Ino ino, StatusCallback cb) {
     cb(std::move(s));
   };
   if (writer->TryFastCleanCheck()) return finish(Status::OK());
-  writer->AsyncFlush(std::move(finish));
+  writer->AsyncFlush(std::move(finish), FLAGS_vfs_inline_submit
+                                            ? ExecHint::kInlineSubmit
+                                            : ExecHint::kBackground);
 }
 
 Status HandleManager::FlushByIno(Ino ino) {

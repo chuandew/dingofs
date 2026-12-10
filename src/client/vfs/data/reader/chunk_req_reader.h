@@ -54,11 +54,13 @@ struct BlockCacheReadReq {
 using BlockCacheReadReqUPtr = std::unique_ptr<BlockCacheReadReq>;
 
 struct ReaderSharedState {
-  std::atomic<uint64_t> total;
-  std::atomic<uint64_t> num_done;
+  explicit ReaderSharedState(std::vector<BlockCacheReadReqUPtr> reqs)
+      : remaining(reqs.size() + 1),
+        block_results(reqs.size()),
+        block_cache_reqs(std::move(reqs)) {}
 
-  std::mutex mtx;
-  Status status;
+  std::atomic<uint64_t> remaining;
+  std::vector<Status> block_results;
   SpanScopeSPtr read_span;
   std::vector<BlockCacheReadReqUPtr> block_cache_reqs;
 };
@@ -84,6 +86,7 @@ class ChunkReqReader {
   void ProcessBlockCacheReadReq(ContextSPtr ctx, ReaderSharedState* shared,
                                 BlockCacheReadReq* block_cache_req);
 
+  void ArriveBlock(ReaderSharedState* shared);
   // delete shared
   void OnAllBlocksComplete(ReaderSharedState* shared);
   void OnBlockReadComplete(ReaderSharedState* shared, BlockCacheReadReq* req,

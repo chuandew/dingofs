@@ -498,6 +498,18 @@ Status MemoryMetaSystem::Close(ContextSPtr ctx, Ino ino, uint64_t fh) {
   return Status::OK();
 }
 
+bool MemoryMetaSystem::TryNewSliceIdLocal(Ino ino, uint64_t* id) {
+  return file_chunk_map_.NewSliceId(id).ok();
+}
+
+bool MemoryMetaSystem::TryReadSliceLocal(ContextSPtr ctx, Ino ino,
+                                         uint64_t index, uint64_t fh,
+                                         std::vector<Slice>* slices,
+                                         uint64_t* version, Status* out) {
+  *out = ReadSlice(ctx, ino, index, fh, slices, *version);
+  return true;
+}
+
 Status MemoryMetaSystem::ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                                    uint64_t fh, std::vector<Slice>* slices,
                                    uint64_t& version) {

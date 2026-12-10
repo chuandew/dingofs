@@ -30,6 +30,8 @@
 #include <utility>
 #include <vector>
 
+#include "client/vfs/common/blocking_lane.h"
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/hub/vfs_hub.h"
 #include "client/vfs/vfs_meta.h"
@@ -70,7 +72,18 @@ BlockData* SliceWriter::CreateBlockDataUnlocked(uint32_t block_index,
 
 // --- slice_id async pre-allocation ---
 
+bool SliceWriter::TryPrepareSliceIdLocal() {
+  uint64_t sid = 0;
+  if (!vfs_hub_->GetMetaSystem()->TryNewSliceIdLocal(context_.ino, &sid))
+    return false;
+  CHECK_GT(sid, 0);
+  slice_id_state_->Publish(sid);
+  return true;
+}
+
 void SliceWriter::StartPrepareSliceId() {
+  if (TryPrepareSliceIdLocal()) return;
+
   auto state = slice_id_state_;
   auto* meta = vfs_hub_->GetMetaSystem();
   auto* trace_manager = vfs_hub_->GetTraceManager();
@@ -112,8 +125,17 @@ void SliceWriter::StartPrepareSliceId() {
 
 Status SliceWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
                           int32_t chunk_offset) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("SliceWriter::Write",
-                                                          ctx->GetTraceSpan());
+  std::vector<PendingBlockUpload> uploads;
+  Status status = Write(std::move(ctx), buf, size, chunk_offset, &uploads);
+  for (auto& upload : uploads) SubmitBlockUpload(vfs_hub_, std::move(upload));
+  return status;
+}
+
+Status SliceWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
+                          int32_t chunk_offset,
+                          std::vector<PendingBlockUpload>* out_uploads) {
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "SliceWriter::Write", ctx);
 
   int32_t end_in_chunk = chunk_offset + size;
 
@@ -121,126 +143,87 @@ Status SliceWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
                          UUID(), chunk_offset, end_in_chunk, size);
 
   CHECK_GT(size, 0);
-  CHECK_EQ(chunk_offset, End()) << fmt::format(
-      "{} Unexpected chunk offset: {}, End(): {}, chunk_offset_: {}",
-      ToString(), chunk_offset, End(), chunk_offset_);
-
   int32_t block_size = context_.block_size;
   int32_t slice_internal_offset = chunk_offset - chunk_offset_;
   uint32_t block_index = slice_internal_offset / block_size;
   int32_t block_offset = slice_internal_offset % block_size;
 
-  // One memcpy unit in phase 2: which block, where in it, from where in buf.
-  struct BlockApply {
+  std::lock_guard<std::mutex> lock(write_flush_mutex_);
+  CHECK_EQ(chunk_offset, chunk_offset_ + len_) << ToStringUnlocked();
+  CHECK(!flush_requested_) << fmt::format(
+      "{} Write called after FlushAsync closed the write epoch", UUID());
+  ctx = SpanScope::GetContext(span, ctx);
+  Status status;
+  if (size <= block_size - block_offset) {
+    BlockData* block = FindBlockDataUnlocked(block_index);
+    const bool created = block == nullptr;
+    if (created) block = CreateBlockDataUnlocked(block_index, block_offset);
+    status = block->ReservePages(size, block_offset, nullptr);
+    if (status.ok()) {
+      block->ApplyWrite(ctx, buf, size, block_offset);
+    } else if (created) {
+      block_datas_.erase(block_index);
+    }
+  } else {
+    status =
+        WriteMultipleBlocksUnlocked(ctx, buf, size, block_index, block_offset);
+  }
+  if (!status.ok()) {
+    LOG(INFO) << fmt::format(
+        "{} Write reserve failed, rolled back chunk_range: [{}-{}], status: {}",
+        UUID(), chunk_offset, end_in_chunk, status.ToString());
+    return status;
+  }
+
+  len_ += size;
+  if (len_ >= block_size) FlushUpTo(ctx, len_, out_uploads);
+  return Status::OK();
+}
+
+Status SliceWriter::WriteMultipleBlocksUnlocked(const ContextSPtr& ctx,
+                                                const char* buf, int32_t size,
+                                                uint32_t block_index,
+                                                int32_t block_offset) {
+  struct Reservation {
     BlockData* block;
     const char* buf;
     int32_t size;
-    int32_t block_offset;
-  };
-  // Pages this call newly reserved in a block -- the rollback unit.
-  struct Reserved {
-    BlockData* block;
+    int32_t offset;
     std::vector<uint32_t> pages;
+    bool created_block;
   };
-
-  {
-    std::lock_guard<std::mutex> lg(write_flush_mutex_);
-    CHECK(!flush_requested_) << fmt::format(
-        "{} Write called after FlushAsync closed the write epoch", UUID());
-
-    std::vector<BlockApply> applies;
-    std::vector<Reserved> reserved;        // every block's new pages this call
-    std::vector<uint32_t> created_blocks;  // BlockData newly created this call
-
-    // ---- Phase 1: reserve pages across ALL blocks (allocate only) ----
-    // Nothing is memcpy'd and len_ is untouched, so any pool miss can be fully
-    // rolled back, leaving zero visible state -- a same-offset retry stays
-    // clean (no contiguity CHECK trip) and flush can't pick up a half-write.
-    Status fail_status;
-    bool failed = false;
-    {
-      uint32_t bi = block_index;
-      int32_t bo = block_offset;
-      const char* p = buf;
-      int32_t remain_len = size;
-      while (remain_len > 0) {
-        int32_t write_size = std::min(remain_len, block_size - bo);
-
-        BlockData* block = FindBlockDataUnlocked(bi);
-        if (block == nullptr) {
-          block = CreateBlockDataUnlocked(bi, bo);
-          created_blocks.push_back(bi);
-        }
-
-        std::vector<uint32_t> pages;
-        Status s = block->ReservePages(write_size, bo, &pages);
-        reserved.push_back({block, std::move(pages)});
-        if (!s.ok()) {
-          fail_status = s;
-          failed = true;
-          break;
-        }
-        applies.push_back({block, p, write_size, bo});
-
-        remain_len -= write_size;
-        p += write_size;
-        bo = 0;
-        ++bi;
-      }
-    }
-
-    // ---- Rollback: free this call's new pages, drop this call's new blocks
-    // ----
-    if (failed) {
+  std::vector<Reservation> reserved;
+  while (size > 0) {
+    const int32_t n = std::min(size, context_.block_size - block_offset);
+    auto* block = FindBlockDataUnlocked(block_index);
+    const bool created = block == nullptr;
+    if (created) block = CreateBlockDataUnlocked(block_index, block_offset);
+    reserved.push_back({block, buf, n, block_offset, {}, created});
+    Status s = block->ReservePages(n, block_offset, &reserved.back().pages);
+    if (!s.ok()) {
       for (auto it = reserved.rbegin(); it != reserved.rend(); ++it) {
         it->block->RollbackPages(it->pages);
+        if (it->created_block) block_datas_.erase(it->block->BlockIndex());
       }
-      for (auto it = created_blocks.rbegin(); it != created_blocks.rend();
-           ++it) {
-        block_datas_.erase(*it);
-      }
-      // Page pool could not back this slice; record the rolled-back range so
-      // the locality is visible by default (the VFSImpl boundary log only knows
-      // the whole-write offset/size, not which slice failed).
-      LOG(INFO) << fmt::format(
-          "{} Write reserve failed, rolled back chunk_range: [{}-{}], "
-          "status: {}",
-          UUID(), chunk_offset, end_in_chunk, fail_status.ToString());
-      return fail_status;
+      return s;
     }
-
-    // ---- Phase 2: every page exists -- memcpy + bump each BlockData::len_
-    // ----
-    for (const auto& a : applies) {
-      a.block->ApplyWrite(SpanScope::GetContext(span), a.buf, a.size,
-                          a.block_offset);
-    }
-
-    // ---- Publish slice len (only after full success) ----
-    // chunk_offset_ is const (forward-append only); only len_ grows.
-    int32_t old_len = len_;
-    len_ += size;
-    VLOG(4) << fmt::format("{} Update slice data, old_len: {}, updated: {}",
-                           UUID(), old_len, ToStringUnlocked());
-
-    // ---- Trigger streaming upload ----
-    // flush_requested_ was checked under this same lock, so this writer still
-    // belongs to its write epoch. ChunkWriter normally enforces the same
-    // ownership transition; the local CHECK makes violations fail loudly.
-    if (len_ >= context_.block_size) {
-      FlushUpTo(len_);
-    }
+    size -= n;
+    buf += n;
+    ++block_index;
+    block_offset = 0;
   }
 
-  VLOG(4) << fmt::format("{} End writing chunk_range: [{}-{}], len: {}", UUID(),
-                         chunk_offset, end_in_chunk, size);
-
+  // Publish bytes only after every block has reserved its pages.
+  for (const auto& r : reserved) {
+    r.block->ApplyWrite(ctx, r.buf, r.size, r.offset);
+  }
   return Status::OK();
 }
 
 // --- FlushUpTo: upload all blocks with end <= written_len ---
 
-void SliceWriter::FlushUpTo(int32_t written_len) {
+void SliceWriter::FlushUpTo(const ContextSPtr& ctx, int32_t written_len,
+                            std::vector<PendingBlockUpload>* out_uploads) {
   uint64_t sid = slice_id_state_->Get();
   if (sid == 0) {
     LOG(INFO) << fmt::format(
@@ -250,7 +233,7 @@ void SliceWriter::FlushUpTo(int32_t written_len) {
   }
 
   int32_t block_size = context_.block_size;
-  uint32_t blocks_uploaded = 0;
+  uint32_t blocks_registered = 0;
 
   for (auto it = block_datas_.begin(); it != block_datas_.end();) {
     int32_t end = (it->first + 1) * block_size;
@@ -259,94 +242,87 @@ void SliceWriter::FlushUpTo(int32_t written_len) {
           .index = it->first,
           .size = static_cast<uint32_t>(it->second->Len()),
           .start_us = static_cast<uint64_t>(butil::cpuwide_time_us())});
-      BlockData* raw = it->second.release();
-
-      SubmitBlockUpload(sid, it->first, raw);
+      out_uploads->push_back(
+          {flush_barrier_, ctx, sid, it->first, std::move(it->second)});
 
       it = block_datas_.erase(it);
-      ++blocks_uploaded;
+      ++blocks_registered;
     } else {
       ++it;
     }
   }
 
-  if (blocks_uploaded > 0) {
+  if (blocks_registered > 0) {
     VLOG(2) << fmt::format(
-        "{} FlushUpTo uploaded={}, remaining={}, written_len={}", UUID(),
-        blocks_uploaded, block_datas_.size(), written_len);
+        "{} FlushUpTo registered={}, remaining={}, written_len={}", UUID(),
+        blocks_registered, block_datas_.size(), written_len);
   }
 }
 
 // --- Async block upload ---
 
-void SliceWriter::SubmitBlockUpload(uint64_t slice_id, uint32_t block_index,
-                                    BlockData* block_data) {
+void SliceWriter::SubmitBlockUpload(VFSHub* hub, PendingBlockUpload upload) {
   auto span =
-      vfs_hub_->GetTraceManager()->StartSpan("SliceWriter::SubmitBlockUpload");
-
-  BlockKey key(slice_id, block_index, block_data->Len());
-  BlockHandle handle(context_.fs_id, key);
-
+      hub->GetTraceManager()->StartSpan("SliceWriter::SubmitBlockUpload");
+  const auto& context = upload.block_data->GetSliceContext();
+  const Ino ino = context.ino;
+  BlockKey key(upload.slice_id, upload.block_index, upload.block_data->Len());
   PutReq req;
-  req.handle = handle;
-  req.data = block_data->ToIOBuffer();
+  req.handle = BlockHandle(context.fs_id, key);
+  req.data = upload.block_data->ToIOBuffer();
+  req.write_back = FLAGS_vfs_data_writeback ||
+                   hub->GetFileSuffixWatcher()->ShouldWriteback(ino);
 
-  bool writeback = FLAGS_vfs_data_writeback;
-  if (!writeback) {
-    writeback = vfs_hub_->GetFileSuffixWatcher()->ShouldWriteback(context_.ino);
-  }
-  req.write_back = writeback;
-
-  VLOG(4) << fmt::format("{} SubmitBlockUpload key={}, block_index={}, len={}",
-                         UUID(), key.StoreKey(), block_index,
-                         block_data->Len());
-
-  auto barrier = flush_barrier_;
-  auto* cb_executor = vfs_hub_->GetCBExecutor();
-  std::string uuid = UUID();
-  std::string store_key = key.StoreKey();
-
-  // VFSHub drains BlockStore before CBExecutor. Upload callbacks retain only
-  // the barrier, immutable diagnostics, and BlockData, never SliceWriter.
-  auto on_done = [barrier = std::move(barrier), block_data, span, cb_executor,
-                  uuid = std::move(uuid),
-                  store_key = std::move(store_key)](Status s) mutable {
-    SpanScope::End(span);
-    cb_executor->Execute(
-        [barrier = std::move(barrier), block_data, uuid = std::move(uuid),
-         store_key = std::move(store_key), s = std::move(s)]() mutable {
-          HandleUploadCompletion(std::move(barrier), block_data,
-                                 std::move(uuid), std::move(store_key),
-                                 std::move(s));
-        });
+  auto* store = hub->GetBlockStore();
+  const bool poller_sensitive = store->GetCallbackDomain() ==
+                                blockaccess::CallbackDomain::kPollerSensitive;
+  auto on_done = [hub, poller_sensitive, ino, span,
+                  barrier = std::move(upload.barrier),
+                  data = upload.block_data.release(), key](Status s) mutable {
+    // A trace exporter can lock. End poller spans on the completion worker.
+    if (!poller_sensitive) SpanScope::End(span);
+    auto finish = [poller_span = poller_sensitive ? std::move(span) : nullptr,
+                   barrier = std::move(barrier), data, key,
+                   s = std::move(s)]() mutable {
+      SpanScope::End(poller_span);
+      HandleUploadCompletion(std::move(barrier), data, key, std::move(s));
+    };
+    if (poller_sensitive) {
+      auto* lane = hub->GetCompletionLane();
+      if (lane && lane->Post(ino, finish)) return;
+    } else if (!FLAGS_vfs_inline_completion) {
+      hub->GetCBExecutor()->Execute(std::move(finish));
+      return;
+    }
+    finish();
   };
-
-  vfs_hub_->GetBlockStore()->PutAsync(SpanScope::GetContext(span), req,
-                                      std::move(on_done));
+  store->PutAsync(SpanScope::GetContext(span, upload.ctx), std::move(req),
+                  std::move(on_done));
 }
 
 void SliceWriter::HandleUploadCompletion(std::shared_ptr<FlushBarrier> barrier,
                                          BlockData* block_data,
-                                         std::string uuid,
-                                         std::string store_key, Status status) {
+                                         const BlockKey& key, Status status) {
   std::unique_ptr<BlockData> owner(block_data);
-  uint32_t block_index = owner->BlockIndex();
+  const auto& context = owner->GetSliceContext();
 
   if (!status.ok()) {
-    LOG(WARNING) << fmt::format("{} Block upload key={}, index={} failed: {}",
-                                uuid, store_key, block_index,
-                                status.ToString());
+    LOG(WARNING) << fmt::format(
+        "slice_data-{} Block upload key={}, index={} failed: {}",
+        context.UUID(), key.StoreKey(), key.index, status.ToString());
   } else {
-    VLOG(4) << fmt::format("{} Block upload key={}, index={} succeeded", uuid,
-                           store_key, block_index);
+    VLOG(4) << fmt::format(
+        "slice_data-{} Block upload key={}, index={} succeeded", context.UUID(),
+        key.StoreKey(), key.index);
   }
 
-  barrier->FinishUpload(block_index, status);
+  owner.reset();
+  barrier->FinishUpload(key.index, status);
 }
 
 // --- FlushAsync / DoFlush ---
 
-void SliceWriter::FlushAsync(StatusCallback cb) {
+void SliceWriter::FlushAsync(StatusCallback cb, ExecHint hint) {
   VLOG(4) << fmt::format("{} FlushAsync Start", UUID());
 
   {
@@ -357,6 +333,22 @@ void SliceWriter::FlushAsync(StatusCallback cb) {
   }
 
   auto self = shared_from_this();
+  if (hint == ExecHint::kInlineSubmit && FLAGS_vfs_inline_submit) {
+    // An empty ID cache may require an RPC even with preallocation in flight.
+    if (SliceId() == 0 && !TryPrepareSliceIdLocal()) {
+      auto* lane = vfs_hub_->GetBlockingLane();
+      if (lane && !lane->IsOnBlockingLane()) {
+        if (!lane->PostIoProducer(
+                [self, cb]() mutable { self->DoFlush(std::move(cb)); })) {
+          flush_barrier_->AbortFlush(Status::Abort("metadata lane unavailable"),
+                                     MakeFlushCompletion(std::move(cb)));
+        }
+        return;
+      }
+    }
+    self->DoFlush(std::move(cb));
+    return;
+  }
   vfs_hub_->GetFlushExecutor()->Execute(
       [self = std::move(self), cb = std::move(cb)]() mutable {
         self->DoFlush(std::move(cb));
@@ -365,6 +357,14 @@ void SliceWriter::FlushAsync(StatusCallback cb) {
 
 StatusCallback SliceWriter::MakeFlushCompletion(StatusCallback cb) {
   auto completion_state = flush_completion_state_;
+  if (FLAGS_vfs_inline_completion ||
+      vfs_hub_->GetBlockStore()->GetCallbackDomain() ==
+          blockaccess::CallbackDomain::kPollerSensitive) {
+    return [completion_state, cb = std::move(cb)](Status status) {
+      completion_state->MarkCompleted();
+      cb(std::move(status));
+    };
+  }
   auto* cb_executor = vfs_hub_->GetCBExecutor();
   std::string uuid = UUID();
   return [completion_state = std::move(completion_state), cb_executor,
@@ -389,10 +389,9 @@ Status SliceWriter::GetOrAllocateSliceId(ContextSPtr ctx, uint64_t* slice_id) {
   VLOG(2) << fmt::format(
       "{} DoFlush: prepared slice id not ready, allocating synchronously",
       UUID());
-  Status status =
-      vfs_hub_->GetMetaSystem()->NewSliceId(ctx, context_.ino, slice_id);
-  if (!status.ok()) {
-    return status;
+  auto* meta = vfs_hub_->GetMetaSystem();
+  if (!meta->TryNewSliceIdLocal(context_.ino, slice_id)) {
+    DINGOFS_RETURN_NOT_OK(meta->NewSliceId(ctx, context_.ino, slice_id));
   }
   CHECK_GT(*slice_id, 0);
 
@@ -428,10 +427,11 @@ std::vector<FlushBarrier::BlockInfo> SliceWriter::DescribeUploads(
   return uploads;
 }
 
-void SliceWriter::SubmitUploads(uint64_t slice_id,
+void SliceWriter::SubmitUploads(const ContextSPtr& ctx, uint64_t slice_id,
                                 std::map<uint32_t, BlockDataUPtr> blocks) {
   for (auto& [index, block_data] : blocks) {
-    SubmitBlockUpload(slice_id, index, block_data.release());
+    SubmitBlockUpload(vfs_hub_, {flush_barrier_, ctx, slice_id, index,
+                                 std::move(block_data)});
   }
 }
 
@@ -479,7 +479,7 @@ void SliceWriter::DoFlush(StatusCallback cb) {
   }
 
   // === Step 5: Submit remaining blocks without waiting for streaming. ===
-  SubmitUploads(sid, std::move(remaining));
+  SubmitUploads(ctx, sid, std::move(remaining));
 
   VLOG(2) << fmt::format("{} DoFlush submitted remaining={}, elapsed_us={}",
                          UUID(), remaining_uploads.size(),

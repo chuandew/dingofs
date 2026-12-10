@@ -24,7 +24,9 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "client/vfs/data/chunk.h"
 #include "client/vfs/data/slice/slice_writer.h"
@@ -38,10 +40,10 @@ namespace client {
 namespace vfs {
 
 static std::atomic<uint64_t> chunk_flush_id_gen{1};
-static std::atomic<uint64_t> commit_seq_id_gen{1};
 
 class VFSHub;
 struct ChunkWriteInfo {
+  ContextSPtr ctx;
   const char* buf{nullptr};
   const int32_t size{0};
   const int32_t chunk_offset{0};
@@ -49,9 +51,10 @@ struct ChunkWriteInfo {
   const int64_t file_offset{0};
   const int64_t end_file_offset{0};
 
-  explicit ChunkWriteInfo(const char* _buf, int32_t _size,
+  explicit ChunkWriteInfo(ContextSPtr context, const char* _buf, int32_t _size,
                           int32_t _chunk_offset, int64_t _file_offset)
-      : buf(_buf),
+      : ctx(std::move(context)),
+        buf(_buf),
         size(_size),
         chunk_offset(_chunk_offset),
         end_chunk_offset(_chunk_offset + size),
@@ -81,21 +84,25 @@ class ChunkWriter {
   // All slice data can be flushed in concurrent, but commit must be in order.
   // If slice data is empty, the empty flush task must be submitted
   // to ensure that the previous flush task is completed and submitted
-  void FlushAsync(StatusCallback cb);
+  void FlushAsync(StatusCallback cb, ExecHint hint = ExecHint::kBackground);
 
   void TriggerFlush();
 
  private:
-  // proteted by mutex_
+  friend class RtcDataPathTest;
+  friend class FileWriter;
+  static void AssertCanSyncFlush();
+
+  // Protected by flush_mutex_
   struct FlushTask {
     const uint64_t chunk_flush_id{0};
     bool done{false};
     Status status;
     const StatusCallback cb{nullptr};
-    std::unique_ptr<ChunkFlushTask> chunk_flush_task{nullptr};
+    std::optional<ChunkFlushTask> chunk_flush_task{};
 
     std::string UUID() const {
-      CHECK_NOTNULL(chunk_flush_task);
+      CHECK(chunk_flush_task.has_value());
       return chunk_flush_task->UUID();
     }
 
@@ -119,12 +126,6 @@ class ChunkWriter {
     }
   };
 
-  struct CommmitContext {
-    uint64_t commit_seq{0};
-    std::vector<FlushTask*> flush_tasks;
-    std::vector<Slice> commit_slices;
-  };
-
   std::string UUID() const {
     return fmt::format("chunk_writer-{}", chunk_.UUID());
   }
@@ -139,17 +140,12 @@ class ChunkWriter {
 
   Status DoSyncFlush();
 
-  void DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id);
+  void DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id, ExecHint hint);
   void FlushTaskDone(FlushTask* flush_task, Status s);
 
   void TryCommitFlushTasks(ContextSPtr ctx);
 
   Status GetErrorStatus() const;
-
-  int64_t WritersCount() const {
-    std::lock_guard<std::mutex> lg(writer_mutex_);
-    return writers_.size();
-  }
 
   // This is used to mark the chunk as error when some operation fails,
   // If the current error status is ok, it will be set to the given status.
@@ -161,11 +157,6 @@ class ChunkWriter {
     }
   }
 
-  int64_t FlushTasksCount() const {
-    std::lock_guard<std::mutex> lg(flush_mutex_);
-    return flush_queue_.size();
-  }
-
   VFSHub* hub_;
   const Chunk chunk_;
   const int64_t page_size_;
@@ -174,6 +165,8 @@ class ChunkWriter {
   static FlushTask fake_header_;
 
   mutable std::mutex writer_mutex_;
+  bool writer_stopping_{false};
+  std::condition_variable writers_empty_cv_;
   std::deque<Writer*> writers_;
 
   // used by writer and flush
@@ -183,6 +176,8 @@ class ChunkWriter {
   std::map<uint64_t, SliceWriterPtr> slices_;
 
   mutable std::mutex flush_mutex_;
+  bool flush_stopping_{false};
+  std::condition_variable flush_empty_cv_;
   std::deque<FlushTask*> flush_queue_;
   // Guarded by flush_mutex_. Never invoke a completion callback while holding
   // this mutex; callbacks may enter higher-level writer objects.

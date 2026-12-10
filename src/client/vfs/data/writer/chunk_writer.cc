@@ -16,18 +16,20 @@
 
 #include "client/vfs/data/writer/chunk_writer.h"
 
+#include <absl/container/inlined_vector.h>
+#include <butil/compiler_specific.h>
 #include <glog/logging.h>
-#include <sys/ioctl.h>
 
+#include <algorithm>
 #include <atomic>
-#include <boost/range/algorithm/sort.hpp>
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <utility>
 
 #include "client/vfs/common/async_util.h"
+#include "client/vfs/common/blocking_lane.h"
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/data/reader/reader_registry.h"
 #include "client/vfs/hub/vfs_hub.h"
@@ -35,10 +37,15 @@
 #include "common/callback.h"
 #include "common/status.h"
 #include "common/sync_point.h"
+#include "utils/scoped_cleanup.h"
 
 namespace dingofs {
 namespace client {
 namespace vfs {
+
+namespace {
+thread_local bool t_in_commit_callback = false;
+}  // namespace
 
 #define METHOD_NAME() ("ChunkWriter::" + std::string(__FUNCTION__))
 
@@ -61,25 +68,25 @@ Status ChunkWriter::Stop() {
     return GetErrorStatus();
   }
 
-  int64_t writers_count = WritersCount();
-  while (writers_count > 0) {
-    LOG(INFO) << fmt::format(
-        "{} Stop ChunkWriter waiting writers to finish, writers_count: {}",
-        UUID(), writers_count);
-    sleep(1);
-    writers_count = WritersCount();
+  {
+    std::unique_lock<std::mutex> lock(writer_mutex_);
+    writer_stopping_ = true;
+    writers_empty_cv_.wait(lock, [this] { return writers_.empty(); });
   }
 
-  Status status = DoSyncFlush();
-
-  int64_t flush_tasks_count = FlushTasksCount();
-  while (flush_tasks_count > 0) {
-    LOG(INFO) << fmt::format(
-        "{} Stop ChunkWriter waiting flush tasks to finish, "
-        "flush_tasks_count: {}",
-        UUID(), flush_tasks_count);
-    sleep(1);
-    flush_tasks_count = FlushTasksCount();
+  bool needs_flush = true;
+  if (FLAGS_vfs_inline_completion) {
+    // An inline final callback may release the last file reference. A clean
+    // chunk needs only the queue drain, without a nested synchronous flush.
+    std::lock_guard<std::mutex> lock(slice_mutex_);
+    needs_flush = !slices_.empty();
+  }
+  Status status;
+  if (needs_flush) status = DoSyncFlush();
+  {
+    std::unique_lock<std::mutex> lock(flush_mutex_);
+    flush_stopping_ = true;
+    flush_empty_cv_.wait(lock, [this] { return flush_queue_.empty(); });
   }
 
   stopped_.store(true, std::memory_order_relaxed);
@@ -89,11 +96,12 @@ Status ChunkWriter::Stop() {
 Status ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
                           int32_t chunk_offset) {
   CHECK(!stopped_.load(std::memory_order_relaxed));
-  auto span = hub_->GetTraceManager()->StartChildSpan("ChunkWriter::Write",
-                                                      ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "ChunkWriter::Write", ctx);
 
   int64_t write_file_offset = chunk_.chunk_start + chunk_offset;
-  ChunkWriteInfo info(buf, size, chunk_offset, write_file_offset);
+  ChunkWriteInfo info(SpanScope::GetContext(span, ctx), buf, size, chunk_offset,
+                      write_file_offset);
   Writer writer;
   writer.write_info = &info;
 
@@ -101,126 +109,67 @@ Status ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
                          writer.ToString());
   CHECK_GE(chunk_.chunk_end, info.end_file_offset);
 
-  // TODO: check mem ratio, sleep when mem is near full
+  std::unique_lock<std::mutex> lock(writer_mutex_);
+  writers_.push_back(&writer);
+  writer.cv.wait(lock,
+                 [&] { return writer.done || writers_.front() == &writer; });
+  if (writer.done) return std::move(writer.status);
+
+  Writer* last = writers_.back();
   bool has_full = false;
-  // Per-writer result of the batch the leader drives below. Each write_info the
-  // leader actually wrote records its own status (OK, or the NoSpace that
-  // stopped the batch); write_infos past the failure point aren't inserted and
-  // fall back to batch_fail_status. This must be per-writer: a late failure
-  // must NOT clobber writers whose data already landed in the buffer -- they
-  // have to return OK, otherwise the caller retries the same range and
-  // double-writes (or trips a downstream CHECK).
-  std::unordered_map<const ChunkWriteInfo*, Status> batch_results;
-  Status batch_fail_status = Status::OK();
-  // A writer's status is its own write_info result if the leader reached it,
-  // else the batch failure (its data was never written -> must not return OK).
-  auto status_for = [&](const ChunkWriteInfo* wi) -> Status {
-    auto it = batch_results.find(wi);
-    return it != batch_results.end() ? it->second : batch_fail_status;
+  std::vector<PendingBlockUpload> pending_uploads;
+  auto write_one = [&](Writer* w) {
+    const auto& info = *w->write_info;
+    auto* slice = GetSliceUnlocked(info.chunk_offset, info.size);
+    w->status = slice->Write(info.ctx, info.buf, info.size, info.chunk_offset,
+                             &pending_uploads);
+    if (w->status.ok() && slice->Len() == chunk_.chunk_size) has_full = true;
   };
 
-  {
-    std::unique_lock<std::mutex> lg(writer_mutex_);
-    writers_.push_back(&writer);
-
-    while (!writer.done && &writer != writers_.front()) {
-      VLOG(4) << fmt::format("{} BufferWrite Wait writer: {} ", UUID(),
-                             writer.ToString());
-      writer.cv.wait(lg);
-    }
-
-    if (writer.done) {
-      VLOG(4) << fmt::format(
-          "{} BufferWrite End, writer already done, writer: {}", UUID(),
-          writer.ToString());
-      return writer.status;
-    }
-
-    // only the first writer can go here
-    Writer* last_writer = &writer;
-
-    std::vector<ChunkWriteInfo*> write_batch;
-    CHECK(!writers_.empty());
-
-    VLOG(4) << fmt::format("{} BufferWrite Get write_batch size: {}", UUID(),
-                           writers_.size());
-
-    auto iter = writers_.begin();
-
-    while (iter != writers_.end()) {
-      Writer* writer = *iter;
-      CHECK_NOTNULL(writer);
-
-      write_batch.push_back(writer->write_info);
-
-      last_writer = writer;
-
-      ++iter;
-    }
-
-    lg.unlock();
-
-    // TODO: merge write_batch by chunk_offset
-    boost::range::sort(write_batch,
-                       [](const ChunkWriteInfo* a, const ChunkWriteInfo* b) {
-                         return a->chunk_offset < b->chunk_offset;
-                       });
-
-    {
-      std::unique_lock<std::mutex> write_flush_lg(slice_mutex_);
-
-      for (const ChunkWriteInfo* write_info : write_batch) {
-        VLOG(4) << fmt::format("{} BufferWrite batch write_info: {}", UUID(),
-                               write_info->ToString());
-
-        SliceWriter* slice =
-            GetSliceUnlocked(write_info->chunk_offset, write_info->size);
-
-        CHECK_NOTNULL(slice);
-
-        Status s = slice->Write(SpanScope::GetContext(span), write_info->buf,
-                                write_info->size, write_info->chunk_offset);
-        batch_results[write_info] = s;
-        if (!s.ok()) {
-          // Pool exhausted. Stop the batch here; write_infos already processed
-          // keep their own (OK) status, the rest fall back to this failure in
-          // the wakeup loop below so none blocks forever (fills former TODO).
-          batch_fail_status = s;
-          break;
-        }
-
-        if (slice->Len() == chunk_.chunk_size) {
-          has_full = true;
-          VLOG(4) << fmt::format("{} Found full slice_data: {}", UUID(),
-                                 slice->ToString());
-        }
+  if (last == &writer) {
+    lock.unlock();
+    std::lock_guard<std::mutex> slice_lock(slice_mutex_);
+    write_one(&writer);
+  } else {
+    absl::InlinedVector<Writer*, 8> batch(writers_.begin(), writers_.end());
+    lock.unlock();
+    std::sort(batch.begin(), batch.end(), [](const Writer* a, const Writer* b) {
+      return a->write_info->chunk_offset < b->write_info->chunk_offset;
+    });
+    std::lock_guard<std::mutex> slice_lock(slice_mutex_);
+    for (auto it = batch.begin(); it != batch.end(); ++it) {
+      write_one(*it);
+      if (!(*it)->status.ok()) {
+        // Only unattempted writes inherit the failure. Earlier writes landed.
+        const Status& failure = (*it)->status;
+        while (++it != batch.end()) (*it)->status = failure;
+        break;
       }
-    }
-
-    lg.lock();
-
-    while (true) {
-      Writer* ready = writers_.front();
-      writers_.pop_front();
-      if (ready != &writer) {
-        ready->status = status_for(ready->write_info);
-        ready->done = true;
-        ready->cv.notify_all();
-      }
-      if (ready == last_writer) break;
-    }
-
-    if (!writers_.empty()) {
-      writers_.front()->cv.notify_all();
     }
   }
 
-  // TriggerFlush must run with writer_mutex_ released (block closed above).
-  if (has_full) {
-    TriggerFlush();
+  for (auto& upload : pending_uploads) {
+    SliceWriter::SubmitBlockUpload(hub_, std::move(upload));
   }
+  if (has_full) TriggerFlush();
 
-  return status_for(&info);
+  lock.lock();
+  auto next = writers_.begin();
+  for (;;) {
+    Writer* ready = *next++;
+    if (ready != &writer) {
+      ready->done = true;
+      ready->cv.notify_all();
+    }
+    if (ready == last) break;
+  }
+  writers_.erase(writers_.begin(), next);
+  if (!writers_.empty()) {
+    writers_.front()->cv.notify_all();
+  } else if (BAIDU_UNLIKELY(writer_stopping_)) {
+    writers_empty_cv_.notify_all();
+  }
+  return std::move(writer.status);
 }
 
 SliceWriter* ChunkWriter::GetSliceUnlocked(int32_t chunk_pos, int32_t size) {
@@ -331,148 +280,109 @@ void ChunkWriter::FlushTaskDone(FlushTask* flush_task, Status s) {
 }
 
 void ChunkWriter::TryCommitFlushTasks(ContextSPtr ctx) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "ChunkWriter::TryCommitFlushTasks", ctx->GetTraceSpan());
-  std::string uuid = UUID();
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "ChunkWriter::TryCommitFlushTasks", ctx);
+  const bool inline_completion = FLAGS_vfs_inline_completion;
+  auto* blocking = inline_completion ? hub_->GetBlockingLane() : nullptr;
+  const bool on_blocking = blocking && blocking->IsOnBlockingLane();
+  bool commit_allowed = true;
+  if (blocking && !on_blocking &&
+      hub_->GetMetaSystem()->IsWriteSliceBlocking()) {
+    if (blocking->PostPostCommit([this, ctx] { TryCommitFlushTasks(ctx); }))
+      return;
+    // The queue owner must still drain every callback on rejection.
+    MarkErrorStatus(Status::Abort("metadata lane stopped"));
+    commit_allowed = false;
+  }
 
-  while (true) {
-    uint64_t commit_seq =
-        commit_seq_id_gen.fetch_add(1, std::memory_order_relaxed);
-
-    // this will be delete in OnSlicesCommitDone
-    std::vector<FlushTask*> to_commit;
-
+  for (;;) {
+    absl::InlinedVector<FlushTask*, 4> batch;
     {
-      std::lock_guard<std::mutex> lg(flush_mutex_);
-      CHECK_GT(flush_queue_.size(), 0);
-
-      auto it = flush_queue_.begin();
-      CHECK(*it == &fake_header_)
-          << "fake header must be the first, it: "
-          << static_cast<const void*>(*it)
-          << ", fake_header: " << static_cast<const void*>(&fake_header_);
-
-      ++it;  // from second element, first is fake header
-
-      while (it != flush_queue_.end()) {
-        // sequence iterate the flush queue, only pick the flush task which is
-        // done util meet the first not done task
-        if ((*it)->done) {
-          to_commit.push_back(*it);
-          // erase current element, and move to next
-          it = flush_queue_.erase(it);
-        } else {
-          break;
-        }
-      };
-
-      if (to_commit.empty()) {
-        VLOG(4) << fmt::format(
-            "{} TryCommitFlushTasks Return,  because has no flush_task to "
-            "commit, fake header is removed, cur_commit_seq: {},"
-            " remain flush_queue_size: {}",
-            uuid, commit_seq, flush_queue_.size());
+      std::lock_guard<std::mutex> lock(flush_mutex_);
+      DCHECK_EQ(flush_queue_.front(), &fake_header_);
+      auto it = std::next(flush_queue_.begin());
+      while (it != flush_queue_.end() && (*it)->done) {
+        batch.push_back(*it++);
+      }
+      flush_queue_.erase(std::next(flush_queue_.begin()), it);
+      if (batch.empty()) {
         flush_queue_.pop_front();
+        if (BAIDU_UNLIKELY(flush_stopping_) && flush_queue_.empty()) {
+          flush_empty_cv_.notify_all();
+        }
         return;
       }
+    }
 
-    }  //  end lock_guard
-
-    CHECK(!to_commit.empty());
-
-    std::vector<Slice> batch_commit_slices;
-    for (FlushTask* task : to_commit) {
+    std::vector<Slice> slices;
+    for (auto* task : batch) {
       if (task->status.ok()) {
-        std::vector<Slice> slices;
         task->chunk_flush_task->GetCommitSlices(slices);
-        VLOG(4) << fmt::format(
-            "{} TryCommitFlushTasks commit_seq: {} commit "
-            "chunk_flush_task: {}, slices_count: {}",
-            uuid, commit_seq, task->ToString(), slices.size());
-
-        if (!slices.empty()) {
-          std::move(slices.begin(), slices.end(),
-                    std::back_inserter(batch_commit_slices));
-        }
-
       } else {
-        LOG(WARNING) << fmt::format(
-            "{} TryCommitFlushTasks commit_seq: {} skip commit fail "
-            "chunk_flush_task: {}",
-            uuid, commit_seq, task->ToString());
-
         MarkErrorStatus(task->status);
       }
-    }  // end  for to_commit
-
-    // TODO: if we found some flush task fail, no need commit the slices
-
-    VLOG(4) << fmt::format(
-        "{} TryCommitFlushTasks commit_seq: {} will commit "
-        "flush_task_count: {} batch_slices_count: {}",
-        uuid, commit_seq, to_commit.size(), batch_commit_slices.size());
-
-    // this will be delete in cb executor
-    auto* commit_ctx = new CommmitContext();
-    commit_ctx->commit_seq = commit_seq;
-    commit_ctx->flush_tasks = std::move(to_commit);
-    commit_ctx->commit_slices = std::move(batch_commit_slices);
-
-    if (!commit_ctx->commit_slices.empty()) {
-      Status commit = CommitSlices(ctx, commit_ctx->commit_slices);
-
-      if (!commit.ok()) {
-        LOG(WARNING) << fmt::format(
-            "{} TryCommitFlushTasks Fail commit_slices, commit_seq: {} fail "
-            "commit, flush_task_count: {} batch_slices_count: {} "
-            " commit_status: {}",
-            uuid, commit_ctx->commit_seq, commit_ctx->flush_tasks.size(),
-            commit_ctx->commit_slices.size(), commit.ToString());
-
-        MarkErrorStatus(commit);
+    }
+    if (commit_allowed && !slices.empty()) {
+      Status status = CommitSlices(ctx, slices);
+      if (status.ok()) {
+        auto* readers = hub_->GetReaderRegistry();
+        for (const auto& slice : slices) {
+          readers->InvalidateByIno(chunk_.ino, chunk_.chunk_start + slice.pos,
+                                   slice.len);
+        }
       } else {
-        VLOG(4) << fmt::format(
-            "{} TryCommitFlushTasks commit slices commit_seq: {}, "
-            "flush_task_count: {} batch_slices_count: "
-            "{} commit_status: {}",
-            uuid, commit_ctx->commit_seq, commit_ctx->flush_tasks.size(),
-            commit_ctx->commit_slices.size(), commit.ToString());
+        MarkErrorStatus(status);
+      }
+    }
 
-        auto* reader_registry = hub_->GetReaderRegistry();
-        for (const Slice& slice : commit_ctx->commit_slices) {
-          VLOG(9) << fmt::format(
-              "{} TryCommitFlushTasks invalidate commit_seq: {} committed "
-              "slice: {}",
-              uuid, commit_ctx->commit_seq, Slice2Str(slice));
-          // Shared writer model: a commit batch may aggregate slices from
-          // multiple fhs. Invalidate by inode rather than by single fh so
-          // every reader on this inode sees a fresh chunk_set.
-          reader_registry->InvalidateByIno(
-              chunk_.ino, chunk_.chunk_start + slice.pos, slice.len);
+    if (!inline_completion) {
+      std::vector<FlushTask*> tasks(batch.begin(), batch.end());
+      hub_->GetCBExecutor()->Execute([this, tasks = std::move(tasks)] {
+        for (auto* task : tasks) {
+          task->cb(GetErrorStatus());
+          delete task;
+        }
+      });
+      continue;
+    }
+
+    Status err;
+    bool has_more;
+    {
+      std::lock_guard<std::mutex> lock(flush_mutex_);
+      err = error_status_;
+      has_more = flush_queue_.size() > 1 && flush_queue_[1]->done;
+      if (!has_more) {
+        flush_queue_.pop_front();
+        if (BAIDU_UNLIKELY(flush_stopping_) && flush_queue_.empty()) {
+          flush_empty_cv_.notify_all();
         }
       }
-    }  // end if commit_slices not empty
-
-    hub_->GetCBExecutor()->Execute([&, uuid, commit_ctx] {
-      for (FlushTask* task : commit_ctx->flush_tasks) {
-        // if one task fail, all task fail
-        task->cb(GetErrorStatus());
-        VLOG(6) << fmt::format(
-            "{} TryCommitFlushTasks delete chunk_flush_task: {}", uuid,
-            task->ToString());
+    }
+    // Only the retained queue header pins this writer. A last-batch
+    // callback can release its final owner.
+    bool posted = false;
+    if (has_more && !on_blocking && commit_allowed) {
+      auto* lane = hub_->GetCompletionLane();
+      if (lane && lane->IsOnCompletionLane() && !lane->IsStopping()) {
+        posted = lane->PostContinuation(
+            chunk_.ino, [this, ctx] { TryCommitFlushTasks(ctx); });
+      }
+    }
+    {
+      const bool previous = std::exchange(t_in_commit_callback, true);
+      SCOPED_CLEANUP({ t_in_commit_callback = previous; });
+      for (auto* task : batch) {
+        task->cb(err);
         delete task;
       }
-
-      VLOG(4) << fmt::format(
-          "{} TryCommitFlushTasks commit_seq: {} end, delete commit_ctx", uuid,
-          commit_ctx->commit_seq);
-
-      delete commit_ctx;
-    });
-  }  // end while (true)
+    }
+    if (!has_more || posted) return;
+  }
 }
 
-void ChunkWriter::DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id) {
+void ChunkWriter::DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id,
+                               ExecHint hint) {
   VLOG(4) << fmt::format("{} Start DoFlushAsync chunk_flush_id: {}", UUID(),
                          chunk_flush_id);
   std::map<uint64_t, SliceWriterPtr> to_commit;
@@ -510,7 +420,7 @@ void ChunkWriter::DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id) {
       });
 
       flush_task = flush_queue_.back();
-      flush_task->chunk_flush_task = std::make_unique<ChunkFlushTask>(
+      flush_task->chunk_flush_task.emplace(
           chunk_.ino, chunk_.index, chunk_flush_id, std::move(to_commit));
     }  // end if error_status.ok()
     //  not ok pass throuth
@@ -534,19 +444,24 @@ void ChunkWriter::DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id) {
       UUID(), flush_task->ToString(), slice_count,
       static_cast<const void*>(flush_task));
 
-  flush_task->chunk_flush_task->RunAsync([this, flush_task](Status s) {
-    FlushTaskDone(flush_task, std::move(s));
-  });
+  flush_task->chunk_flush_task->RunAsync(
+      [this, flush_task](Status s) { FlushTaskDone(flush_task, std::move(s)); },
+      hint);
 
   VLOG(4) << fmt::format("End FlushAsync chunk_flush_id: {}", chunk_flush_id);
 }
 
+void ChunkWriter::AssertCanSyncFlush() { DCHECK(!t_in_commit_callback); }
+
 Status ChunkWriter::DoSyncFlush() {
+  AssertCanSyncFlush();
   uint64_t chunk_flush_id =
       chunk_flush_id_gen.fetch_add(1, std::memory_order_relaxed);
   Status s;
   Synchronizer sync;
-  DoFlushAsync(sync.AsStatusCallBack(s), chunk_flush_id);
+  DoFlushAsync(sync.AsStatusCallBack(s), chunk_flush_id,
+               FLAGS_vfs_inline_submit ? ExecHint::kInlineSubmit
+                                       : ExecHint::kBackground);
   sync.Wait();
   if (!s.ok()) {
     LOG(ERROR) << fmt::format(
@@ -556,14 +471,14 @@ Status ChunkWriter::DoSyncFlush() {
   return s;
 }
 
-void ChunkWriter::FlushAsync(StatusCallback cb) {
+void ChunkWriter::FlushAsync(StatusCallback cb, ExecHint hint) {
   CHECK(!stopped_.load(std::memory_order_relaxed));
   uint64_t chunk_flush_id =
       chunk_flush_id_gen.fetch_add(1, std::memory_order_relaxed);
   VLOG(4) << fmt::format("{} FlushAsync chunk_flush_id: {}", UUID(),
                          chunk_flush_id);
 
-  DoFlushAsync(cb, chunk_flush_id);
+  DoFlushAsync(std::move(cb), chunk_flush_id, hint);
 }
 
 Status ChunkWriter::GetErrorStatus() const {
@@ -591,7 +506,7 @@ void ChunkWriter::TriggerFlush() {
               chunk_flush_id);
         }
       },
-      chunk_flush_id);
+      chunk_flush_id, ExecHint::kBackground);
 }
 
 }  // namespace vfs

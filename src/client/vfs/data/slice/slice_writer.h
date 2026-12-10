@@ -25,10 +25,12 @@
 #include <string>
 #include <vector>
 
+#include "client/vfs/data/common/common.h"
 #include "client/vfs/data/slice/block_data.h"
 #include "client/vfs/data/slice/common.h"
 #include "client/vfs/data/slice/flush_barrier.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/block/block_key.h"
 #include "common/callback.h"
 #include "common/status.h"
 #include "common/trace/context.h"
@@ -39,6 +41,14 @@ namespace client {
 namespace vfs {
 
 class VFSHub;
+
+struct PendingBlockUpload {
+  std::shared_ptr<FlushBarrier> barrier;
+  ContextSPtr ctx;
+  uint64_t slice_id{0};
+  uint32_t block_index{0};
+  BlockDataUPtr block_data;
+};
 
 // Streaming upload: write-full-then-upload pipeline.
 // Block is uploaded as soon as it is full during Write().
@@ -54,10 +64,15 @@ class SliceWriter : public std::enable_shared_from_this<SliceWriter> {
   Status Write(ContextSPtr ctx, const char* buf, int32_t size,
                int32_t chunk_offset);
 
-  // Should be called only once (protected by ChunkWriter).
-  void FlushAsync(StatusCallback cb);
+  Status Write(ContextSPtr ctx, const char* buf, int32_t size,
+               int32_t chunk_offset,
+               std::vector<PendingBlockUpload>* out_uploads);
+  static void SubmitBlockUpload(VFSHub* hub, PendingBlockUpload upload);
 
-  // Trigger async slice_id pre-allocation on the write background executor.
+  // Should be called only once (protected by ChunkWriter).
+  void FlushAsync(StatusCallback cb, ExecHint hint = ExecHint::kBackground);
+
+  // Reserve a local ID or start asynchronous allocation on a cache miss.
   // Called by ChunkWriter after construction.
   void StartPrepareSliceId();
 
@@ -114,18 +129,23 @@ class SliceWriter : public std::enable_shared_from_this<SliceWriter> {
   BlockData* CreateBlockDataUnlocked(uint32_t block_index,
                                      int32_t block_offset);
 
-  void FlushUpTo(int32_t written_len);  // caller holds write_flush_mutex_
-  void SubmitBlockUpload(uint64_t slice_id, uint32_t block_index,
-                         BlockData* block_data);
+  Status WriteMultipleBlocksUnlocked(const ContextSPtr& ctx, const char* buf,
+                                     int32_t size, uint32_t block_index,
+                                     int32_t block_offset);
+
+  // Caller holds write_flush_mutex_ through barrier registration and removal.
+  void FlushUpTo(const ContextSPtr& ctx, int32_t written_len,
+                 std::vector<PendingBlockUpload>* out_uploads);
   static void HandleUploadCompletion(std::shared_ptr<FlushBarrier> barrier,
-                                     BlockData* block_data, std::string uuid,
-                                     std::string store_key, Status status);
+                                     BlockData* block_data, const BlockKey& key,
+                                     Status status);
   StatusCallback MakeFlushCompletion(StatusCallback cb);
+  bool TryPrepareSliceIdLocal();
   Status GetOrAllocateSliceId(ContextSPtr ctx, uint64_t* slice_id);
   std::map<uint32_t, BlockDataUPtr> TakeRemainingBlocks();
   static std::vector<FlushBarrier::BlockInfo> DescribeUploads(
       const std::map<uint32_t, BlockDataUPtr>& blocks);
-  void SubmitUploads(uint64_t slice_id,
+  void SubmitUploads(const ContextSPtr& ctx, uint64_t slice_id,
                      std::map<uint32_t, BlockDataUPtr> blocks);
   void DoFlush(StatusCallback cb);
 
