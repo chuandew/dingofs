@@ -36,8 +36,7 @@ WriterTable::~WriterTable() {
 }
 
 Status WriterTable::Start() {
-  std::lock_guard<std::mutex> lg(mutex_);
-  if (stopped_) {
+  if (stopped_.load(std::memory_order_acquire)) {
     return Status::Internal("WriterTable already stopped");
   }
   LOG(INFO) << "WriterTable started";
@@ -45,9 +44,13 @@ Status WriterTable::Start() {
 }
 
 void WriterTable::Stop() {
-  std::lock_guard<std::mutex> lg(mutex_);
-  if (stopped_) return;
-  stopped_ = true;
+  std::lock_guard<std::mutex> stop_lock(stop_mutex_);
+  if (stopped_.load(std::memory_order_acquire)) return;
+  stopped_.store(true, std::memory_order_release);
+  for (auto& shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    shard.stopped = true;
+  }
   LOG(INFO) << "WriterTable stopped";
 }
 
@@ -56,10 +59,9 @@ Status WriterTable::FlushAll() {
   // FileWriter ref would prevent UAF but would still allow the last external
   // holder to erase the entry and Close() the writer before Flush() starts.
   std::vector<FileWriter*> snap;
-  {
-    std::lock_guard<std::mutex> lg(mutex_);
-    snap.reserve(writers_.size());
-    for (auto& [ino, e] : writers_) {
+  for (auto& shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    for (auto& [ino, e] : shard.writers) {
       e.writer->AcquireRef();
       ++e.holders;
       snap.push_back(e.writer);
@@ -82,19 +84,24 @@ Status WriterTable::FlushAll() {
 }
 
 size_t WriterTable::Size() const {
-  std::lock_guard<std::mutex> lg(mutex_);
-  return writers_.size();
+  size_t size = 0;
+  for (const auto& shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    size += shard.writers.size();
+  }
+  return size;
 }
 
 FileWriter* WriterTable::AcquireWriter(uint64_t ino) {
-  std::lock_guard<std::mutex> lg(mutex_);
-  if (stopped_) {
+  auto& shard = ShardFor(ino);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  if (shard.stopped) {
     LOG(WARNING) << "AcquireWriter on stopped WriterTable, ino=" << ino;
     return nullptr;
   }
 
-  auto it = writers_.find(ino);
-  if (it != writers_.end()) {
+  auto it = shard.writers.find(ino);
+  if (it != shard.writers.end()) {
     it->second.writer->AcquireRef();
     it->second.holders++;
     return it->second.writer;
@@ -111,15 +118,16 @@ FileWriter* WriterTable::AcquireWriter(uint64_t ino) {
     w->ReleaseRef();
     return nullptr;
   }
-  writers_.emplace(ino, Entry{w, /*holders*/ 1});
+  shard.writers.emplace(ino, Entry{w, /*holders*/ 1});
   return w;
 }
 
 FileWriter* WriterTable::PeekWriter(uint64_t ino) {
-  std::lock_guard<std::mutex> lg(mutex_);
-  if (stopped_) return nullptr;
-  auto it = writers_.find(ino);
-  if (it == writers_.end()) return nullptr;
+  auto& shard = ShardFor(ino);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  if (shard.stopped) return nullptr;
+  auto it = shard.writers.find(ino);
+  if (it == shard.writers.end()) return nullptr;
   it->second.writer->AcquireRef();
   it->second.holders++;
   return it->second.writer;
@@ -131,9 +139,10 @@ void WriterTable::ReleaseWriter(FileWriter* writer) {
   uint64_t ino = writer->Ino();
   bool need_close = false;
   {
-    std::lock_guard<std::mutex> lg(mutex_);
-    auto it = writers_.find(ino);
-    if (it == writers_.end()) {
+    auto& shard = ShardFor(ino);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.writers.find(ino);
+    if (it == shard.writers.end()) {
       // Defensive: shouldn't happen if Acquire/Release are balanced. Still
       // call ReleaseRef below so the writer doesn't leak.
       LOG(WARNING) << "ReleaseWriter: ino " << ino << " not in table";
@@ -143,7 +152,7 @@ void WriterTable::ReleaseWriter(FileWriter* writer) {
       it->second.holders--;
       CHECK_GE(it->second.holders, 0);
       if (it->second.holders == 0) {
-        writers_.erase(it);
+        shard.writers.erase(it);
         need_close = true;
       }
     }
@@ -155,9 +164,9 @@ void WriterTable::ReleaseWriter(FileWriter* writer) {
   //   - ReleaseRef may transitively call delete-this; doing it outside
   //     also keeps the table mutex's critical section short.
   if (need_close) {
-    writer->Close();   // flips closed_ so SchedulePeriodicFlush stops arming
+    writer->Close();  // flips closed_ so SchedulePeriodicFlush stops arming
   }
-  writer->ReleaseRef();   // may delete-this once refs_ reaches 0
+  writer->ReleaseRef();  // may delete-this once refs_ reaches 0
 }
 
 }  // namespace vfs

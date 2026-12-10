@@ -17,6 +17,8 @@
 #ifndef DINGOFS_CLIENT_VFS_DATA_WRITER_TABLE_H_
 #define DINGOFS_CLIENT_VFS_DATA_WRITER_TABLE_H_
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -100,9 +102,16 @@ class WriterTable {
 
   VFSHub* vfs_hub_{nullptr};
 
-  mutable std::mutex mutex_;
-  bool stopped_{false};
-  std::unordered_map<uint64_t, Entry> writers_;
+  static constexpr size_t kNumShards = 64;
+  struct alignas(64) Shard {
+    mutable std::mutex mutex;
+    bool stopped{false};
+    std::unordered_map<uint64_t, Entry> writers;
+  };
+  Shard& ShardFor(uint64_t ino) { return shards_[ino & (kNumShards - 1)]; }
+  Shard shards_[kNumShards];
+  std::atomic<bool> stopped_{false};
+  std::mutex stop_mutex_;
 };
 
 }  // namespace vfs

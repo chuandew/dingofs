@@ -16,6 +16,7 @@
 
 #include "client/vfs/handle/handle_manager.h"
 
+#include <butil/compiler_specific.h>
 #include <fcntl.h>
 #include <glog/logging.h>
 
@@ -52,13 +53,12 @@ HandleManager::~HandleManager() {
                               s.ToString());
   }
   std::vector<Handle*> handles;
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-    handles.reserve(handles_.size());
-    for (auto& [fh, handle] : handles_) {
+  for (auto& shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    for (auto& [fh, handle] : shard.handles) {
       handles.push_back(handle);
     }
-    handles_.clear();
+    shard.handles.clear();
   }
 
   for (auto* handle : handles) {
@@ -90,25 +90,32 @@ void HandleGuard::Reset() {
 }
 
 void HandleManager::AcquireRefHandle(Handle* h) {
-  int64_t orgin = h->refs.fetch_add(1);
-  VLOG(12) << fmt::format("handle-{} AcquireRef origin refs: {}", h->fh, orgin);
-  CHECK_GE(orgin, 0);
+  int64_t origin = h->refs.fetch_add(1);
+  VLOG(12) << fmt::format("handle-{} AcquireRef origin refs: {}", h->fh,
+                          origin);
+  CHECK_GE(origin, 0);
 }
 
 void HandleManager::ReleaseRefHandle(Handle* h) {
-  int64_t orgin = h->refs.fetch_sub(1);
-  VLOG(12) << fmt::format("handle-{} ReleaseRef origin refs: {}", h->fh, orgin);
-  CHECK_GT(orgin, 0);
-  if (orgin == 1) {
+  const uint64_t fh = h->fh;  // Dropping our ref may allow immediate deletion.
+  int64_t origin = h->refs.fetch_sub(1, std::memory_order_seq_cst);
+  VLOG(12) << fmt::format("handle-{} ReleaseRef origin refs: {}", fh, origin);
+  CHECK_GT(origin, 0);
+  if (origin == 1) {
     DestroyHandle(h);
   }
-  cv_.notify_all();
+  // Paired with Stop publishing stopping_ before inspecting refs.
+  if (BAIDU_UNLIKELY(stopping_.load(std::memory_order_seq_cst))) {
+    auto& shard = ShardFor(fh);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    shard.cv.notify_all();
+  }
 }
 
 void HandleManager::DestroyHandle(Handle* h) {
   HandleResources resources;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(ShardFor(h->fh).mutex);
     resources = DetachHandleResourcesLocked(h);
   }
   ReleaseHandleResources(resources);
@@ -138,25 +145,25 @@ Status HandleManager::Start() { return Status::OK(); }
 Status HandleManager::Stop() {
   std::vector<HandleResources> resources_to_release;
   std::vector<Handle*> stop_refs;
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (stopped_) {
-      LOG(INFO) << "HandleManager already stopped";
-      return Status::OK();
-    }
-
-    stopped_ = true;
-
-    cv_.wait(lock, [&]() {
-      for (auto& [fh, handle] : handles_) {
-        if (handle->refs.load(std::memory_order_acquire) != 1) {
+  std::lock_guard<std::mutex> stop_lock(stop_mutex_);
+  if (stopping_.load(std::memory_order_acquire)) {
+    LOG(INFO) << "HandleManager already stopped";
+    return Status::OK();
+  }
+  stopping_.store(true, std::memory_order_seq_cst);
+  for (auto& shard : shards_) {
+    std::unique_lock<std::mutex> lock(shard.mutex);
+    shard.stopped = true;
+    shard.cv.wait(lock, [&] {
+      for (auto& [fh, handle] : shard.handles) {
+        if (handle->refs.load(std::memory_order_seq_cst) != 1) {
           return false;
         }
       }
       return true;
     });
 
-    for (auto& [fh, handle] : handles_) {
+    for (auto& [fh, handle] : shard.handles) {
       if (handle->ino == kStatsIno) {
         continue;
       }
@@ -177,7 +184,7 @@ Status HandleManager::Stop() {
   // the first error without stopping early.
   Status flush_status = vfs_hub_->GetWriterTable()->FlushAll();
 
-  // Release resources outside mutex_: dropping the last writer holder may
+  // Release resources outside shard locks: dropping the last writer holder may
   // block while FileWriter::Close() waits for already in-flight tasks and then
   // destroys nested writer resources.
   for (auto& resources : resources_to_release) {
@@ -228,15 +235,16 @@ Handle* HandleManager::NewHandle(uint64_t fh, Ino ino, int flags) {
 }
 
 bool HandleManager::AddHandle(Handle* handle) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (stopped_) {
+  auto& shard = ShardFor(handle->fh);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  if (shard.stopped || stopping_.load(std::memory_order_relaxed)) {
     LOG(WARNING) << "AddHandle rejected because HandleManager is stopped, fh: "
                  << handle->fh;
     return false;
   }
 
   AcquireRefHandle(handle);
-  handles_[handle->fh] = handle;
+  shard.handles[handle->fh] = handle;
 
   total_count_ << 1;
   return true;
@@ -245,14 +253,15 @@ bool HandleManager::AddHandle(Handle* handle) {
 void HandleManager::ReleaseHandler(uint64_t fh) {
   Handle* h = nullptr;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto iter = handles_.find(fh);
-    if (iter == handles_.end()) {
+    auto& shard = ShardFor(fh);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto iter = shard.handles.find(fh);
+    if (iter == shard.handles.end()) {
       VLOG(1) << "ReleaseHandler ignored, fh not found: " << fh;
       return;
     }
     h = iter->second;
-    handles_.erase(iter);
+    shard.handles.erase(iter);
   }
   // Drop the AddHandle-time ref. DestroyHandle (called when refs→0) does
   // reader Close + writer return + delete; running it outside the table
@@ -261,13 +270,14 @@ void HandleManager::ReleaseHandler(uint64_t fh) {
 }
 
 HandleGuard HandleManager::FindHandlerGuard(uint64_t fh) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (stopped_) {
+  auto& shard = ShardFor(fh);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  if (shard.stopped || stopping_.load(std::memory_order_relaxed)) {
     return {};
   }
 
-  auto it = handles_.find(fh);
-  if (it == handles_.end()) {
+  auto it = shard.handles.find(fh);
+  if (it == shard.handles.end()) {
     return {};
   }
 
@@ -276,9 +286,10 @@ HandleGuard HandleManager::FindHandlerGuard(uint64_t fh) {
 }
 
 HandleGuard HandleManager::FindHandlerForRelease(uint64_t fh) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto it = handles_.find(fh);
-  if (it == handles_.end()) {
+  auto& shard = ShardFor(fh);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  auto it = shard.handles.find(fh);
+  if (it == shard.handles.end()) {
     return {};
   }
 
@@ -302,31 +313,30 @@ Status HandleManager::FlushByIno(Ino ino) {
 }
 
 void HandleManager::Summary(Json::Value& value) {
-  std::lock_guard<std::mutex> lock(mutex_);
-
+  size_t count = 0;
+  for (const auto& shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    count += shard.handles.size();
+  }
   value["name"] = "handler";
-  value["count"] = handles_.size();
+  value["count"] = count;
   value["total_count"] = total_count_.get_value();
 }
 
 bool HandleManager::Dump(Json::Value& value) {
-  std::lock_guard<std::mutex> lock(mutex_);
   Json::Value handlers = Json::arrayValue;
-
-  for (const auto& handle : handles_) {
-    auto* fileHandle = handle.second;
-
-    Json::Value item;
-    item["ino"] = fileHandle->ino;
-    item["fh"] = fileHandle->fh;
-    item["flags"] = fileHandle->flags;
-
-    handlers.append(item);
+  for (const auto& shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    for (const auto& [fh, handle] : shard.handles) {
+      Json::Value item;
+      item["ino"] = handle->ino;
+      item["fh"] = fh;
+      item["flags"] = handle->flags;
+      handlers.append(item);
+    }
   }
-  value["handlers"] = handlers;
-
-  LOG(INFO) << "successfuly dump " << handles_.size() << " handlers";
-
+  LOG(INFO) << "dumped " << handlers.size() << " handlers";
+  value["handlers"] = std::move(handlers);
   return true;
 }
 
@@ -341,6 +351,7 @@ bool HandleManager::Load(const Json::Value& value) {
     return true;
   }
 
+  size_t loaded = 0;
   uint64_t max_fh = 0;
   for (const auto& handler : handlers) {
     Ino ino = handler["ino"].asUInt64();
@@ -353,12 +364,13 @@ bool HandleManager::Load(const Json::Value& value) {
                                 ino);
       continue;
     }
+    ++loaded;
     max_fh = std::max(max_fh, fh);
   }
 
   vfs::FhGenerator::UpdateNextFh(max_fh + 1);
 
-  LOG(INFO) << "successfuly load " << handles_.size()
+  LOG(INFO) << "loaded " << loaded
             << " handlers, next fh is:" << vfs::FhGenerator::GetNextFh();
 
   return true;

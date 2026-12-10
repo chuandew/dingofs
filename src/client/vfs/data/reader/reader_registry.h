@@ -33,7 +33,7 @@ class FileReader;
 
 // Non-owning per-inode index of open FileReaders. HandleResources remains the
 // owner of each reader. Registry snapshots pin readers with their intrusive
-// refcount and never call FileReader methods while holding mutex_.
+// refcount and invalidate them outside the shard lock.
 class ReaderRegistry {
  public:
   void Register(FileReader* reader);
@@ -44,8 +44,13 @@ class ReaderRegistry {
   size_t Size() const;
 
  private:
-  mutable std::mutex mutex_;
-  std::unordered_map<Ino, std::unordered_set<FileReader*>> readers_;
+  static constexpr size_t kNumShards = 64;
+  struct alignas(64) Shard {
+    mutable std::mutex mutex;
+    std::unordered_map<Ino, std::unordered_set<FileReader*>> readers;
+  };
+  Shard& ShardFor(Ino ino) { return shards_[ino & (kNumShards - 1)]; }
+  Shard shards_[kNumShards];
 };
 
 }  // namespace vfs

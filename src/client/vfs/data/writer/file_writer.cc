@@ -152,11 +152,12 @@ void FileWriter::AcquireRef() {
 }
 
 void FileWriter::ReleaseRef() {
-  std::string uuid = uuid_;
-  int64_t orgin = refs_.fetch_sub(1);
-  VLOG(12) << fmt::format("{} ReleaseRef origin refs: {}", uuid, orgin);
-  CHECK_GT(orgin, 0);
-  if (orgin == 1) {
+  const auto ino = ino_;
+  const auto previous = refs_.fetch_sub(1);
+  VLOG(12) << fmt::format("file_writer-{} ReleaseRef origin refs: {}", ino,
+                          previous);
+  CHECK_GT(previous, 0);
+  if (previous == 1) {
     delete this;
   }
 }
@@ -240,7 +241,7 @@ Status FileWriter::Write(ContextSPtr ctx, const char* buf, uint64_t size,
       ++write_generation_;
     }
     writers_count_--;
-    if (writers_count_ == 0) {
+    if (closed_ && writers_count_ == 0 && inflight_flush_tasks_.empty()) {
       cv_.notify_all();
     }
   }
@@ -299,7 +300,7 @@ void FileWriter::FileFlushTaskDone(uint64_t file_flush_id,
 
     inflight_flush_tasks_.erase(iter);
 
-    if (inflight_flush_tasks_.empty()) {
+    if (closed_ && writers_count_ == 0 && inflight_flush_tasks_.empty()) {
       cv_.notify_all();
     }
   }
@@ -379,6 +380,7 @@ Status FileWriter::Flush() {
 }
 
 Status FileWriter::GetStatus() const {
+  if (!broken_.load(std::memory_order_acquire)) return Status::OK();
   std::lock_guard<std::mutex> lg(status_mutex_);
   return file_status_;
 }
@@ -388,6 +390,7 @@ void FileWriter::SetStatusIfBroken(const Status& s) {
   std::lock_guard<std::mutex> lg(status_mutex_);
   if (file_status_.ok()) {
     file_status_ = s;
+    broken_.store(true, std::memory_order_release);
   }
 }
 

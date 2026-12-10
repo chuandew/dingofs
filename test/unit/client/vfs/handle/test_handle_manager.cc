@@ -20,7 +20,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
+#include <vector>
 
 #include "client/vfs/data/writer/file_writer.h"
 #include "client/vfs/data/writer_table.h"
@@ -64,6 +66,46 @@ class HandleManagerTest : public VFSTestBase {
 
   std::unique_ptr<WriterTable> writer_table_;
 };
+
+TEST_F(HandleManagerTest, ConcurrentHandleLifetimesAcrossAllShards) {
+  std::vector<std::thread> workers;
+  for (int id = 0; id < 4; ++id) {
+    workers.emplace_back([&, id] {
+      for (int fh = id; fh < 128; fh += 4) {
+        ASSERT_NE(handle_manager_->NewHandle(fh, 1000 + fh, O_RDONLY), nullptr);
+        auto guard = handle_manager_->FindHandlerGuard(fh);
+        ASSERT_TRUE(guard);
+        handle_manager_->ReleaseHandler(fh);
+        EXPECT_FALSE(handle_manager_->FindHandlerGuard(fh));
+        EXPECT_EQ(guard->ino, 1000u + fh);
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  EXPECT_EQ(0u, reader_registry_->Size());
+}
+
+TEST_F(HandleManagerTest, ConcurrentStopsWaitForGuardsOnSeparateShards) {
+  std::vector<HandleGuard> guards;
+  for (uint64_t fh : {64, 96, 127}) {
+    ASSERT_NE(handle_manager_->NewHandle(fh, 1000 + fh, O_RDONLY), nullptr);
+    guards.push_back(handle_manager_->FindHandlerGuard(fh));
+    ASSERT_TRUE(guards.back());
+  }
+  auto stop = [&] { return handle_manager_->Stop(); };
+  auto first = std::async(std::launch::async, stop);
+  while (handle_manager_->FindHandlerGuard(64)) std::this_thread::yield();
+  auto second = std::async(std::launch::async, stop);
+  guards.erase(guards.begin(), guards.begin() + 2);
+  EXPECT_EQ(first.wait_for(std::chrono::milliseconds(2)),
+            std::future_status::timeout);
+  EXPECT_EQ(second.wait_for(std::chrono::milliseconds(2)),
+            std::future_status::timeout);
+  guards.clear();
+  EXPECT_TRUE(first.get().ok());
+  EXPECT_TRUE(second.get().ok());
+  EXPECT_EQ(0u, reader_registry_->Size());
+}
 
 // O_RDONLY opens must NOT acquire a writer.
 TEST_F(HandleManagerTest, NewHandle_RDONLY_NoWriter) {
