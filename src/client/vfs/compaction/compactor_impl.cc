@@ -24,6 +24,7 @@
 #include <list>
 
 #include "client/vfs/common/basync_util.h"
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/compaction/compact_utils.h"
 #include "client/vfs/data/reader/chunk_req_reader.h"
@@ -41,8 +42,7 @@ using namespace compaction;
 DEFINE_uint32(vfs_compact_cleanup_batch_size, 100,
               "maximum block keys per uncommitted compaction cleanup batch");
 
-// S3 DeleteObjects hard limit; the sync BatchDelete path has no guard of its
-// own, so clamp here (same bound as mds gc kBatchDeleteObjectSize).
+// S3 DeleteObjects hard limit (same bound as MDS GC).
 constexpr size_t kMaxCleanupBatchSize = 1000;
 
 Status CompactorImpl::Start() {
@@ -309,6 +309,12 @@ Status CompactorImpl::DoCleanupUncommittedSlices(
       FLAGS_vfs_compact_cleanup_batch_size, 1, kMaxCleanupBatchSize);
 
   auto* accesser = vfs_hub_->GetBlockAccesser();
+  auto* lane = accesser->GetCallbackDomain() ==
+                       blockaccess::CallbackDomain::kPollerSensitive
+                   ? vfs_hub_->GetCompletionLane()
+                   : nullptr;
+  if (lane && lane->IsStopping())
+    return Status::Stop("compactor completion lane stopped");
   Status status = Status::OK();
   while (!keys.empty()) {
     auto it = keys.begin();
@@ -316,11 +322,22 @@ Status CompactorImpl::DoCleanupUncommittedSlices(
     std::list<std::string> batch;
     batch.splice(batch.begin(), keys, keys.begin(), it);
 
-    Status s = accesser->BatchDelete(batch);
+    BSynchronizer sync;
+    auto op = std::make_shared<blockaccess::BatchDeleteObjectAsyncContext>(
+        std::move(batch));
+    op->cb = [lane, shard = slices.front().id, &sync](const auto&) {
+      // The hub drains compactions before stopping the completion lane.
+      if (!lane || !lane->PostContinuation(shard, [&sync] { sync.Fire(); })) {
+        sync.Fire();
+      }
+    };
+    accesser->AsyncBatchDelete(op->origin_keys, op);
+    sync.Wait();
+    const Status& s = op->status;
     if (!s.ok()) {
       LOG(WARNING)
           << "CompactorImpl::CleanupUncommittedSlices batch delete failed: "
-          << s.ToString() << ", batch size: " << batch.size();
+          << s.ToString() << ", batch size: " << op->origin_keys.size();
       status = s;
     }
   }

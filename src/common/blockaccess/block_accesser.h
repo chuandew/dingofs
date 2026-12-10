@@ -27,6 +27,7 @@
 #include "common/blockaccess/accesser.h"
 #include "common/blockaccess/accesser_common.h"
 #include "common/status.h"
+#include "utils/drain_gate.h"
 #include "utils/throttle.h"
 
 namespace dingofs {
@@ -37,6 +38,10 @@ namespace blockaccess {
 class BlockAccesser {
  public:
   virtual ~BlockAccesser() = default;
+
+  virtual CallbackDomain GetCallbackDomain() const {
+    return CallbackDomain::kNormalWorker;
+  }
 
   virtual Status Init() = 0;
 
@@ -100,6 +105,8 @@ class BlockAccesserImpl : public BlockAccesser {
 
   ~BlockAccesserImpl() override { Destroy(); }
 
+  CallbackDomain GetCallbackDomain() const override { return domain_.load(); }
+
   Status Init() override;
 
   Status Destroy() override;
@@ -133,37 +140,30 @@ class BlockAccesserImpl : public BlockAccesser {
       std::shared_ptr<BatchDeleteObjectAsyncContext> context) override;
 
  private:
+  friend class BlockAccesserDrainTest;
+
   class AsyncRequestInflightBytesThrottle {
    public:
     explicit AsyncRequestInflightBytesThrottle(uint64_t max_inflight_bytes)
         : max_inflight_bytes_(max_inflight_bytes) {}
 
-    void OnStart(uint64_t len) {
-      std::unique_lock<std::mutex> lock(mtx_);
-      while (inflight_bytes_ + len > max_inflight_bytes_) {
-        cond_.wait(lock);
-      }
-
-      inflight_bytes_ += len;
-    }
-
-    void OnComplete(uint64_t len) {
-      std::unique_lock<std::mutex> lock(mtx_);
-      inflight_bytes_ -= len;
-      CHECK(inflight_bytes_ >= 0)
-          << "inflight_bytes_=" << inflight_bytes_
-          << ", max_inflight_bytes_=" << max_inflight_bytes_;
-      cond_.notify_all();
-    }
+    void OnStart(uint64_t len);
+    void OnComplete(uint64_t len);
 
    private:
     const uint64_t max_inflight_bytes_;
-    int64_t inflight_bytes_{0};
-
-    std::mutex mtx_;
-    std::condition_variable cond_;
+    std::atomic<uint64_t> inflight_bytes_{0};
+    std::atomic<int> generation_{0};
   };
 
+  template <typename Context, typename Subject, typename Record>
+  void WrapCompletion(const std::shared_ptr<Context>& ctx,
+                      bvar::Adder<uint64_t>& counter, const Subject& subject,
+                      Record record, size_t bytes = 0);
+
+  utils::DrainGate calls_;
+  std::mutex lifecycle_mu_;
+  std::atomic<CallbackDomain> domain_{CallbackDomain::kNormalWorker};
   const BlockAccessOptions options_;
   std::unique_ptr<Accesser> data_accesser_;
   std::string container_name_;

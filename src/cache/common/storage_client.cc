@@ -35,6 +35,7 @@
 
 #include "cache/local/cache_store.h"
 #include "common/blockaccess/block_accesser.h"
+#include "common/blockaccess/io_buffer_payload.h"
 
 namespace dingofs {
 namespace cache {
@@ -92,18 +93,6 @@ uint64_t DownloadRetryBackoffMs(uint32_t tried) {
 uint64_t NotFoundRetryBackoffMs(uint32_t tried) {
   uint64_t base = FLAGS_storage_download_notfound_retry_backoff_base_ms;
   return std::min(base * tried, kDownloadBackoffCapMs);
-}
-
-static blockaccess::PutPayload ToPutPayload(const IOBuffer& buffer) {
-  // butil::IOBuf does not expose zero-length backing blocks, so every fetched
-  // iovec satisfies PutPayload's non-empty segment invariant.
-  auto iovs = buffer.Fetch();
-  std::vector<blockaccess::PayloadSegment> segments;
-  segments.reserve(iovs.size());
-  for (const auto& iov : iovs) {
-    segments.push_back({static_cast<const char*>(iov.iov_base), iov.iov_len});
-  }
-  return blockaccess::PutPayload::Build(std::move(segments));
 }
 
 StorageClient::StorageClient(blockaccess::BlockAccesser* block_accesser)
@@ -224,7 +213,7 @@ Status StorageClient::PutAttempt(const BlockHandle& handle,
   // The payload only references the block's backing segments (zero-copy);
   // rebuilding it per attempt is cheap iovec metadata gathering.
   auto aws_ctx = std::make_shared<blockaccess::PutObjectAsyncContext>(
-      handle.StoreKey(), ToPutPayload(block));
+      handle.StoreKey(), blockaccess::ToPutPayload(block));
   aws_ctx->start_time = butil::gettimeofday_us();
   aws_ctx->retry = 0;
 

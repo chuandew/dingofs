@@ -35,6 +35,10 @@ class Accesser {
   Accesser() = default;
   virtual ~Accesser() = default;
 
+  virtual CallbackDomain GetCallbackDomain() const {
+    return CallbackDomain::kNormalWorker;
+  }
+
   using RetryCallback = std::function<bool(int code)>;
 
   virtual bool Init() = 0;

@@ -309,6 +309,9 @@ DEFINE_validator(vfs_dummy_server_port, brpc::PassValidate);
 DEFINE_bool(vfs_trace_logging, false, "enable trace log");
 DEFINE_validator(vfs_trace_logging, &brpc::PassValidate);
 
+DEFINE_bool(
+    vfs_direct_block_store, false,
+    "bypass CacheBlockStore/bthread and submit directly to BlockAccesser");
 DEFINE_bool(vfs_use_fake_block_store, false, "use fake block store");
 
 DEFINE_bool(vfs_block_store_access_log_enable, false,

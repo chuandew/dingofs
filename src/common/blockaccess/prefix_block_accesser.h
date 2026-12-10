@@ -51,6 +51,10 @@ class PrefixBlockAccesser : public BlockAccesser {
 
   ~PrefixBlockAccesser() override = default;
 
+  CallbackDomain GetCallbackDomain() const override {
+    return inner_->GetCallbackDomain();
+  }
+
   Status Init() override { return inner_->Init(); }
 
   Status Destroy() override { return inner_->Destroy(); }

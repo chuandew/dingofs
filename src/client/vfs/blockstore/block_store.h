@@ -22,6 +22,7 @@
 #include "cache/api/block_cache.h"
 #include "client/vfs/common/read_buf_view.h"
 #include "common/block/block_handle.h"
+#include "common/blockaccess/accesser_common.h"
 #include "common/callback.h"
 #include "common/io_buffer.h"
 #include "common/status.h"
@@ -54,6 +55,10 @@ struct PrefetchReq {
 class BlockStore {
  public:
   virtual ~BlockStore() = default;
+
+  virtual blockaccess::CallbackDomain GetCallbackDomain() const {
+    return blockaccess::CallbackDomain::kNormalWorker;
+  }
 
   virtual Status Start() = 0;
   virtual Status Shutdown() = 0;
