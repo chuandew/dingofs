@@ -17,10 +17,11 @@
 #ifndef DINGOFS_COMMON_STATUS_H_
 #define DINGOFS_COMMON_STATUS_H_
 
-#include <absl/container/inlined_vector.h>
+#include <absl/base/optimization.h>
 
 #include <cerrno>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -46,7 +47,7 @@ namespace dingofs {
                      const StringSlice& msg2 = StringSlice()) { \
     return Status(CODE, p_errno, msg, msg2);                    \
   }                                                             \
-  bool Is##NAME() const { return code_ == (CODE); }
+  bool Is##NAME() const { return code() == (CODE); }
 
 class Status {
  private:
@@ -90,33 +91,56 @@ class Status {
   static const int32_t kNone = 0;
 
  public:
-  // Messages up to this many bytes are stored inline with no heap
-  // allocation; longer messages spill to heap storage and are never
-  // truncated.
+  // Retained for source compatibility. Messages can exceed this size.
   static constexpr size_t kMsgCapacity = 256;
 
   // Create a success status.
-  Status() noexcept : code_(kOk), errno_(kNone) {}
+  Status() noexcept = default;
 
   ~Status() = default;
 
-  Status(const Status& rhs) = default;
+  Status(const Status& rhs)
+      : state_(ABSL_PREDICT_FALSE(rhs.state_ != nullptr)
+                   ? std::make_unique<State>(*rhs.state_)
+                   : nullptr) {}
 
-  Status& operator=(const Status& rhs) = default;
+  Status& operator=(const Status& rhs) {
+    if (this != &rhs) {
+      if (ABSL_PREDICT_TRUE(rhs.state_ == nullptr)) {
+        state_.reset();
+      } else if (state_) {
+        *state_ = *rhs.state_;
+      } else {
+        state_ = std::make_unique<State>(*rhs.state_);
+      }
+    }
+    return *this;
+  }
 
   Status(Status&& rhs) noexcept = default;
 
   Status& operator=(Status&& rhs) noexcept = default;
 
-  bool operator==(const Status& rhs) const { return code_ == rhs.code_; }
+  bool operator==(const Status& rhs) const { return code() == rhs.code(); }
 
-  bool operator!=(const Status& rhs) const { return code_ != rhs.code_; }
+  bool operator!=(const Status& rhs) const { return code() != rhs.code(); }
 
-  bool ok() const { return code_ == kOk; }  // NOLINT
+  bool ok() const {
+    return ABSL_PREDICT_TRUE(state_ == nullptr) || state_->code == kOk;
+  }  // NOLINT
 
   static Status OK() { return Status(); }
 
-  DECLARE_ERROR_STATUS(OK, kOk);
+  static Status OK(const StringSlice& msg,
+                   const StringSlice& msg2 = StringSlice()) {
+    return Status(kOk, kNone, msg, msg2);
+  }
+  static Status OK(int32_t p_errno, const StringSlice& msg,
+                   const StringSlice& msg2 = StringSlice()) {
+    return Status(kOk, p_errno, msg, msg2);
+  }
+  bool IsOK() const { return ok(); }
+
   DECLARE_ERROR_STATUS(Internal, kInternal);
   DECLARE_ERROR_STATUS(Unknown, kUnknown);
   DECLARE_ERROR_STATUS(Exist, kExist);
@@ -156,10 +180,16 @@ class Status {
   // Returns the string "OK" for success.
   std::string ToString() const;
 
-  int32_t Errno() const { return errno_; }
+  Code code() const {
+    return ABSL_PREDICT_TRUE(state_ == nullptr) ? kOk : state_->code;
+  }
+
+  int32_t Errno() const {
+    return ABSL_PREDICT_TRUE(state_ == nullptr) ? kNone : state_->err;
+  }
 
   int ToSysErrNo() const {
-    switch (code_) {
+    switch (code()) {
       case kOk:
         return 0;
       case kInternal:
@@ -227,13 +257,15 @@ class Status {
   Status(Code code, int32_t p_errno, const StringSlice& msg,
          const StringSlice& msg2);
 
-  Code code_;
-  int32_t errno_;
-  // The error message, without a null terminator; use size semantics.
-  // Empty means no extra message (always the case for default-constructed
-  // OK). Inline for up to kMsgCapacity bytes, heap beyond.
-  absl::InlinedVector<char, kMsgCapacity> msg_;
+  struct State {
+    Code code;
+    int32_t err;
+    std::string msg;
+  };
+  std::unique_ptr<State> state_;
 };
+
+static_assert(sizeof(Status) == sizeof(void*));
 
 #undef DECLARE_ERROR_STATUS
 

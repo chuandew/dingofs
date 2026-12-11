@@ -212,6 +212,8 @@ void* WritePagePool::AllocateArena(size_t size) {
       return nullptr;
     }
     allocation = static_cast<char*>(aligned);
+    (void)::madvise(allocation + kHugePageSize, AlignHugePage(size),
+                    MADV_HUGEPAGE);
     *reinterpret_cast<size_t*>(allocation) = 0;
   } else {
     *reinterpret_cast<size_t*>(allocation) = allocation_size;

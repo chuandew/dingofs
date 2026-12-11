@@ -54,7 +54,7 @@ WriteMemPool::WriteMemPool(int64_t total_bytes, int64_t page_size)
 size_t WriteMemPool::TryAllocateBatch(size_t count, char** pages) {
   const size_t allocated = page_pool_->RequireBatch(pages, count);
   if (allocated != 0) {
-    used_pages_ << static_cast<int64_t>(allocated);
+    used_pages_.fetch_add(allocated, std::memory_order_relaxed);
   }
   if (allocated != count) {
     alloc_fail_num_ << 1;
@@ -65,7 +65,7 @@ size_t WriteMemPool::TryAllocateBatch(size_t count, char** pages) {
 void WriteMemPool::DeAllocateBatch(char* const* pages, size_t count) {
   if (count == 0) return;
   page_pool_->ReleaseBatch(pages, count);
-  used_pages_ << -static_cast<int64_t>(count);
+  used_pages_.fetch_sub(count, std::memory_order_relaxed);
 }
 
 int64_t WriteMemPool::GetPageSize() const { return page_size_; }
@@ -73,7 +73,7 @@ int64_t WriteMemPool::GetPageSize() const { return page_size_; }
 int64_t WriteMemPool::GetTotalBytes() const { return total_bytes_; }
 
 int64_t WriteMemPool::GetUsedBytes() const {
-  return page_size_ * used_pages_.get_value();
+  return page_size_ * used_pages_.load(std::memory_order_relaxed);
 }
 
 double WriteMemPool::GetUsageRatio() const {

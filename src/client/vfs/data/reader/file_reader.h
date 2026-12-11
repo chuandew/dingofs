@@ -61,9 +61,11 @@ class FileReader {
   void ReleaseRef();
 
   Ino GetIno() const { return ino_; }
+  bool HasEverRead() const { return ever_read_.load(std::memory_order_relaxed); }
 
  private:
   friend class FileReaderTestPeer;
+  friend class ReaderRegistryTest;
 
   Status GetAttr(ContextSPtr ctx, Attr* attr);
 
@@ -127,8 +129,10 @@ class FileReader {
   uint64_t last_intime_warmup_trigger_{0};
 
   std::atomic<bool> closing_{false};
+  std::atomic<bool> ever_read_{false};
 
   std::mutex mutex_;
+  uint64_t invalidate_epoch_{0};
   std::unique_ptr<ReadaheadPoclicy> policy_;
   // TODO : use dec/inc refs
   // seq -> ReadRequestSptr

@@ -144,11 +144,13 @@ void FileReader::AcquireRef() {
 }
 
 void FileReader::ReleaseRef() {
-  std::string uuid = uuid_;
-  int64_t orgin = refs_.fetch_sub(1);
-  VLOG(12) << fmt::format("{} ReleaseRef origin refs: {}", uuid, orgin);
-  CHECK_GT(orgin, 0);
-  if (orgin == 1) {
+  const auto ino = ino_;
+  const auto fh = fh_;
+  const auto previous = refs_.fetch_sub(1);
+  VLOG(12) << fmt::format("file_reader-{}-{} ReleaseRef origin refs: {}", ino,
+                          fh, previous);
+  CHECK_GT(previous, 0);
+  if (previous == 1) {
     delete this;
   }
 }
@@ -247,6 +249,7 @@ void FileReader::Invalidate(int64_t offset, int64_t size) {
   std::vector<ReadRequestSptr> to_delete;
 
   std::unique_lock<std::mutex> lock(mutex_);
+  ++invalidate_epoch_;
 
   for (auto& [req_id, req] : requests_) {
     VLOG(9) << fmt::format("{} Invalidate check req: {}", uuid_,
@@ -864,8 +867,11 @@ void FileReader::CheckPrefetch(ContextSPtr ctx, const Attr& attr,
 
 Status FileReader::Read(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
                         int64_t offset, uint64_t* out_rsize) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("FileReader::Read",
-                                                          ctx->GetTraceSpan());
+  if (!ever_read_.load(std::memory_order_relaxed)) {
+    ever_read_.store(true, std::memory_order_relaxed);
+  }
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::Read", ctx);
 
   Attr attr;
   DINGOFS_RETURN_NOT_OK(GetAttr(SpanScope::GetContext(span), &attr));

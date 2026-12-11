@@ -17,9 +17,12 @@
 #ifndef DINGOFS_CLIENT_VFS_META_LOG_H_
 #define DINGOFS_CLIENT_VFS_META_LOG_H_
 
+#include <butil/compiler_specific.h>
 #include <unistd.h>
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "butil/time.h"
 #include "common/options/client.h"
@@ -34,28 +37,27 @@ extern std::shared_ptr<spdlog::logger> meta_logger;
 bool InitMetaLog(const std::string& log_dir);
 void FlushMetaLog();
 
+template <typename MessageHandler>
 class MetaLogGuard {
  public:
-  using MessageHandler = std::function<std::string()>;
-
-  explicit MetaLogGuard(uint64_t start_us, MessageHandler handler)
+  template <typename Handler>
+  explicit MetaLogGuard(uint64_t start_us, Handler&& handler)
       : enabled_(FLAGS_vfs_meta_access_logging),
-        start_us(start_us),
-        handler_(std::move(handler)) {
-    if (!enabled_) {
-      return;
-    }
-  }
+        start_us_(start_us),
+        handler_(std::forward<Handler>(handler)) {}
 
-  explicit MetaLogGuard(MessageHandler handler)
-      : MetaLogGuard(butil::cpuwide_time_us(), std::move(handler)) {}
+  template <typename Handler>
+  explicit MetaLogGuard(Handler&& handler)
+      : enabled_(FLAGS_vfs_meta_access_logging),
+        start_us_(BAIDU_UNLIKELY(enabled_) ? butil::cpuwide_time_us() : 0),
+        handler_(std::forward<Handler>(handler)) {}
 
   ~MetaLogGuard() {
-    if (!enabled_) {
+    if (BAIDU_LIKELY(!enabled_)) {
       return;
     }
 
-    int64_t duration = butil::cpuwide_time_us() - start_us;
+    int64_t duration = butil::cpuwide_time_us() - start_us_;
     if (duration >= FLAGS_vfs_meta_access_log_threshold_us) {
       meta_logger->warn("{0} <{1:.6f}>", handler_(), duration / 1e6);
     }
@@ -63,9 +65,14 @@ class MetaLogGuard {
 
  private:
   bool enabled_;
-  int64_t start_us = 0;
+  int64_t start_us_;
   MessageHandler handler_;
 };
+
+template <typename Handler>
+MetaLogGuard(uint64_t, Handler&&) -> MetaLogGuard<std::decay_t<Handler>>;
+template <typename Handler>
+MetaLogGuard(Handler&&) -> MetaLogGuard<std::decay_t<Handler>>;
 
 }  // namespace vfs
 }  // namespace client

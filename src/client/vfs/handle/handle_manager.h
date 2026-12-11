@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -118,7 +119,7 @@ class HandleManager {
   HandleGuard FindHandlerGuard(uint64_t fh);
 
   // Release-path lookup: FUSE_RELEASE must be allowed after Stop() starts so
-  // the fh identity can be removed from handles_.
+  // the fh identity can be removed from its shard.
   HandleGuard FindHandlerForRelease(uint64_t fh);
 
   void ReleaseHandler(uint64_t fh);
@@ -148,18 +149,27 @@ class HandleManager {
 
   void ReleaseGuard(Handle* h);
 
-  // Detach resources from the handle identity. Caller must hold mutex_.
+  // Detach resources from the handle identity. Caller must hold the handle's
+  // shard lock.
   HandleResources DetachHandleResourcesLocked(Handle* h);
 
-  // Release detached resources without holding mutex_.
+  // Release detached resources outside all shard locks.
   void ReleaseHandleResources(HandleResources resources);
 
   VFSHub* vfs_hub_{nullptr};
 
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  bool stopped_{false};
-  std::unordered_map<uint64_t, Handle*> handles_;
+  static constexpr size_t kNumShards = 64;
+  struct alignas(64) Shard {
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    bool stopped{false};
+    std::unordered_map<uint64_t, Handle*> handles;
+  };
+  static size_t ShardIndex(uint64_t fh) { return fh & (kNumShards - 1); }
+  Shard& ShardFor(uint64_t fh) { return shards_[ShardIndex(fh)]; }
+  Shard shards_[kNumShards];
+  std::atomic<bool> stopping_{false};
+  std::mutex stop_mutex_;
 
   // metrics
   bvar::Adder<uint64_t> total_count_{"vfs_handle_total_count"};

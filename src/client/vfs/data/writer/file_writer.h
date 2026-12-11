@@ -81,6 +81,7 @@ class FileWriter {
 
   std::atomic<int64_t> refs_{0};
 
+  std::atomic<bool> broken_{false};
   mutable std::mutex status_mutex_;
   Status file_status_;   // sticky after first error
 

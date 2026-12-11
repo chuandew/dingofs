@@ -18,6 +18,7 @@
 
 #include <glog/logging.h>
 
+#include <iterator>
 #include <vector>
 
 #include "client/vfs/data/reader/file_reader.h"
@@ -29,50 +30,61 @@ namespace vfs {
 void ReaderRegistry::Register(FileReader* reader) {
   CHECK_NOTNULL(reader);
   const Ino ino = reader->GetIno();
-  std::lock_guard<std::mutex> lock(mutex_);
-  CHECK(readers_[ino].insert(reader).second)
+  auto& shard = ShardFor(ino);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  CHECK(shard.readers[ino].insert(reader).second)
       << "FileReader registered more than once, ino: " << ino;
 }
 
 void ReaderRegistry::Unregister(FileReader* reader) {
   CHECK_NOTNULL(reader);
   const Ino ino = reader->GetIno();
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto it = readers_.find(ino);
-  CHECK(it != readers_.end()) << "FileReader inode is not registered: " << ino;
+  auto& shard = ShardFor(ino);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  auto it = shard.readers.find(ino);
+  CHECK(it != shard.readers.end())
+      << "FileReader inode is not registered: " << ino;
   CHECK_EQ(it->second.erase(reader), 1)
       << "FileReader is not registered for inode: " << ino;
   if (it->second.empty()) {
-    readers_.erase(it);
+    shard.readers.erase(it);
   }
 }
 
 void ReaderRegistry::InvalidateByIno(Ino ino, int64_t offset, int64_t size) {
-  std::vector<FileReader*> readers;
+  FileReader* inline_readers[8];
+  size_t inline_count = 0;
+  std::vector<FileReader*> overflow_readers;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = readers_.find(ino);
-    if (it == readers_.end()) {
-      return;
-    }
-    readers.reserve(it->second.size());
+    auto& shard = ShardFor(ino);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.readers.find(ino);
+    if (it == shard.readers.end()) return;
     for (auto* reader : it->second) {
+      // Unregister takes this lock before the owning handle drops its ref.
+      if (!reader->HasEverRead()) continue;
+      if (inline_count < std::size(inline_readers)) {
+        inline_readers[inline_count++] = reader;
+      } else {
+        overflow_readers.push_back(reader);
+      }
       reader->AcquireRef();
-      readers.push_back(reader);
     }
   }
 
-  for (auto* reader : readers) {
+  auto invalidate = [&](FileReader* reader) {
     reader->Invalidate(offset, size);
     reader->ReleaseRef();
-  }
+  };
+  for (size_t i = 0; i < inline_count; ++i) invalidate(inline_readers[i]);
+  for (auto* reader : overflow_readers) invalidate(reader);
 }
 
 size_t ReaderRegistry::Size() const {
-  std::lock_guard<std::mutex> lock(mutex_);
   size_t size = 0;
-  for (const auto& entry : readers_) {
-    size += entry.second.size();
+  for (const auto& shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    for (const auto& entry : shard.readers) size += entry.second.size();
   }
   return size;
 }

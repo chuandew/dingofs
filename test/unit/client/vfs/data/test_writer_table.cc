@@ -17,10 +17,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <future>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 #include "client/vfs/data/writer/file_writer.h"
 #include "client/vfs/data/writer_table.h"
@@ -52,6 +55,41 @@ class WriterTableTest : public VFSTestBase {
 
   std::unique_ptr<WriterTable> table_;
 };
+
+TEST_F(WriterTableTest, ConcurrentHoldersAndFlushAcrossAllShards) {
+  constexpr int kInodes = 128;
+  std::array<FileWriter*, kInodes> owners;
+  for (int i = 0; i < kInodes; ++i) {
+    owners[i] = table_->AcquireWriter(1000 + i);
+    ASSERT_NE(nullptr, owners[i]);
+  }
+  EXPECT_EQ(kInodes, table_->Size());
+  std::promise<void> start;
+  auto gate = start.get_future().share();
+  auto flush = std::async(std::launch::async, [&] {
+    gate.wait();
+    return table_->FlushAll();
+  });
+  std::vector<std::thread> workers;
+  for (int id = 0; id < 4; ++id) {
+    workers.emplace_back([&, id] {
+      gate.wait();
+      for (int i = id; i < kInodes; i += 4) {
+        auto* acquired = table_->AcquireWriter(1000 + i);
+        auto* peek = table_->PeekWriter(1000 + i);
+        EXPECT_EQ(acquired, owners[i]);
+        EXPECT_EQ(peek, owners[i]);
+        table_->ReleaseWriter(owners[i]);
+        table_->ReleaseWriter(peek);
+        table_->ReleaseWriter(acquired);
+      }
+    });
+  }
+  start.set_value();
+  for (auto& worker : workers) worker.join();
+  EXPECT_TRUE(flush.get().ok());
+  EXPECT_EQ(0u, table_->Size());
+}
 
 // AcquireWriter on the same ino must return the same FileWriter (sharing).
 TEST_F(WriterTableTest, AcquireDedupSameIno) {
