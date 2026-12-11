@@ -99,7 +99,7 @@ class FileReaderTest : public test::VFSTestBase {
 // progress with sleep_for().
 class FileReaderTestPeer {
  public:
-  static bool WaitForRequest(
+  static ReadRequestSptr WaitForRequest(
       FileReader* reader, int64_t offset, ReadRequestState state,
       int32_t min_readers,
       std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
@@ -111,13 +111,18 @@ class FileReaderTestPeer {
           std::lock_guard<std::mutex> req_lock(req->mutex);
           if (req->req.frange.offset == offset && req->state == state &&
               req->readers >= min_readers) {
-            return true;
+            return req;
           }
         }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
-    return false;
+    return nullptr;
+  }
+
+  static bool Contains(FileReader* reader, const ReadRequestSptr& req) {
+    std::lock_guard<std::mutex> lock(reader->mutex_);
+    return reader->requests_.count(req->ReqId()) != 0;
   }
 };
 
@@ -762,9 +767,8 @@ TEST_F(FileReaderTest, Close_WhileWaiting_ReturnsAbort) {
   r->ReleaseRef();
 }
 
-// 19. Invalidate() on a kReady request that is still owned by a foreground
-// read must retain the request, move it back to kNew, and refill it before the
-// foreground read is allowed to consume that range.
+// 19. A multi-block read keeps its detached snapshot until all blocks settle,
+// then retries the invalidated range into a fresh slot.
 TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
   InstallFullSlice(mock_meta_system_);
   ON_CALL(*mock_hub_, GetFsInfo())
@@ -776,13 +780,14 @@ TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
       .WillByDefault([first_gate, second_block_calls](ContextSPtr, RangeReq req,
                                                       StatusCallback cb) {
         const std::string key = req.handle.Filename();
+        int generation = 0;
         if (key.rfind("1_0_", 0) == 0) {
           first_gate->EnterAndWait();
         } else if (key.rfind("1_1_", 0) == 0) {
-          second_block_calls->fetch_add(1);
+          generation = second_block_calls->fetch_add(1) + 1;
         }
         if (req.dst.base != nullptr && req.length > 0) {
-          std::memset(req.dst.data(), 0, req.length);
+          std::memset(req.dst.data(), generation, req.length);
         }
         cb(Status::OK());
       });
@@ -802,8 +807,9 @@ TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
   }
   // The foreground Read waits on block 0 while block 1 has already completed,
   // leaving block 1 in kReady with its reader reference still registered.
-  if (!FileReaderTestPeer::WaitForRequest(
-          r, /*offset=*/4096, ReadRequestState::kReady, /*min_readers=*/1)) {
+  auto original = FileReaderTestPeer::WaitForRequest(
+      r, /*offset=*/4096, ReadRequestState::kReady, /*min_readers=*/1);
+  if (!original) {
     first_gate->Release();
     reader.join();
     CloseAndRelease(r);
@@ -811,12 +817,12 @@ TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
   }
 
   r->Invalidate(/*offset=*/4096, /*size=*/4096);
-  if (!FileReaderTestPeer::WaitForRequest(
-          r, /*offset=*/4096, ReadRequestState::kReady, /*min_readers=*/1)) {
-    first_gate->Release();
-    reader.join();
-    CloseAndRelease(r);
-    FAIL() << "invalidated second block did not become ready again";
+  EXPECT_FALSE(FileReaderTestPeer::Contains(r, original));
+  {
+    std::lock_guard<std::mutex> lock(original->mutex);
+    EXPECT_TRUE(original->detached);
+    EXPECT_EQ(original->state, kReady);
+    EXPECT_EQ(original->readers, 1);
   }
   first_gate->Release();
 
@@ -824,6 +830,12 @@ TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
   EXPECT_TRUE(read_status.ok()) << read_status.ToString();
   EXPECT_EQ(rsize, 8192u);
   EXPECT_EQ(second_block_calls->load(), 2);
+  char old_byte = 0;
+  char new_byte = 0;
+  original->buffer.CopyTo(&old_byte, 1);
+  buf.RawIOBuffer()->CopyTo(&new_byte, 1, 4096);
+  EXPECT_EQ(old_byte, 1);
+  EXPECT_EQ(new_byte, 2);
 
   CloseAndRelease(r);
 }

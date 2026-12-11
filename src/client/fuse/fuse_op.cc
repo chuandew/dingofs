@@ -28,6 +28,7 @@
 #include "absl/strings/str_format.h"
 #include "client/common/const.h"
 #include "client/fuse/fs_context.h"
+#include "client/fuse/fuse_async_request.h"
 #include "client/fuse/upgrade/state_store.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/data_buffer.h"
@@ -42,6 +43,11 @@
 
 static dingofs::client::VFSWrapper* g_vfs = nullptr;
 
+USING_FLAG(vfs_fuse_async_read)
+USING_FLAG(vfs_fuse_async_flush)
+USING_FLAG(vfs_read_waiter_v2)
+USING_FLAG(fuse_use_single_thread)
+USING_FLAG(fuse_enable_splice_write)
 USING_FLAG(fuse_enable_direct_io)
 USING_FLAG(fuse_enable_keep_cache)
 USING_FLAG(fuse_enable_readdir_cache)
@@ -220,8 +226,9 @@ static void ReplyData(fuse_req_t req, char* buffer, size_t size) {
   }
 }
 
-static void ReplyData(fuse_req_t req,
-                      dingofs::client::DataBuffer& data_buffer) {
+static int ReplyReadBuffer(fuse_req_t req,
+                           dingofs::client::DataBuffer& data_buffer,
+                           fuse_buf_copy_flags flags = FUSE_BUF_SPLICE_MOVE) {
   auto iovecs = data_buffer.GatherIOVecs();
 
   if (iovecs.empty()) {
@@ -229,17 +236,17 @@ static void ReplyData(fuse_req_t req,
     if (ret != 0) {
       LOG(ERROR) << fmt::format("[fuse] fuse_reply_data fail, ret({}).", errno);
     }
-    return;
+    return ret;
   }
 
   if (iovecs.size() == 1) {
     struct fuse_bufvec buf = FUSE_BUFVEC_INIT(iovecs[0].iov_len);
     buf.buf[0].mem = iovecs[0].iov_base;
-    int ret = fuse_reply_data(req, &buf, FUSE_BUF_SPLICE_MOVE);
+    int ret = fuse_reply_data(req, &buf, flags);
     if (ret != 0) {
       LOG(ERROR) << fmt::format("[fuse] fuse_reply_data fail, ret({}).", errno);
     }
-    return;
+    return ret;
   }
 
   if (iovecs.size() < dingofs::client::kFuseMaxIovSize) {
@@ -253,7 +260,7 @@ static void ReplyData(fuse_req_t req,
     if (ret != 0) {
       LOG(ERROR) << fmt::format("[fuse] fuse_reply_data fail, ret({}).", errno);
     }
-    return;
+    return ret;
   }
 
   size_t fuse_bufvec_count = iovecs.size();
@@ -272,10 +279,50 @@ static void ReplyData(fuse_req_t req,
     tmp_fuse_bufvec->buf[i].size = iovecs[i].iov_len;
   }
 
-  int ret = fuse_reply_data(req, tmp_fuse_bufvec.get(), FUSE_BUF_SPLICE_MOVE);
+  int ret = fuse_reply_data(req, tmp_fuse_bufvec.get(), flags);
   if (ret != 0) {
     LOG(ERROR) << fmt::format("[fuse] fuse_reply_data fail, ret({}).", errno);
   }
+  return ret;
+}
+
+static void ReplyData(fuse_req_t req, dingofs::client::DataBuffer& buffer) {
+  (void)ReplyReadBuffer(req, buffer);
+}
+
+bool dingofs::client::fuse::FuseAsyncRequest::BeginReply() {
+  State expected = State::kRunning;
+  if (!state_.compare_exchange_strong(expected, State::kReplying)) return false;
+  if (interrupt_armed_.exchange(false)) {
+    fuse_req_interrupt_func(req_, nullptr, nullptr);
+    interrupt_self_.reset();
+    std::lock_guard<std::mutex> lock(hint_mutex_);
+    post_ = {};
+  }
+  return true;
+}
+
+void dingofs::client::fuse::FuseAsyncRequest::FinishStatusReply(
+    Status s, VFSWrapper::AsyncOpToken token) {
+  if (!BeginReply()) return;
+  const int rc = fuse_reply_err(req_, s.ok() ? 0 : s.ToSysErrNo());
+  token.Finish(s, 0, rc);
+  state_.store(State::kReplied);
+}
+
+void dingofs::client::fuse::FuseAsyncRequest::FinishReadReply(
+    Status s, uint64_t bytes, VFSWrapper::AsyncOpToken token) {
+  if (!BeginReply()) return;
+  const int rc =
+      s.ok()
+          ? ReplyReadBuffer(req_, read_buffer_, FUSE_BUF_NO_SPLICE)
+          : fuse_reply_err(
+                req_, cancelled_.load(std::memory_order_acquire) && s.IsAbort()
+                          ? EINTR
+                          : s.ToSysErrNo());
+  token.Finish(s, bytes, rc);
+  state_.store(State::kReplied);
+  read_buffer_.RawIOBuffer()->IOBuf().clear();
 }
 
 static void ReplyWrite(fuse_req_t req, size_t size) {
@@ -387,6 +434,20 @@ void FuseOpInit(void* userdata, struct fuse_conn_info* conn) {
   struct MountOption* mount_option = fs_context->mount_option;
   CHECK_NOTNULL(mount_option);
 
+  if (FLAGS_vfs_fuse_async_flush && FLAGS_fuse_use_single_thread) {
+    LOG(ERROR) << "async FUSE flush requires multithreaded receive";
+    fs_context->fuse_server->FailInit();
+    return;
+  }
+  if (FLAGS_vfs_fuse_async_read &&
+      (FLAGS_fuse_use_single_thread || !FLAGS_vfs_read_waiter_v2 ||
+       FLAGS_fuse_enable_splice_write)) {
+    LOG(ERROR) << "async FUSE reads require multithreaded receive, v2 read "
+                  "waiters and splice_write disabled";
+    fs_context->fuse_server->FailInit();
+    return;
+  }
+
   dingofs::client::DingofsConfig config;
   config.mds_addrs = mount_option->mds_addrs;
   config.mount_point = mount_option->mount_point;
@@ -413,7 +474,7 @@ void FuseOpInit(void* userdata, struct fuse_conn_info* conn) {
   Status s = g_vfs->Start(config, upgrade_from_pid);
   if (!s.ok()) {
     LOG(ERROR) << "start vfs fail, status: " << s.ToString();
-    fs_context->fuse_server->Shutdown();
+    fs_context->fuse_server->FailInit();
     return;
   }
 
@@ -428,13 +489,22 @@ void FuseOpInit(void* userdata, struct fuse_conn_info* conn) {
   // flush bounded (decision A). Until then: only upgrade while the MDS is
   // healthy. See handover-ack-handshake-design.md /
   // dingofs-hotupgrade-constraints.md.
-  fs_context->fuse_server->SetHandoverCheckpoint([]() -> Status {
-    Status s = g_vfs->Stop(/*handover=*/true);
-    if (!s.ok()) {
-      LOG(FATAL) << "hot-upgrade: stop/dump failed";
-    }
-    return Status::OK();
-  });
+  auto* server = fs_context->fuse_server;
+  server->SetHandoverSupportsCheckpoint(
+      [] { return g_vfs->SupportsCheckpoint(); });
+  server->SetHandoverDrainHooks(
+      [](auto deadline) { return g_vfs->WaitHandoverDrain(deadline); },
+      [] { g_vfs->ResumeHandoverAdmit(); },
+      [] { g_vfs->CancelHandoverDrain(); });
+  server->SetHandoverCheckpoint(
+      [arbiter = server->GetExitArbiter()]() -> Status {
+        Status s = g_vfs->Stop(/*handover=*/true);
+        if (!s.ok()) {
+          LOG(FATAL) << "hot-upgrade: stop/dump failed: " << s.ToString();
+        }
+        arbiter->MarkHandoverDumpOk();
+        return Status::OK();
+      });
 
   InitFuseConnInfo(conn);
 
@@ -445,11 +515,12 @@ void FuseOpInit(void* userdata, struct fuse_conn_info* conn) {
 
 void FuseOpDestroy(void* userdata) {
   VLOG(1) << "FuseOpDestroy userdata: " << userdata;
-  if (g_vfs) {
-    const bool handover = (UpgradeStateStore::GetInstance().GetFuseState() ==
-                           FuseUpgradeState::kFuseUpgradeOld);
-    g_vfs->Stop(handover);
-  }
+  auto* arbiter = static_cast<dingofs::client::fuse::FsContext*>(userdata)
+                      ->fuse_server->GetExitArbiter();
+  const bool normal = arbiter->TryClaimNormalExit();
+  if (!g_vfs) return;
+  if (normal) g_vfs->CancelHandoverDrain();
+  g_vfs->Stop(arbiter->IsHandoverCommitted());
 }
 
 void FuseOpLookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
@@ -610,6 +681,19 @@ void FuseOpRead(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
   VLOG(1) << fmt::format(
       "FuseOpRead ctx({}) ino({}) size({}) offset({}) fh({})", ctx.ToString(),
       ino, size, off, fi->fh);
+  if (FLAGS_vfs_fuse_async_read && !FLAGS_fuse_use_single_thread &&
+      ino != dingofs::kStatsIno && !FLAGS_fuse_dryrun_bench_mode) {
+    auto request =
+        std::make_shared<dingofs::client::fuse::FuseAsyncRequest>(req);
+    g_vfs->ReadAsync(
+        ctx, ino, request->Buffer(), size, off, fi->fh, request->Cancelled(),
+        [request](Status s, uint64_t bytes, auto token) {
+          request->FinishReadReply(std::move(s), bytes, std::move(token));
+        },
+        [request](auto post) { request->SetInterruptHint(std::move(post)); });
+    return;
+  }
+
   /*
   Data IOBuffer Chain (Zero-copy):
   Block Cache Read
@@ -668,6 +752,18 @@ void FuseOpWrite(fuse_req_t req, fuse_ino_t ino, const char* buf, size_t size,
   s.ok() ? ReplyWrite(req, wsize) : ReplyError(req, s);
 }
 
+static bool AsyncFlushEnabled() {
+  return FLAGS_vfs_fuse_async_flush && !FLAGS_fuse_use_single_thread &&
+         !FLAGS_fuse_dryrun_bench_mode;
+}
+
+static auto StatusReply(fuse_req_t req) {
+  auto request = std::make_shared<dingofs::client::fuse::FuseAsyncRequest>(req);
+  return [request](Status s, auto token) {
+    request->FinishStatusReply(std::move(s), std::move(token));
+  };
+}
+
 void FuseOpFlush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi) {
   Context ctx = GenCtx(req);
 
@@ -679,6 +775,8 @@ void FuseOpFlush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi) {
     return;
   }
 
+  if (AsyncFlushEnabled())
+    return g_vfs->FlushAsync(ctx, ino, fi->fh, StatusReply(req));
   Status s = g_vfs->Flush(ctx, ino, fi->fh);
   ReplyError(req, s);
 }
@@ -689,6 +787,8 @@ void FuseOpRelease(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi) {
   VLOG(1) << fmt::format("FuseOpRelease ctx({}) ino({}) fh({})", ctx.ToString(),
                          ino, fi->fh);
 
+  if (AsyncFlushEnabled())
+    return g_vfs->ReleaseAsync(ctx, ino, fi->fh, StatusReply(req));
   Status s = g_vfs->Release(ctx, ino, fi->fh);
   ReplyError(req, s);
 }
@@ -706,6 +806,8 @@ void FuseOpFsync(fuse_req_t req, fuse_ino_t ino, int datasync,
     return;
   }
 
+  if (AsyncFlushEnabled())
+    return g_vfs->FsyncAsync(ctx, ino, datasync, fi->fh, StatusReply(req));
   Status s = g_vfs->Fsync(ctx, ino, datasync, fi->fh);
   ReplyError(req, s);
 }

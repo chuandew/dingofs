@@ -108,11 +108,11 @@ Status FileWriter::Open() {
   return Status::OK();
 }
 
-void FileWriter::Close() {
+Status FileWriter::Close() {
   std::unique_lock<std::mutex> lg(mutex_);
   if (closed_) {
-    LOG(INFO) << fmt::format("{} FileWriter already closed", uuid_);
-    return;
+    cv_.wait(lg, [this] { return close_complete_; });
+    return GetStatus();
   }
 
   closed_ = true;
@@ -140,9 +140,12 @@ void FileWriter::Close() {
 
   for (auto& pair : chunk_writers_) {
     ChunkWriter* chunk_writer = pair.second;
-    chunk_writer->Stop();
+    SetStatusIfBroken(chunk_writer->Stop());
     delete chunk_writer;
   }
+  close_complete_ = true;
+  cv_.notify_all();
+  return GetStatus();
 }
 
 void FileWriter::AcquireRef() {
@@ -405,12 +408,10 @@ void FileWriter::SchedulePeriodicFlush() {
   }
 
   AcquireRef();
-
+  std::shared_ptr<FileWriter> guard(this,
+                                    [](FileWriter* p) { p->ReleaseRef(); });
   vfs_hub_->GetWriteBackgroundExecutor()->Schedule(
-      [this] {
-        RunPeriodicFlush();
-        ReleaseRef();
-      },
+      [guard = std::move(guard)] { guard->RunPeriodicFlush(); },
       FLAGS_vfs_periodic_flush_interval_ms);
 }
 

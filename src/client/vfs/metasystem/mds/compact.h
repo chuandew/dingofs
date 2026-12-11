@@ -110,7 +110,7 @@ class CompactProcessor {
                        MDSClient& mds_client, Compactor& compactor,
                        bool is_async = true);
 
-  bool IsStopped() { return is_stopped_.load(); }
+  bool IsStopped() const { return state_.load() == State::kStopped; }
 
   uint64_t GetCompactedVersion(Ino ino, uint32_t chunk_index);
   void UpdateComapctedVersion(Ino ino, uint32_t chunk_index, uint64_t version);
@@ -118,7 +118,8 @@ class CompactProcessor {
   void CleanExpired(uint64_t expire_time_s);
 
  private:
-  std::atomic<bool> is_stopped_{false};
+  enum class State { kIdle, kRunning, kStopped };
+  std::atomic<State> state_{State::kIdle};
 
   Executor executor_;
 

@@ -56,7 +56,7 @@ class BlockStore {
   virtual ~BlockStore() = default;
 
   virtual Status Start() = 0;
-  virtual void Shutdown() = 0;
+  virtual Status Shutdown() = 0;
 
   virtual void RangeAsync(ContextSPtr ctx, RangeReq req,
                           StatusCallback callback) = 0;

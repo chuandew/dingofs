@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include "client/vfs/common/cleanup_executor.h"
 #include "client/vfs/data/writer/file_writer.h"
 #include "client/vfs/data/writer_table.h"
 #include "test/unit/client/vfs/test_base.h"
@@ -89,6 +90,18 @@ TEST_F(WriterTableTest, ConcurrentHoldersAndFlushAcrossAllShards) {
   for (auto& worker : workers) worker.join();
   EXPECT_TRUE(flush.get().ok());
   EXPECT_EQ(0u, table_->Size());
+}
+
+TEST_F(WriterTableTest, LastHolderTransfersCloseAndErrorToCleanupExecutor) {
+  CleanupExecutor cleanup(1);
+  cleanup.Start();
+  EXPECT_CALL(*mock_hub_, GetCleanupExecutor()).WillOnce(Return(&cleanup));
+  auto* writer = table_->AcquireWriter(42);
+  ASSERT_NE(nullptr, writer);
+  writer->SetStatusIfBroken(Status::IoError("writer flush failed"));
+  table_->ReleaseWriter(writer);
+  EXPECT_EQ(0u, table_->Size());
+  EXPECT_TRUE(cleanup.DrainAndStopIoPhase().IsIoError());
 }
 
 // AcquireWriter on the same ino must return the same FileWriter (sharing).

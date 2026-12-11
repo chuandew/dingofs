@@ -38,6 +38,7 @@ void FlushBarrier::TrackStreamingUpload(BlockInfo block) {
 
 bool FlushBarrier::RegisterFinalUploads(const std::vector<BlockInfo>& remaining,
                                         StatusCallback callback) {
+  bool should_submit;
   std::optional<Completion> completion;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -45,23 +46,19 @@ bool FlushBarrier::RegisterFinalUploads(const std::vector<BlockInfo>& remaining,
         << fmt::format("{} final uploads registered more than once", tag_);
     CHECK(callback) << tag_;
 
-    if (!first_error_.ok()) {
-      state_ = State::kCompletionDelivered;
-      completion = Completion{first_error_, std::move(callback)};
-    } else {
+    should_submit = first_error_.ok() && !remaining.empty();
+    if (should_submit) {
       for (const auto& block : remaining) {
         auto [_, inserted] = inflight_.emplace(block.index, block);
         CHECK(inserted) << fmt::format("{} duplicate inflight block index {}",
                                        tag_, block.index);
       }
-
-      callback_.swap(callback);
-      state_ = State::kAllUploadsRegistered;
-      completion = TakeCompletionUnlocked();
     }
+    callback_.swap(callback);
+    state_ = State::kAllUploadsRegistered;
+    completion = TakeCompletionUnlocked();
   }
 
-  bool should_submit = !completion.has_value();
   Deliver(std::move(completion));
   return should_submit;
 }
@@ -83,19 +80,18 @@ void FlushBarrier::FinishUpload(uint32_t index, const Status& status) {
 }
 
 void FlushBarrier::AbortFlush(Status status, StatusCallback callback) {
-  Completion completion;
+  std::optional<Completion> completion;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     CHECK(state_ == State::kAcceptingUploads) << fmt::format(
         "{} flush aborted after final upload registration", tag_);
     CHECK(callback) << tag_;
-    state_ = State::kCompletionDelivered;
-    if (first_error_.ok()) {
-      first_error_ = status;
-    }
-    completion = Completion{first_error_, std::move(callback)};
+    if (first_error_.ok()) first_error_ = std::move(status);
+    callback_.swap(callback);
+    state_ = State::kAllUploadsRegistered;
+    completion = TakeCompletionUnlocked();
   }
-  completion.callback(std::move(completion.status));
+  Deliver(std::move(completion));
 }
 
 size_t FlushBarrier::Inflight() const {

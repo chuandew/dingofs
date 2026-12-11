@@ -39,7 +39,7 @@ class BlockStoreImpl final : public BlockStore {
 
   Status Start() override;
 
-  void Shutdown() override;
+  Status Shutdown() override;
 
   void RangeAsync(ContextSPtr ctx, RangeReq req,
                   StatusCallback callback) override;

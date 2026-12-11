@@ -29,7 +29,7 @@ namespace test {
 class MockBlockStore : public BlockStore {
  public:
   MOCK_METHOD(Status, Start, (), (override));
-  MOCK_METHOD(void, Shutdown, (), (override));
+  MOCK_METHOD(Status, Shutdown, (), (override));
   MOCK_METHOD(void, RangeAsync,
               (ContextSPtr ctx, RangeReq req, StatusCallback callback),
               (override));

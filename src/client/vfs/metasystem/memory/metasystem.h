@@ -222,6 +222,8 @@ class MemoryMetaSystem : public vfs::MetaSystem {
                 uint32_t uid, uint32_t gid, uint32_t mode, int flags,
                 Attr* attr, uint64_t fh) override;
 
+  bool TryFlushLocal(ContextSPtr ctx, Ino ino, uint64_t fh,
+                     Status* out) override;
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
   Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) override;
@@ -256,6 +258,8 @@ class MemoryMetaSystem : public vfs::MetaSystem {
                  Attr* att) override;
   Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) override;
 
+  bool SupportsCheckpoint() const override { return false; }
+  bool TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) override;
   Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) override;
   Status SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& in_attr,
                  Attr* out_attr) override;

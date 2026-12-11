@@ -47,26 +47,27 @@ Status BlockStoreImpl::Start() {
   return Status::OK();
 }
 
-void BlockStoreImpl::Shutdown() {
+Status BlockStoreImpl::Shutdown() {
   if (!started_) {
-    return;
+    return Status::OK();
   }
 
   Status s = block_cache_->Shutdown();
   if (!s.ok()) {
     LOG(WARNING) << "BlockStoreImpl Shutdown block_cache_ failed: "
                  << s.ToString();
-    return;
+    return s;
   }
 
   block_cache_.reset();
   started_.store(false);
+  return Status::OK();
 }
 
 void BlockStoreImpl::RangeAsync(ContextSPtr ctx, RangeReq req,
                                 StatusCallback callback) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::RangeAsync", ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "BlockStoreImpl::RangeAsync", ctx);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -104,8 +105,8 @@ void BlockStoreImpl::RangeAsync(ContextSPtr ctx, RangeReq req,
 
 void BlockStoreImpl::PutAsync(ContextSPtr ctx, PutReq req,
                               StatusCallback callback) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::PutAsync", ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "BlockStoreImpl::PutAsync", ctx);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -130,8 +131,8 @@ void BlockStoreImpl::PutAsync(ContextSPtr ctx, PutReq req,
 
 void BlockStoreImpl::PrefetchAsync(ContextSPtr ctx, PrefetchReq req,
                                    StatusCallback callback) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::PrefetchAsync", ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "BlockStoreImpl::PrefetchAsync", ctx);
   if (block_cache_->IsCached(req.handle)) {
     callback(Status::OK());
     return;

@@ -40,64 +40,43 @@ Status FakeBlockStore::Start() {
   return Status::OK();
 }
 
-void FakeBlockStore::Shutdown() {
-  if (!started_) {
-    return;
-  }
-
+Status FakeBlockStore::Shutdown() {
   started_.store(false);
-}
-
-void FakeBlockStore::DoRangeAsync(const BlockHandle& handle, uint64_t offset,
-                                  uint64_t length, ReadBufView dst,
-                                  StatusCallback callback) {
-  // Fake store for IO-isolated benchmarking: leave the slot unfilled. The
-  // payload is never checked and the slot is request-owned pool memory.
-  (void)handle;
-  (void)offset;
-  (void)length;
-  (void)dst;
-  callback(Status::OK());
+  return Status::OK();
 }
 
 void FakeBlockStore::RangeAsync(ContextSPtr ctx, RangeReq req,
                                 StatusCallback callback) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "FakeBlockStore::PrefetchAsync", ctx->GetTraceSpan());
-  auto wrapper = [this, cb = std::move(callback), span](Status s) {
-    SpanScope::End(span);
-    // dedicated use ctx for callback
-    cb(s);
-  };
-
-  DoRangeAsync(req.handle, req.offset, req.length, req.dst,
-               std::move(wrapper));
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FakeBlockStore::PrefetchAsync", ctx);
+  // Fault writable backing for fake reads just as a storage read would.
+  constexpr size_t kHugePageStride = 2ULL * 1024 * 1024;
+  if (req.dst.base != nullptr) {
+    for (size_t off = 0; off < req.dst.len; off += kHugePageStride) {
+      req.dst.data()[off] = 0;
+    }
+  }
+  SpanScope::End(span);
+  callback(Status::OK());
 }
+
 void FakeBlockStore::PutAsync(ContextSPtr ctx, PutReq req,
                               StatusCallback callback) {
   (void)req;
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "FakeBlockStore::PutAsync", ctx->GetTraceSpan());
-  auto wrapper = [this, cb = std::move(callback), span](Status s) {
-    SpanScope::End(span);
-    cb(s);
-  };
-
-  wrapper(Status::OK());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FakeBlockStore::PutAsync", ctx);
+  SpanScope::End(span);
+  callback(Status::OK());
 }
 
 void FakeBlockStore::PrefetchAsync(ContextSPtr ctx, PrefetchReq req,
                                    StatusCallback callback) {
   (void)req;
 
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "FakeBlockStore::PrefetchAsync", ctx->GetTraceSpan());
-  auto wrapper = [this, cb = std::move(callback), span](Status s) {
-    SpanScope::End(span);
-    cb(s);
-  };
-
-  wrapper(Status::OK());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FakeBlockStore::PrefetchAsync", ctx);
+  SpanScope::End(span);
+  callback(Status::OK());
 }
 
 // utility

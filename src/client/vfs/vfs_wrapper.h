@@ -63,6 +63,23 @@ struct Context {
 };
 
 class VFSWrapper {
+  class OperationLease {
+   public:
+    OperationLease(const OperationLease&) = delete;
+    OperationLease& operator=(const OperationLease&) = delete;
+
+    OperationLease(OperationLease&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr)) {}
+
+    ~OperationLease();
+
+   private:
+    friend class VFSWrapper;
+    explicit OperationLease(VFSWrapper* owner) : owner_(owner) {}
+
+    VFSWrapper* owner_;
+  };
+
  public:
   VFSWrapper() = default;
 
@@ -78,6 +95,11 @@ class VFSWrapper {
   // the new process. It is idempotent after success, so post-exit teardown does
   // not stop/dump twice.
   Status Stop(bool handover = false);
+
+  bool SupportsCheckpoint() const { return vfs_->SupportsCheckpoint(); }
+  Status WaitHandoverDrain(std::chrono::steady_clock::time_point deadline);
+  void CancelHandoverDrain();
+  void ResumeHandoverAdmit();
 
   Status GetInfo(std::string* info);
 
@@ -127,6 +149,30 @@ class VFSWrapper {
   Status Create(const Context& ctx, Ino parent, const std::string& name,
                 uint32_t mode, int flags, uint64_t* fh, Attr* attr);
 
+  class AsyncOpToken {
+   public:
+    AsyncOpToken();
+    AsyncOpToken(AsyncOpToken&&) noexcept;
+    ~AsyncOpToken();
+    void Finish(const Status& s, uint64_t bytes, int reply_rc);
+
+   private:
+    friend class VFSWrapper;
+    struct State;
+    std::shared_ptr<State> state_;
+  };
+
+  using StatusReply = std::function<void(Status, AsyncOpToken)>;
+  void FlushAsync(const Context& ctx, Ino ino, uint64_t fh, StatusReply cb);
+  void FsyncAsync(const Context& ctx, Ino ino, int datasync, uint64_t fh,
+                  StatusReply cb);
+  void ReleaseAsync(const Context& ctx, Ino ino, uint64_t fh, StatusReply cb);
+
+  void ReadAsync(const Context& ctx, Ino ino, DataBuffer* buffer, uint64_t size,
+                 uint64_t offset, uint64_t fh, std::atomic<bool>* cancelled,
+                 std::function<void(Status, uint64_t, AsyncOpToken)> cb,
+                 vfs::RegisterReadInterrupt on_wait = {});
+
   Status Read(const Context& ctx, Ino ino, DataBuffer* data_buffer,
               uint64_t size, uint64_t offset, uint64_t fh, uint64_t* out_rsize);
 
@@ -173,6 +219,7 @@ class VFSWrapper {
 
  private:
   friend class VFSWrapperLifecycleTest;
+  struct PendingReply;
 
   enum class LifecycleState {
     kCreated,
@@ -180,23 +227,6 @@ class VFSWrapper {
     kRunning,
     kQuiescing,
     kStopped,
-  };
-
-  class OperationLease {
-   public:
-    OperationLease(const OperationLease&) = delete;
-    OperationLease& operator=(const OperationLease&) = delete;
-
-    OperationLease(OperationLease&& other) noexcept
-        : owner_(std::exchange(other.owner_, nullptr)) {}
-
-    ~OperationLease();
-
-   private:
-    friend class VFSWrapper;
-    explicit OperationLease(VFSWrapper* owner) : owner_(owner) {}
-
-    VFSWrapper* owner_;
   };
 
   std::optional<OperationLease> TryAcquireOperation();
@@ -209,10 +239,19 @@ class VFSWrapper {
 
   bool Load(const Json::Value& value);
 
+  void UpdateAdmitBitLocked();
+  uint64_t ActiveOperations() const {
+    return op_state_.load(std::memory_order_acquire) & ~kAdmitClosed;
+  }
+
+  // The high bit closes admission atomically with respect to lease acquisition.
+  static constexpr uint64_t kAdmitClosed = uint64_t{1} << 63;
+  std::atomic<uint64_t> op_state_{kAdmitClosed};
   mutable std::mutex lifecycle_mutex_;
   std::condition_variable lifecycle_cv_;
   LifecycleState lifecycle_state_{LifecycleState::kCreated};
-  uint64_t active_public_operations_{0};
+  bool handover_admit_paused_{false};
+  bool handover_drain_cancelled_{false};
   Status stop_status_;
   bool stop_handover_{false};
   std::atomic<bool> immutable_values_published_{false};

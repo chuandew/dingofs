@@ -297,6 +297,18 @@ HandleGuard HandleManager::FindHandlerForRelease(uint64_t fh) {
   return HandleGuard(this, it->second);
 }
 
+void HandleManager::FlushByInoAsync(Ino ino, StatusCallback cb) {
+  auto* writer = vfs_hub_->GetWriterTable()->PeekWriter(ino);
+  if (!writer) return cb(Status::OK());
+  auto finish = [hub = vfs_hub_, writer, cb = std::move(cb)](Status s) {
+    if (s.ok()) s = writer->GetStatus();
+    hub->GetWriterTable()->ReleaseWriter(writer);
+    cb(std::move(s));
+  };
+  if (writer->TryFastCleanCheck()) return finish(Status::OK());
+  writer->AsyncFlush(std::move(finish));
+}
+
 Status HandleManager::FlushByIno(Ino ino) {
   // O(1) hash lookup via WriterTable.
   auto* writer = vfs_hub_->GetWriterTable()->PeekWriter(ino);

@@ -244,7 +244,7 @@ TEST_F(FileWriterTest, Close_WaitsForInflightFlush) {
         write_slice_entered = true;
         cv.notify_all();
         cv.wait(lock, [&] { return allow_write_slice; });
-        return Status::OK();
+        return Status::IoError("inflight flush failed");
       });
 
   auto* w = MakeOpenWriter();
@@ -259,7 +259,8 @@ TEST_F(FileWriterTest, Close_WaitsForInflightFlush) {
                             [&] { return write_slice_entered; }));
   }
 
-  auto close = std::async(std::launch::async, [w] { w->Close(); });
+  auto close = std::async(std::launch::async, [w] { return w->Close(); });
+  auto other_close = std::async(std::launch::async, [w] { return w->Close(); });
   EXPECT_EQ(close.wait_for(std::chrono::milliseconds(50)),
             std::future_status::timeout);
 
@@ -269,9 +270,10 @@ TEST_F(FileWriterTest, Close_WaitsForInflightFlush) {
   }
   cv.notify_all();
 
-  ASSERT_TRUE(flush.get().ok());
+  EXPECT_TRUE(flush.get().IsIoError());
   EXPECT_EQ(close.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  close.get();
+  EXPECT_TRUE(close.get().IsIoError());
+  EXPECT_TRUE(other_close.get().IsIoError());
   w->ReleaseRef();
 }
 

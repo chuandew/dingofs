@@ -27,6 +27,7 @@
 
 #include "bvar/reducer.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/callback.h"
 #include "common/status.h"
 #include "json/value.h"
 
@@ -126,6 +127,7 @@ class HandleManager {
 
   // Flush dirty data for the given inode. After WriterTable adoption this
   // is O(1): a single PeekWriter lookup + Flush.
+  void FlushByInoAsync(Ino ino, StatusCallback cb);
   Status FlushByIno(Ino ino);
 
   void Summary(Json::Value& value);

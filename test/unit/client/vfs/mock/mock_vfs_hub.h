@@ -30,6 +30,10 @@ class MockVFSHub : public VFSHub {
  public:
   MOCK_METHOD(Status, Start, (bool skip_mount), (override));
   MOCK_METHOD(Status, Stop, (bool skip_unmount), (override));
+  MOCK_METHOD(CompletionLane*, GetCompletionLane, (), (override));
+  MOCK_METHOD(BlockingLane*, GetBlockingLane, (), (override));
+  MOCK_METHOD(CleanupExecutor*, GetCleanupExecutor, (), (override));
+  MOCK_METHOD(void, OnQuiescing, (), (override));
   MOCK_METHOD(ClientId, GetClientId, (), (override));
   MOCK_METHOD(MetaWrapper*, GetMetaSystem, (), (override));
   MOCK_METHOD(HandleManager*, GetHandleManager, (), (override));

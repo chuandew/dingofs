@@ -20,10 +20,11 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
-#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "client/vfs/common/read_buf_view.h"
 #include "client/vfs/data/common/common.h"
@@ -36,6 +37,8 @@ namespace vfs {
 
 enum ReadRequestState : uint8_t {
   kNew = 0,
+  kStarting,
+  kQueued,
   kBusy,
   kRefresh,
   kReady,
@@ -46,6 +49,10 @@ static std::string ReadRequestStateToString(ReadRequestState state) {
   switch (state) {
     case kNew:
       return "New";
+    case kStarting:
+      return "Starting";
+    case kQueued:
+      return "Queued";
     case kBusy:
       return "Busy";
     case kRefresh:
@@ -85,11 +92,12 @@ struct ReadRequest {
   const ChunkReq req;
 
   mutable std::mutex mutex;
-  std::condition_variable cv;
   int32_t readers{0};
-  ReadRequestState state;
+  bool detached{false};
+  std::vector<std::function<void()>> waiters;
+  ReadRequestState state{kNew};
   Status status;
-  int64_t access_sec;
+  int64_t access_sec{0};
   IOBuffer buffer;  // backed by one contiguous pool slot (AppendUserData)
   // Writable window into that slot; lower layers fill base + offset. Phase 2:
   // folds into a refcounted ReadBuf handle that owns the slot itself.

@@ -1318,11 +1318,10 @@ TEST_F(SliceWriterStreamingTest, UT12_WaitingAllLateErrorPropagates) {
   EXPECT_EQ(flush_calls.load(), 1);
 }
 
-// Fast-fail may finish and destroy SliceWriter while another streaming upload
-// is still in flight. The late callback owns only FlushBarrier + BlockData; it
-// must remain safe even after FlushExecutor has stopped during shutdown.
+// An aborted flush can outlive its writer and flush executor. Its completion
+// still waits for the final physical upload.
 TEST_F(SliceWriterStreamingTest,
-       UT13_FastFailLateCallbackSurvivesWriterAndFlushExecutorShutdown) {
+       UT13_AbortedFlushDrainsAfterWriterAndFlushExecutorShutdown) {
   EXPECT_CALL(*mock_meta_system_, NewSliceId(_, _, _))
       .WillOnce(DoAll(SetArgPointee<2>(42u), Return(Status::OK())));
 
@@ -1356,13 +1355,9 @@ TEST_F(SliceWriterStreamingTest,
   failed(Status::IoError("streaming failure"));
   WaitCBExecutorIdle();
 
-  test::AsyncWaiter flush_waiter;
-  flush_waiter.Expect(1);
-  sw->FlushAsync([&](Status s) {
-    EXPECT_FALSE(s.ok());
-    flush_waiter.Done();
-  });
-  flush_waiter.Wait();
+  std::promise<Status> completion;
+  auto result = completion.get_future();
+  sw->FlushAsync([&](Status s) { completion.set_value(std::move(s)); });
 
   // Stop() joins the flush threads, so the DoFlush task -- the only async
   // holder of a SliceWriter reference -- is destroyed before the expiry check.
@@ -1373,12 +1368,15 @@ TEST_F(SliceWriterStreamingTest,
   sw.reset();
   EXPECT_TRUE(weak_writer.expired());
 
-  // A callback arriving after an earlier Fail only cleans up its barrier entry;
-  // it has no dependency on SliceWriter or FlushExecutor.
+  WaitCBExecutorIdle();
+  EXPECT_EQ(std::future_status::timeout,
+            result.wait_for(std::chrono::seconds(0)));
   StatusCallback late = take_callback(1);
   ASSERT_TRUE(static_cast<bool>(late));
   late(Status::OK());
-  WaitCBExecutorIdle();
+  ASSERT_EQ(std::future_status::ready,
+            result.wait_for(std::chrono::seconds(5)));
+  EXPECT_TRUE(result.get().IsIoError());
 }
 
 // A sealed barrier must not retain SliceWriter while the storage callback is

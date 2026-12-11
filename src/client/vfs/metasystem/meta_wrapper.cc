@@ -29,6 +29,8 @@ namespace dingofs {
 namespace client {
 namespace vfs {
 
+void MetaWrapper::StopCompactProcessor() { target_->StopCompactProcessor(); }
+
 MetaWrapper::MetaWrapper(MetaSystemUPtr target)
     : target_(std::move(target)),
       slice_metric_(std::make_unique<metrics::client::SliceMetric>()) {}

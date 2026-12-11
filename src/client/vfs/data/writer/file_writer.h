@@ -44,11 +44,19 @@ class FileWriter {
 
   Status Open();
 
-  void Close();
+  Status Close();
 
   Status Write(ContextSPtr ctx, const char* buf, uint64_t size, uint64_t offset,
                uint64_t* out_wsize);
 
+  bool TryFastCleanCheck() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !closed_ && writers_count_ == 0 &&
+           write_generation_ == flushed_generation_ &&
+           inflight_flush_tasks_.empty() && GetStatus().ok();
+  }
+
+  void AsyncFlush(StatusCallback cb);
   Status Flush();
 
   void AcquireRef();
@@ -65,8 +73,6 @@ class FileWriter {
 
  private:
   int32_t GetChunkSize() const;
-
-  void AsyncFlush(StatusCallback cb);
 
   void SchedulePeriodicFlush();
   void RunPeriodicFlush();
@@ -88,6 +94,7 @@ class FileWriter {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   bool closed_{false};
+  bool close_complete_{false};
   int64_t writers_count_{0};
   // Generations are a final-close invariant, not an exact account of what an
   // arbitrary concurrent Flush happened to include. Lifecycle owners must

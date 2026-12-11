@@ -63,6 +63,8 @@ class MetaWrapper {
     return s;
   }
 
+  void StopCompactProcessor();
+
   // Idempotent: shields the underlying (unbounded) FlushAllFile and the batch
   // processor join from any repeated Stop().
   void Stop(bool skip_unmount) {
@@ -108,6 +110,15 @@ class MetaWrapper {
 
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh);
 
+  bool TryFlushLocal(ContextSPtr ctx, Ino ino, uint64_t fh, Status* out) {
+    return target_->TryFlushLocal(ctx, ino, fh, out);
+  }
+
+  Status TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
+                       BlockingLane* lane) {
+    return target_->TryAsyncClose(ctx, ino, fh, lane);
+  }
+
   Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) {
     return target_->Close(ctx, ino, fh);
   }
@@ -151,6 +162,11 @@ class MetaWrapper {
 
   Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) {
     return target_->ReadLink(ctx, ino, link);
+  }
+
+  bool SupportsCheckpoint() const { return target_->SupportsCheckpoint(); }
+  bool TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) {
+    return target_->TryGetAttrLocal(ctx, ino, attr);
   }
 
   Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {

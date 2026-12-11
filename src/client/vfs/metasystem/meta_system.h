@@ -32,6 +32,8 @@ namespace dingofs {
 namespace client {
 namespace vfs {
 
+class BlockingLane;
+
 class WarmupManager;
 
 struct DumpOption {
@@ -63,6 +65,7 @@ class MetaSystem {
 
   virtual Status Init(bool skip_mount) = 0;
 
+  virtual void StopCompactProcessor() {}
   virtual void Stop(bool skip_unmount) = 0;
 
   virtual bool Dump(ContextSPtr ctx, Json::Value& value) = 0;
@@ -88,7 +91,15 @@ class MetaSystem {
 
   virtual Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
 
+  virtual bool TryFlushLocal(ContextSPtr, Ino, uint64_t, Status*) {
+    return false;
+  }
+
   virtual Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
+  virtual Status TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
+                               BlockingLane*) {
+    return Close(ctx, ino, fh);
+  }
 
   /**
    * Read the slices of a file meta
@@ -163,6 +174,8 @@ class MetaSystem {
 
   virtual Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) = 0;
 
+  virtual bool SupportsCheckpoint() const { return true; }
+  virtual bool TryGetAttrLocal(ContextSPtr, Ino, Attr*) { return false; }
   virtual Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) = 0;
 
   // True iff `ino` is fully in trash, i.e. ALL of its parents are trash

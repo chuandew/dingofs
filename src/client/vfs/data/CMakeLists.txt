@@ -35,6 +35,7 @@ add_library(vfs_data
 )
 
 target_link_libraries(vfs_data
+    vfs_lanes
     PROTO_OBJS
     vfs_data_slice
     vfs_data_common

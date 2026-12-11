@@ -479,6 +479,11 @@ Status MemoryMetaSystem::Create(ContextSPtr ctx, Ino parent,
   return Open(ctx, attr->ino, flags, fh, &keep_cache);
 }
 
+bool MemoryMetaSystem::TryFlushLocal(ContextSPtr, Ino, uint64_t, Status* out) {
+  *out = Status::OK();
+  return true;
+}
+
 Status MemoryMetaSystem::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
   return Status::OK();
 }
@@ -732,13 +737,20 @@ Status MemoryMetaSystem::ReadLink(ContextSPtr ctx, Ino ino, std::string* link) {
   return Status::OK();
 }
 
+bool MemoryMetaSystem::TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) {
+  PBInode inode;
+  if (!GetInode(ino, inode)) return false;
+  *attr = ToAttr(inode);
+  return true;
+}
+
 Status MemoryMetaSystem::GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
   PBInode inode;
   if (!GetInode(ino, inode)) {
     return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
   }
 
-  LOG(INFO) << fmt::format("ino: {}", inode.ShortDebugString());
+  VLOG(9) << fmt::format("ino: {}", inode.ShortDebugString());
 
   *attr = ToAttr(inode);
 
