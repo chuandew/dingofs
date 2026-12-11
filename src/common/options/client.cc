@@ -113,6 +113,12 @@ DEFINE_bool(
     "enable async libfuse reply for FuseOpFsync/FuseOpFlush/FuseOpRelease");
 DEFINE_bool(vfs_fuse_async_read, false,
             "enable async libfuse reply for FuseOpRead");
+DEFINE_bool(vfs_inline_submit, false,
+            "submit foreground flush/read inline on caller thread without "
+            "FlushExecutor/ReadExecutor hop");
+DEFINE_bool(vfs_inline_completion, false,
+            "collapse upload/read/commit completion hops onto a single "
+            "CompletionLane handoff or inline on normal worker");
 DEFINE_bool(vfs_read_waiter_v2, true,
             "enable C++17 non-blocking ReadMemPool async backpressure and "
             "immutable read slots");
@@ -309,6 +315,9 @@ DEFINE_validator(vfs_dummy_server_port, brpc::PassValidate);
 DEFINE_bool(vfs_trace_logging, false, "enable trace log");
 DEFINE_validator(vfs_trace_logging, &brpc::PassValidate);
 
+DEFINE_bool(
+    vfs_direct_block_store, false,
+    "bypass CacheBlockStore/bthread and submit directly to BlockAccesser");
 DEFINE_bool(vfs_use_fake_block_store, false, "use fake block store");
 
 DEFINE_bool(vfs_block_store_access_log_enable, false,

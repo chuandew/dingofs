@@ -22,6 +22,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/compaction/compactor_impl.h"
 #include "client/vfs/metasystem/mds/compact.h"
 #include "client/vfs/metasystem/mds/mds_client.h"
@@ -368,10 +370,11 @@ TEST_F(CompactorTest, CleanupUncommittedSlices_EnumeratesDenseBlockKeys) {
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
 
   std::list<std::string> deleted;
-  EXPECT_CALL(accesser, BatchDelete(_))
-      .WillOnce([&](const std::list<std::string>& keys) {
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _))
+      .WillOnce([&](const std::list<std::string>& keys,
+                    blockaccess::BatchDeleteObjectAsyncContextSPtr ctx) {
         deleted = keys;
-        return Status::OK();
+        ctx->cb(ctx);
       });
 
   // 10 MB slice with 4 MB blocks: two full blocks + one 2 MB tail. The hole
@@ -390,12 +393,46 @@ TEST_F(CompactorTest, CleanupUncommittedSlices_EnumeratesDenseBlockKeys) {
   EXPECT_EQ(deleted, expected);
 }
 
+TEST_F(CompactorTest, CleanupPollerWakesOnCompletionLane) {
+  class Poller : public blockaccess::MockBlockAccesser {
+    blockaccess::CallbackDomain GetCallbackDomain() const override {
+      return blockaccess::CallbackDomain::kPollerSensitive;
+    }
+  } accesser;
+  CompletionLane lane(1);
+  lane.Start();
+  EXPECT_CALL(*mock_hub_, GetBlockAccesser()).WillOnce(Return(&accesser));
+  EXPECT_CALL(*mock_hub_, GetCompletionLane()).WillOnce(Return(&lane));
+
+  // Hold the lane to prove that returning from the poller callback alone
+  // cannot wake the thread waiting for batch cleanup.
+  std::promise<void> release;
+  auto released = release.get_future();
+  ASSERT_TRUE(lane.Post(0, [&] { released.wait(); }));
+  std::promise<blockaccess::BatchDeleteObjectAsyncContextSPtr> pending;
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _))
+      .WillOnce(
+          [&](const auto&, auto ctx) { pending.set_value(std::move(ctx)); });
+  auto cleanup = std::async(std::launch::async, [&] {
+    return compactor_->CleanupUncommittedSlices(ctx_,
+                                                {test::MakeSlice(12, 0, 4096)});
+  });
+  auto op = pending.get_future().get();
+  op->status = Status::IoError("batch failed");
+  op->cb(op);
+  EXPECT_EQ(cleanup.wait_for(std::chrono::milliseconds(10)),
+            std::future_status::timeout);
+  release.set_value();
+  EXPECT_TRUE(cleanup.get().IsIoError());
+  lane.Stop();
+}
+
 // 13. Hole-only input never touches the accesser.
 TEST_F(CompactorTest, CleanupUncommittedSlices_HolesOnly_NoDelete) {
   blockaccess::MockBlockAccesser accesser;
   ON_CALL(*mock_hub_, GetBlockAccesser()).WillByDefault(Return(&accesser));
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
-  EXPECT_CALL(accesser, BatchDelete(_)).Times(0);
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _)).Times(0);
 
   std::vector<Slice> slices = {MakeZeroSlice(0, 4096)};
   EXPECT_TRUE(compactor_->CleanupUncommittedSlices(ctx_, slices).ok());
@@ -431,11 +468,13 @@ TEST_F(CompactorTest,
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
 
   std::list<std::string> deleted;
-  EXPECT_CALL(accesser, BatchDelete(_))
-      .WillOnce([&](const std::list<std::string>& keys) {
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _))
+      .WillOnce([&](const std::list<std::string>& keys,
+                    blockaccess::BatchDeleteObjectAsyncContextSPtr ctx) {
         EXPECT_EQ(upload_callbacks.load(), 3);
         deleted = keys;
-        return Status::IoError("simulated cleanup failure");
+        ctx->status = Status::IoError("simulated cleanup failure");
+        ctx->cb(ctx);
       });
 
   constexpr int32_t kSize = 10 * 1024 * 1024;
@@ -461,12 +500,14 @@ TEST_F(CompactorTest, CleanupUncommittedSlices_SplitsBatches_KeepsGoingOnFail) {
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
 
   int calls = 0;
-  EXPECT_CALL(accesser, BatchDelete(_))
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _))
       .Times(3)
-      .WillRepeatedly([&](const std::list<std::string>& keys) {
+      .WillRepeatedly([&](const std::list<std::string>& keys,
+                          blockaccess::BatchDeleteObjectAsyncContextSPtr ctx) {
         EXPECT_EQ(keys.size(), 1u);
-        return ++calls == 2 ? Status::IoError("simulated delete failure")
-                            : Status::OK();
+        ctx->status = ++calls == 2 ? Status::IoError("simulated delete failure")
+                                   : Status::OK();
+        ctx->cb(ctx);
       });
 
   // 10 MB slice with 4 MB blocks: 3 keys -> 3 single-key batches.
@@ -708,7 +749,7 @@ TEST_F(CompactorTest, ForceCompact_WritePoolExhausted_FailsWithoutUpload) {
   blockaccess::MockBlockAccesser accesser;
   ON_CALL(*mock_hub_, GetBlockAccesser()).WillByDefault(Return(&accesser));
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
-  EXPECT_CALL(accesser, BatchDelete(_)).Times(0);
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _)).Times(0);
   EXPECT_CALL(*mock_block_store_, PutAsync).Times(0);
 
   std::vector<Slice> slices = {dingofs::client::vfs::test::MakeSlice(

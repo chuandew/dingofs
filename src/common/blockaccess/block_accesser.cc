@@ -16,13 +16,15 @@
 
 #include "common/blockaccess/block_accesser.h"
 
-#include <absl/strings/str_format.h>
+#include <bthread/sys_futex.h>
 
+#include <climits>
 #include <memory>
 #include <utility>
 
 #include "common/blockaccess/block_access_log.h"
 #include "common/blockaccess/fake/fake_accesser.h"
+#include "common/blockaccess/fake/fake_poller_accesser.h"
 #include "common/blockaccess/files/file_accesser.h"
 #include "common/blockaccess/rados/rados_accesser.h"
 #include "common/blockaccess/s3/s3_accesser.h"
@@ -52,8 +54,46 @@ using dingofs::utils::kMB;
 
 static const char* PrettyBool(bool b) { return b ? "true" : "false"; }
 
+static size_t LogArgument(const std::list<std::string>& keys) {
+  return keys.size();
+}
+
+static std::string LogArgument(const std::string& key) {
+  return BAIDU_UNLIKELY(FLAGS_block_access_logging) ? key : std::string();
+}
+
+// A completion returns credits without acquiring a submitter's mutex. The
+// generation closes the race between observing insufficient credit and sleep.
+void BlockAccesserImpl::AsyncRequestInflightBytesThrottle::OnStart(
+    uint64_t len) {
+  for (;;) {
+    int generation = generation_.load();
+    auto used = inflight_bytes_.load();
+    // An oversized request can make progress alone.
+    if (used &&
+        len > max_inflight_bytes_ - std::min(used, max_inflight_bytes_)) {
+      bthread::futex_wait_private(&generation_, generation, nullptr);
+    } else if (inflight_bytes_.compare_exchange_weak(used, used + len)) {
+      return;
+    }
+  }
+}
+
+void BlockAccesserImpl::AsyncRequestInflightBytesThrottle::OnComplete(
+    uint64_t len) {
+  inflight_bytes_.fetch_sub(len);
+  generation_.fetch_add(1);
+  bthread::futex_wake_private(&generation_, INT_MAX);
+}
+
 Status BlockAccesserImpl::Init() {
-  if (FLAGS_use_fake_block_access) {
+  std::lock_guard<std::mutex> lock(lifecycle_mu_);
+  if (data_accesser_) return Status::OK();
+  if (FLAGS_use_fake_poller_accesser) {
+    data_accesser_ = std::make_unique<FakePollerAccesser>(
+        FLAGS_fake_poller_threads, FLAGS_fake_poller_latency_us);
+    container_name_ = "fake_poller";
+  } else if (FLAGS_use_fake_block_access) {
     data_accesser_ = std::make_unique<FakeAccesser>();
     container_name_ = "fake_block";
     LOG(WARNING) << "use fake block accesser";
@@ -74,10 +114,13 @@ Status BlockAccesserImpl::Init() {
   }
 
   if (!data_accesser_->Init()) {
+    data_accesser_->Destroy();
+    data_accesser_.reset();
     return Status::Internal("init data accesser fail");
   }
 
-  {
+  domain_ = data_accesser_->GetCallbackDomain();
+  if (options_.throttle_options.HasRateLimit()) {
     utils::ReadWriteThrottleParams params;
     params.iopsTotal.limit = options_.throttle_options.iopsTotalLimit;
     params.iopsRead.limit = options_.throttle_options.iopsReadLimit;
@@ -88,27 +131,88 @@ Status BlockAccesserImpl::Init() {
 
     throttle_ = std::make_unique<utils::Throttle>();
     throttle_->UpdateThrottleParams(params);
-
+  }
+  if (options_.throttle_options.maxAsyncRequestInflightBytes > 0) {
     inflight_bytes_throttle_ =
         std::make_unique<AsyncRequestInflightBytesThrottle>(
-            options_.throttle_options.maxAsyncRequestInflightBytes == 0
-                ? UINT64_MAX
-                : options_.throttle_options.maxAsyncRequestInflightBytes);
+            options_.throttle_options.maxAsyncRequestInflightBytes);
   }
 
+  calls_.Open();
   return Status::OK();
 }
 
 Status BlockAccesserImpl::Destroy() {
+  std::lock_guard<std::mutex> lock(lifecycle_mu_);
+  calls_.CloseAndWait();
   if (data_accesser_ != nullptr) {
     data_accesser_->Destroy();
-    data_accesser_.reset(nullptr);
+    data_accesser_.reset();
   }
 
   return Status::OK();
 }
 
+template <typename Context>
+static void WrapCompletionFast(const std::shared_ptr<Context>& ctx,
+                               bvar::Adder<uint64_t>& counter) {
+  counter << 1;
+  auto wrap = [&counter](auto origin) {
+    return [&counter, origin = std::move(origin)](auto completed) mutable {
+      counter << -1;
+      // Restoring cb destroys this wrapper. Keep the target on the stack.
+      auto callback = std::move(origin);
+      completed->cb = callback;
+      callback(completed);
+    };
+  };
+  // A function pointer and the counter fit inline in std::function.
+  using Callback = void (*)(const std::shared_ptr<Context>&);
+  if (auto* callback = ctx->cb.template target<Callback>()) {
+    ctx->cb = wrap(*callback);
+  } else {
+    ctx->cb = wrap(std::move(ctx->cb));
+  }
+}
+
+// Legacy workers may outlive submission (including detached file I/O). Keep
+// their backend alive through completion. Poller backends drain in Destroy().
+template <typename Context, typename Subject, typename Record>
+void BlockAccesserImpl::WrapCompletion(const std::shared_ptr<Context>& ctx,
+                                       bvar::Adder<uint64_t>& counter,
+                                       const Subject& subject, Record record,
+                                       size_t bytes) {
+  const bool poller_sensitive =
+      GetCallbackDomain() == CallbackDomain::kPollerSensitive;
+  if (poller_sensitive && !(bytes && inflight_bytes_throttle_)) {
+    WrapCompletionFast(ctx, counter);
+    return;
+  }
+  counter << 1;
+  if (!poller_sensitive) calls_.Retain();
+  ctx->cb = [this, poller_sensitive, &counter, record,
+             log_arg = LogArgument(subject),
+             start_us = butil::cpuwide_time_us(), bytes,
+             origin = std::move(ctx->cb)](auto completed) mutable {
+    if (!poller_sensitive) record(*completed, log_arg, start_us);
+    counter << -1;
+    if (bytes && inflight_bytes_throttle_) {
+      inflight_bytes_throttle_->OnComplete(bytes);
+    }
+    auto* ticket = poller_sensitive ? nullptr : &calls_;
+    // Restoring the context destroys this wrapper. Use a local callback so
+    // the caller can immediately resubmit the same context.
+    auto callback = std::move(origin);
+    completed->cb = callback;
+    if (ticket) ticket->Leave();
+    callback(completed);
+  };
+}
+
 bool BlockAccesserImpl::ContainerExist() {
+  if (!calls_.TryEnter()) return false;
+  SCOPED_CLEANUP({ calls_.Leave(); });
+
   bool ok = false;
   BlockAccessLogGuard log(butil::cpuwide_time_us(), [&]() {
     return fmt::format("container_exist ({}) : {}", container_name_,
@@ -122,6 +226,9 @@ bool BlockAccesserImpl::ContainerExist() {
 
 Status BlockAccesserImpl::Put(const std::string& key,
                               const PutPayload& payload) {
+  if (!calls_.TryEnter()) return Status::Stop("block accesser destroyed");
+  SCOPED_CLEANUP({ calls_.Leave(); });
+
   const size_t length = payload.Size();
   Status s;
   BlockAccessLogGuard log(butil::cpuwide_time_us(), [&]() {
@@ -144,50 +251,42 @@ Status BlockAccesserImpl::Put(const std::string& key,
   return s;
 }
 
+static void RecordAsyncPut(PutObjectAsyncContext& ctx, const std::string& key,
+                           int64_t start_us) {
+  BlockAccessLogGuard log(start_us, [&] {
+    return fmt::format("async_put_block ({}, {}) : {}", key, ctx.payload.Size(),
+                       ctx.status.ToString());
+  });
+  MetricGuard<Status> guard(&ctx.status, &g_block_metric.write_block,
+                            ctx.payload.Size(), start_us);
+}
+
 void BlockAccesserImpl::AsyncPut(
     const std::string& key, std::shared_ptr<PutObjectAsyncContext> context) {
-  int64_t start_us = butil::cpuwide_time_us();
-  block_put_async_num << 1;
+  if (!calls_.TryEnter()) {
+    context->status = Status::Stop("block accesser destroyed");
+    context->cb(context);
+    return;
+  }
+  SCOPED_CLEANUP({ calls_.Leave(); });
 
-  auto origin_cb = std::move(context->cb);
-
-  // Capture key for the log guard so logging shows the key actually
-  // requested by this call (post-wrapper transforms), independent of any
-  // ctx->origin_key value the caller may have set.
-  context->cb = [this, start_us, key, origin = std::move(origin_cb)](
-                    const std::shared_ptr<PutObjectAsyncContext>& ctx) {
-    // Snapshot this attempt before invoking the caller. The caller may enqueue
-    // a retry immediately, and that retry reuses and rewrites the same context.
-    Status attempt_status = ctx->status;
-    const size_t payload_size = ctx->payload.Size();
-    {
-      BlockAccessLogGuard log(start_us, [key, payload_size, attempt_status]() {
-        return fmt::format("async_put_block ({}, {}) : {}", key, payload_size,
-                           attempt_status.ToString());
-      });
-      MetricGuard<Status> guard(&attempt_status, &g_block_metric.write_block,
-                                payload_size, start_us);
-
-      block_put_async_num << -1;
-      inflight_bytes_throttle_->OnComplete(payload_size);
-    }
-
-    // NOTE: this is necessary because caller reuse context when retry
-    auto callback = origin;
-    ctx->cb = callback;
-    callback(ctx);
-  };
+  WrapCompletion(context, block_put_async_num, key, RecordAsyncPut,
+                 context->payload.Size());
 
   if (throttle_) {
     throttle_->Add(false, context->payload.Size());
   }
 
-  inflight_bytes_throttle_->OnStart(context->payload.Size());
+  if (inflight_bytes_throttle_)
+    inflight_bytes_throttle_->OnStart(context->payload.Size());
 
   data_accesser_->AsyncPut(key, context);
 }
 
 Status BlockAccesserImpl::Get(const std::string& key, std::string* data) {
+  if (!calls_.TryEnter()) return Status::Stop("block accesser destroyed");
+  SCOPED_CLEANUP({ calls_.Leave(); });
+
   Status s;
   BlockAccessLogGuard log(butil::cpuwide_time_us(), [&]() {
     return fmt::format("get_block ({}) : {}", key, PrettyBool(s.ok()));
@@ -207,48 +306,42 @@ Status BlockAccesserImpl::Get(const std::string& key, std::string* data) {
   return s;
 }
 
+static void RecordAsyncGet(GetObjectAsyncContext& ctx, const std::string& key,
+                           int64_t start_us) {
+  BlockAccessLogGuard log(start_us, [&] {
+    return fmt::format("async_get_block ({}, {}, {}) : {}", key, ctx.offset,
+                       ctx.len, ctx.status.ToString());
+  });
+  MetricGuard<Status> guard(&ctx.status, &g_block_metric.read_block, ctx.len,
+                            start_us);
+}
+
 void BlockAccesserImpl::AsyncGet(
     const std::string& key, std::shared_ptr<GetObjectAsyncContext> context) {
-  int64_t start_us = butil::cpuwide_time_us();
-  block_get_async_num << 1;
+  if (!calls_.TryEnter()) {
+    context->status = Status::Stop("block accesser destroyed");
+    context->cb(context);
+    return;
+  }
+  SCOPED_CLEANUP({ calls_.Leave(); });
 
-  auto origin_cb = std::move(context->cb);
-
-  context->cb = [this, start_us, key, origin = std::move(origin_cb)](
-                    const std::shared_ptr<GetObjectAsyncContext>& ctx) {
-    Status attempt_status = ctx->status;
-    const off_t offset = ctx->offset;
-    const size_t length = ctx->len;
-    {
-      BlockAccessLogGuard log(
-          start_us, [key, offset, length, attempt_status]() {
-            return fmt::format("async_get_block ({}, {}, {}) : {}", key, offset,
-                               length, attempt_status.ToString());
-          });
-      MetricGuard<Status> guard(&attempt_status, &g_block_metric.read_block,
-                                length, start_us);
-
-      block_get_async_num << -1;
-      inflight_bytes_throttle_->OnComplete(length);
-    }
-
-    // NOTE: this is necessary because caller reuse context when retry
-    auto callback = origin;
-    ctx->cb = callback;
-    callback(ctx);
-  };
+  WrapCompletion(context, block_get_async_num, key, RecordAsyncGet,
+                 context->len);
 
   if (throttle_) {
     throttle_->Add(true, context->len);
   }
 
-  inflight_bytes_throttle_->OnStart(context->len);
+  if (inflight_bytes_throttle_) inflight_bytes_throttle_->OnStart(context->len);
 
   data_accesser_->AsyncGet(key, context);
 }
 
 Status BlockAccesserImpl::Range(const std::string& key, off_t offset,
                                 size_t length, char* buffer) {
+  if (!calls_.TryEnter()) return Status::Stop("block accesser destroyed");
+  SCOPED_CLEANUP({ calls_.Leave(); });
+
   Status s;
   BlockAccessLogGuard log(butil::cpuwide_time_us(), [&]() {
     return fmt::format("range_block ({}, {}, {}) : {}", key, offset, length,
@@ -270,6 +363,9 @@ Status BlockAccesserImpl::Range(const std::string& key, off_t offset,
 }
 
 bool BlockAccesserImpl::BlockExist(const std::string& key) {
+  if (!calls_.TryEnter()) return false;
+  SCOPED_CLEANUP({ calls_.Leave(); });
+
   bool ok = false;
   BlockAccessLogGuard log(butil::cpuwide_time_us(), [&]() {
     return fmt::format("block_exist ({}) : {}", key, PrettyBool(ok));
@@ -279,47 +375,48 @@ bool BlockAccesserImpl::BlockExist(const std::string& key) {
 }
 
 Status BlockAccesserImpl::Delete(const std::string& key) {
+  if (!calls_.TryEnter()) return Status::Stop("block accesser destroyed");
+  SCOPED_CLEANUP({ calls_.Leave(); });
+
   Status s;
   BlockAccessLogGuard log(butil::cpuwide_time_us(), [&]() {
     return fmt::format("delete_block ({}) : {}", key, PrettyBool(s.ok()));
   });
 
   s = data_accesser_->Delete(key);
-  if (s.ok() || !BlockExist(key)) {
+  if (s.ok() || !data_accesser_->BlockExist(key)) {
     s = Status::OK();
   }
 
   return s;
 }
 
+static void RecordAsyncDelete(DeleteObjectAsyncContext& ctx,
+                              const std::string& key, int64_t start_us) {
+  BlockAccessLogGuard log(start_us, [&] {
+    return fmt::format("async_delete_block ({}) : {}", key,
+                       ctx.status.ToString());
+  });
+}
+
 void BlockAccesserImpl::AsyncDelete(
     const std::string& key, std::shared_ptr<DeleteObjectAsyncContext> context) {
-  int64_t start_us = butil::cpuwide_time_us();
-  block_delete_async_num << 1;
+  if (!calls_.TryEnter()) {
+    context->status = Status::Stop("block accesser destroyed");
+    context->cb(context);
+    return;
+  }
+  SCOPED_CLEANUP({ calls_.Leave(); });
 
-  auto origin_cb = std::move(context->cb);
-  context->cb = [start_us, key, origin = std::move(origin_cb)](
-                    const std::shared_ptr<DeleteObjectAsyncContext>& ctx) {
-    Status attempt_status = ctx->status;
-    {
-      BlockAccessLogGuard log(start_us, [key, attempt_status]() {
-        return fmt::format("async_delete_block ({}) : {}", key,
-                           attempt_status.ToString());
-      });
-
-      block_delete_async_num << -1;
-    }
-
-    // NOTE: restore origin cb because caller may reuse context on retry.
-    auto callback = origin;
-    ctx->cb = callback;
-    callback(ctx);
-  };
+  WrapCompletion(context, block_delete_async_num, key, RecordAsyncDelete);
 
   data_accesser_->AsyncDelete(key, context);
 }
 
 Status BlockAccesserImpl::BatchDelete(const std::list<std::string>& keys) {
+  if (!calls_.TryEnter()) return Status::Stop("block accesser destroyed");
+  SCOPED_CLEANUP({ calls_.Leave(); });
+
   Status s;
   BlockAccessLogGuard log(butil::cpuwide_time_us(), [&]() {
     return fmt::format("delete_objects ({}) : {}", keys.size(),
@@ -329,32 +426,26 @@ Status BlockAccesserImpl::BatchDelete(const std::list<std::string>& keys) {
   return (s = data_accesser_->BatchDelete(keys));
 }
 
+static void RecordAsyncBatchDelete(BatchDeleteObjectAsyncContext& ctx,
+                                   size_t count, int64_t start_us) {
+  BlockAccessLogGuard log(start_us, [&] {
+    return fmt::format("async_delete_objects ({}) : {}", count,
+                       ctx.status.ToString());
+  });
+}
+
 void BlockAccesserImpl::AsyncBatchDelete(
     const std::list<std::string>& keys,
     std::shared_ptr<BatchDeleteObjectAsyncContext> context) {
-  int64_t start_us = butil::cpuwide_time_us();
-  block_batch_delete_async_num << 1;
-  // Capture only the count (not the list) into the log closure.
-  size_t count = keys.size();
+  if (!calls_.TryEnter()) {
+    context->status = Status::Stop("block accesser destroyed");
+    context->cb(context);
+    return;
+  }
+  SCOPED_CLEANUP({ calls_.Leave(); });
 
-  auto origin_cb = std::move(context->cb);
-  context->cb = [start_us, count, origin = std::move(origin_cb)](
-                    const std::shared_ptr<BatchDeleteObjectAsyncContext>& ctx) {
-    Status attempt_status = ctx->status;
-    {
-      BlockAccessLogGuard log(start_us, [count, attempt_status]() {
-        return fmt::format("async_delete_objects ({}) : {}", count,
-                           attempt_status.ToString());
-      });
-
-      block_batch_delete_async_num << -1;
-    }
-
-    // NOTE: restore origin cb because caller may reuse context on retry.
-    auto callback = origin;
-    ctx->cb = callback;
-    callback(ctx);
-  };
+  WrapCompletion(context, block_batch_delete_async_num, keys,
+                 RecordAsyncBatchDelete);
 
   data_accesser_->AsyncBatchDelete(keys, context);
 }

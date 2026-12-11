@@ -15,10 +15,12 @@
 add_library(vfs_block_store
     block_store_impl.cc
     block_store_access_log.cc
+    direct_block_store.cc
     fake_block_store.cc
 )
 
 target_link_libraries(vfs_block_store
+    vfs_lanes
     cache_tier
     cache_local
     fmt::fmt

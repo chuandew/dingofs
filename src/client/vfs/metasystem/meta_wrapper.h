@@ -210,6 +210,17 @@ class MetaWrapper {
     return target_->Rename(ctx, old_parent, old_name, new_parent, new_name);
   }
 
+  bool TryNewSliceIdLocal(Ino ino, uint64_t* id) {
+    return target_->TryNewSliceIdLocal(ino, id);
+  }
+  bool TryReadSliceLocal(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
+                         std::vector<Slice>* slices, uint64_t* version,
+                         Status* out) {
+    return target_->TryReadSliceLocal(ctx, ino, index, fh, slices, version,
+                                      out);
+  }
+  bool IsWriteSliceBlocking() const { return target_->IsWriteSliceBlocking(); }
+
   Status ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                    std::vector<Slice>* slices, uint64_t& version);
 

@@ -26,6 +26,7 @@
 #include <mutex>
 #include <vector>
 
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/data/common/common.h"
 #include "client/vfs/data/common/data_utils.h"
 #include "client/vfs/data/reader/chunk_req.h"
@@ -35,8 +36,13 @@
 #include "common/status.h"
 #include "common/trace/context.h"
 
-static bvar::Adder<uint64_t> vfs_block_rreq_inflighting(
-    "vfs_block_rreq_inflighting");
+// A poller may complete its first request on any thread. Avoid bvar's
+// per-thread registration in the completion callback.
+static std::atomic<uint64_t> inflight_block_reads{0};
+static bvar::PassiveStatus<uint64_t> vfs_block_rreq_inflighting(
+    "vfs_block_rreq_inflighting",
+    [](void*) { return inflight_block_reads.load(std::memory_order_relaxed); },
+    nullptr);
 
 namespace dingofs {
 namespace client {
@@ -92,22 +98,16 @@ void ChunkReqReader::OnAllBlocksComplete(ReaderSharedState* shared) {
   // On success each block already filled its own sub-window of the request
   // slot in place, so there is nothing to gather here.
   Status final_status;
-  {
-    std::lock_guard<std::mutex> lock(shared->mtx);
-    final_status = shared->status;
-    if (!final_status.ok()) {
-      // MDS guarantees that every non-hole block referenced by inode slice
-      // metadata has valid block metadata. Sparse holes are handled by
-      // IsHole() before reaching here. Therefore, any failure at this point is
-      // a data-block read failure and must be reported as EIO.
-      const std::string original_status = final_status.ToString();
-      LOG(ERROR) << fmt::format(
-          "{} Data block read failed, convert status to IoError, "
-          "original_status: {}, req: {}",
-          UUID(), original_status, req_.ToString());
-      final_status = Status::IoError(
-          fmt::format("data block read failed: {}", original_status));
-    }
+  for (const Status& result : shared->block_results) {
+    if (result.ok()) continue;
+    if (final_status.ok() || !result.IsNotFound()) final_status = result;
+    if (!result.IsNotFound()) break;
+  }
+  if (!final_status.ok()) {
+    LOG(ERROR) << fmt::format("{} Data block read failed: {}, req: {}", UUID(),
+                              final_status.ToString(), req_.ToString());
+    final_status = Status::IoError(
+        fmt::format("data block read failed: {}", final_status.ToString()));
   }
 
   StatusCallback cb;
@@ -119,53 +119,35 @@ void ChunkReqReader::OnAllBlocksComplete(ReaderSharedState* shared) {
   delete shared;
   VLOG(4) << fmt::format("{} ChunkReqReader Read End", UUID());
 
-  // TODO: maybe use reference count to manage ChunkReqReader?
-  // after this callback, this maybe deleted, so no more code after this
-  cb(final_status);
+  // The callback may release the reader.
+  cb(std::move(final_status));
 }
 
 void ChunkReqReader::OnBlockReadComplete(ReaderSharedState* shared,
                                          BlockCacheReadReq* req, Status s) {
-  if (s.ok()) {
-    VLOG(6) << fmt::format("{} Success read block_req: {}", UUID(),
-                           req->ToString());
-  } else {
-    LOG(WARNING) << fmt::format("{} Fail read block_req: {}, status: {}",
-                                UUID(), req->ToString(), s.ToString());
+  shared->block_results[req->req_index] = std::move(s);
+  ArriveBlock(shared);
+}
 
-    auto span = hub_->GetTraceManager()->StartChildSpan(
-        "ChunkReqReader::WaitAllBlocksLock", shared->read_span);
-
-    std::lock_guard<std::mutex> lock(shared->mtx);
-    if (!s.ok()) {
-      // Handle read failure with error priority: other errors > NotFound
-      if (shared->status.ok()) {
-        // First error, record it directly
-        shared->status = s;
-      } else if (shared->status.IsNotFound() && !s.IsNotFound()) {
-        // If current status is NotFound but new error is not, override with
-        // higher priority error
-        shared->status = s;
-      }
-      // For all other cases, keep the first/higher priority error
-    }
+void ChunkReqReader::ArriveBlock(ReaderSharedState* shared) {
+  if (shared->remaining.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+  if (hub_->GetBlockStore()->GetCallbackDomain() ==
+      blockaccess::CallbackDomain::kPollerSensitive) {
+    auto* lane = hub_->GetCompletionLane();
+    // Independent requests on a hot inode can complete on different shards.
+    if (lane && lane->PostAny(chunk_.ino, req_.req_id,
+                              [this, shared] { OnAllBlocksComplete(shared); }))
+      return;
   }
-
-  // whe need RMW here
-  uint64_t done = shared->num_done.fetch_add(1) + 1;
-  uint64_t total = shared->total.load();
-  CHECK_GE(total, done);
-  if (done == total) {
-    OnAllBlocksComplete(shared);
-  }
+  OnAllBlocksComplete(shared);
 }
 
 void ChunkReqReader::ProcessBlockCacheReadReq(
     ContextSPtr ctx, ReaderSharedState* shared,
     BlockCacheReadReq* block_cache_req) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "ChunkReqReader::ProcessBlockCacheReadReq", ctx->GetTraceSpan());
-  ContextSPtr span_ctx = SpanScope::GetContext(span);
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "ChunkReqReader::ProcessBlockCacheReadReq", ctx);
+  ContextSPtr span_ctx = SpanScope::GetContext(span, ctx);
 
   // check block is hole (no data)
   if (block_cache_req->block_req.IsHole()) {
@@ -176,11 +158,11 @@ void ChunkReqReader::ProcessBlockCacheReadReq(
     std::memset(block_cache_req->dst.data(), 0, block_cache_req->dst.len);
     OnBlockReadComplete(shared, block_cache_req, Status::OK());
   } else {
-    vfs_block_rreq_inflighting << 1;
+    inflight_block_reads.fetch_add(1, std::memory_order_relaxed);
 
     auto callback = [this, shared, block_cache_req](Status s) {
-      vfs_block_rreq_inflighting << -1;
-      OnBlockReadComplete(shared, block_cache_req, s);
+      inflight_block_reads.fetch_sub(1, std::memory_order_relaxed);
+      OnBlockReadComplete(shared, block_cache_req, std::move(s));
     };
 
     const auto& key = block_cache_req->block_req.key.value();
@@ -202,8 +184,8 @@ void ChunkReqReader::ReadAsync(ContextSPtr ctx,
   CHECK_GE(chunk_.chunk_end, req_.frange.End());
   CHECK_NOTNULL(dst.base);
 
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "ChunkReqReader::ReadAsync", ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "ChunkReqReader::ReadAsync", ctx);
   {
     std::lock_guard<std::mutex> lg(mtx_);
     cb_.swap(cb);
@@ -220,11 +202,9 @@ void ChunkReqReader::ReadAsync(ContextSPtr ctx,
   uint32_t block_req_index = 0;
   size_t slot_off = 0;  // cumulative offset into the slot (= block order)
   for (auto& block_req : block_reqs) {
-    std::string key_str =
-        block_req.key.has_value() ? block_req.key->StoreKey() : "hole";
-
     VLOG(6) << fmt::format("{} Read block_key: {}, block_req: {}", UUID(),
-                           key_str, block_req.ToString());
+                           block_req.key ? block_req.key->StoreKey() : "hole",
+                           block_req.ToString());
 
     block_cache_reqs.emplace_back(
         std::make_unique<BlockCacheReadReq>(BlockCacheReadReq{
@@ -238,28 +218,13 @@ void ChunkReqReader::ReadAsync(ContextSPtr ctx,
     slot_off += static_cast<size_t>(block_req.len);
   }
 
-  std::vector<BlockCacheReadReq*> to_process_reqs;
-  to_process_reqs.reserve(block_cache_reqs.size());
-  for (auto& ptr : block_cache_reqs) {
-    to_process_reqs.push_back(ptr.get());
+  auto* shared = new ReaderSharedState(std::move(block_cache_reqs));
+  shared->read_span = span;
+  ContextSPtr span_ctx = SpanScope::GetContext(span, ctx);
+  for (const auto& req : shared->block_cache_reqs) {
+    ProcessBlockCacheReadReq(span_ctx, shared, req.get());
   }
-
-  auto* shared = new ReaderSharedState();
-  shared->total.store(block_cache_reqs.size());
-  shared->num_done.store(0);
-
-  {
-    std::unique_lock<std::mutex> lock(shared->mtx);
-    shared->status = Status::OK();
-    shared->read_span = span;
-    shared->block_cache_reqs = std::move(block_cache_reqs);
-  }
-
-  ContextSPtr span_ctx = SpanScope::GetContext(span);
-
-  for (BlockCacheReadReq* block_cache_req : to_process_reqs) {
-    ProcessBlockCacheReadReq(span_ctx, shared, block_cache_req);
-  }
+  ArriveBlock(shared);
 }
 }  // namespace vfs
 

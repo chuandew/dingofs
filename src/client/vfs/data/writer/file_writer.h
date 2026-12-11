@@ -17,6 +17,7 @@
 #ifndef DINGOFS_CLIENT_VFS_DATA_WRITER_FILE_WRITER_H_
 #define DINGOFS_CLIENT_VFS_DATA_WRITER_FILE_WRITER_H_
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -24,7 +25,6 @@
 #include <unordered_map>
 
 #include "client/vfs/data/writer/chunk_writer.h"
-#include "client/vfs/data/writer/task/file_flush_task.h"
 #include "common/status.h"
 
 namespace dingofs {
@@ -52,11 +52,11 @@ class FileWriter {
   bool TryFastCleanCheck() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return !closed_ && writers_count_ == 0 &&
-           write_generation_ == flushed_generation_ &&
-           inflight_flush_tasks_.empty() && GetStatus().ok();
+           write_generation_ == flushed_generation_ && inflight_flushes_ == 0 &&
+           GetStatus().ok();
   }
 
-  void AsyncFlush(StatusCallback cb);
+  void AsyncFlush(StatusCallback cb, ExecHint hint = ExecHint::kBackground);
   Status Flush();
 
   void AcquireRef();
@@ -77,10 +77,10 @@ class FileWriter {
   void SchedulePeriodicFlush();
   void RunPeriodicFlush();
 
-  ChunkWriter* GetOrCreateChunkWriter(int64_t chunk_index);
+  ChunkWriter* GetOrCreateChunkWriterLocked(int64_t chunk_index);
 
-  void FileFlushTaskDone(uint64_t file_flush_id, uint64_t target_generation,
-                         StatusCallback cb, Status status);
+  void OnFlushDone(uint64_t file_flush_id, uint64_t target_generation,
+                   StatusCallback cb, Status status);
   VFSHub* vfs_hub_;
   const uint64_t ino_;
   const std::string uuid_;
@@ -106,10 +106,7 @@ class FileWriter {
   // chunk is used by file/file_flush_task/chunk_flush_task
   // owned by FileWriter
   std::unordered_map<int64_t, ChunkWriter*> chunk_writers_;
-  // TODO: monitor this and add a manager
-  // file_flush_id -> FileFlushTask
-  std::unordered_map<uint64_t, std::unique_ptr<FileFlushTask>>
-      inflight_flush_tasks_;
+  int64_t inflight_flushes_{0};
 };
 
 }  // namespace vfs

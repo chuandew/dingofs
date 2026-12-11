@@ -23,7 +23,11 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
+#include "client/vfs/data/common/common.h"
 #include "common/callback.h"
 
 namespace dingofs {
@@ -34,15 +38,21 @@ class ChunkWriter;
 
 class FileFlushTask {
  public:
+  using Chunks = std::vector<std::pair<int64_t, ChunkWriter*>>;
+
   explicit FileFlushTask(uint64_t ino, uint64_t file_flush_id,
                          std::unordered_map<int64_t, ChunkWriter*> chunks)
+      : FileFlushTask(ino, file_flush_id,
+                      Chunks(chunks.begin(), chunks.end())) {}
+
+  explicit FileFlushTask(uint64_t ino, uint64_t file_flush_id, Chunks chunks)
       : ino_(ino),
         file_flush_id_(file_flush_id),
         chunk_writers_(std::move(chunks)) {}
 
   ~FileFlushTask() = default;
 
-  void RunAsync(StatusCallback cb);
+  void RunAsync(StatusCallback cb, ExecHint hint = ExecHint::kBackground);
 
   std::string UUID() const {
     return fmt::format("file_flush_task-{}-{}", file_flush_id_, ino_);
@@ -54,6 +64,7 @@ class FileFlushTask {
   }
 
  private:
+  void Arrive();
   void ChunkFlushed(int64_t chunk_index, Status status);
 
   const uint64_t ino_;
@@ -62,8 +73,7 @@ class FileFlushTask {
   std::atomic_uint64_t flusing_chunk_{0};
 
   mutable std::mutex mutex_;
-  // NOTICE: chunk_writers_ will be moved to local variable to_flush
-  std::unordered_map<int64_t, ChunkWriter*> chunk_writers_;
+  const Chunks chunk_writers_;
   StatusCallback cb_;
   Status status_;
 };

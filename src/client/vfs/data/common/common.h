@@ -28,6 +28,8 @@ namespace dingofs {
 namespace client {
 namespace vfs {
 
+enum class ExecHint : uint8_t { kBackground = 0, kInlineSubmit = 1 };
+
 struct FileRange {
   int64_t offset;
   int64_t len;

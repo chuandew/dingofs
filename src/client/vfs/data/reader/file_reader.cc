@@ -279,15 +279,23 @@ void FileReader::Invalidate(int64_t offset, int64_t size) {
   }
 }
 
-void FileReader::RunReadRequest(ReadRequestSptr req) {
+void FileReader::DoReadRequstInline(ContextSPtr ctx, ReadRequestSptr req) {
+  AcquireRef();
+  vfs_rreq_inflighting << 1;
+  DoReadRequst(std::move(ctx), std::move(req));
+  vfs_rreq_inflighting << -1;
+  ReleaseRef();
+}
+
+void FileReader::RunReadRequest(ContextSPtr ctx, ReadRequestSptr req) {
   AcquireRef();
   vfs_rreq_in_queue << 1;
 
-  vfs_hub_->GetReadExecutor()->Execute([this, req]() {
+  vfs_hub_->GetReadExecutor()->Execute([this, ctx = std::move(ctx), req]() {
     vfs_rreq_in_queue << -1;
 
     vfs_rreq_inflighting << 1;
-    DoReadRequst(req);
+    DoReadRequst(ctx, req);
     vfs_rreq_inflighting << -1;
 
     ReleaseRef();
@@ -366,7 +374,8 @@ void FileReader::DeleteReadRequestUnlock(ReadRequestSptr req) {
   requests_.erase(req->ReqId());
 }
 
-void FileReader::OnReadRequestComplete(ReadRequestSptr req, Status s) {
+void FileReader::OnReadRequestComplete(ContextSPtr ctx, ReadRequestSptr req,
+                                       Status s) {
   std::unique_lock<std::mutex> lock(req->mutex);
   CHECK(req->state == kBusy || req->state == kRefresh);
   if (closing_.load(std::memory_order_acquire)) {
@@ -383,7 +392,7 @@ void FileReader::OnReadRequestComplete(ReadRequestSptr req, Status s) {
     } else if (AllocateSlot(*req, *vfs_hub_->GetReadMemPool())) {
       req->ToStateUnLock(kQueued, kReadDone);
       lock.unlock();
-      RunReadRequest(req);
+      RunReadRequest(std::move(ctx), req);
       return;
     } else {
       s = Status::OutOfMemory("read mempool exhausted on refresh");
@@ -399,7 +408,7 @@ void FileReader::OnReadRequestComplete(ReadRequestSptr req, Status s) {
   for (auto& wake : waiters) wake();
 }
 
-void FileReader::DoReadRequst(ReadRequestSptr req) {
+void FileReader::DoReadRequst(ContextSPtr ctx, ReadRequestSptr req) {
   {
     std::unique_lock<std::mutex> req_lock(req->mutex);
     VLOG(9) << fmt::format("{} DoReadRequst start req: {}", uuid_,
@@ -410,13 +419,14 @@ void FileReader::DoReadRequst(ReadRequestSptr req) {
   }
 
   if (closing_.load(std::memory_order_acquire)) {
-    OnReadRequestComplete(req, Status::Abort("closing"));
+    OnReadRequestComplete(ctx, req, Status::Abort("closing"));
     return;
   }
 
   // Report a transient allocation failure before starting storage I/O.
   if (req->dst.base == nullptr) {
-    OnReadRequestComplete(req, Status::OutOfMemory("read mempool exhausted"));
+    OnReadRequestComplete(ctx, req,
+                          Status::OutOfMemory("read mempool exhausted"));
     return;
   }
 
@@ -425,12 +435,11 @@ void FileReader::DoReadRequst(ReadRequestSptr req) {
 
   AcquireRef();
 
-  auto* reader = new ChunkReader(vfs_hub_, fh_, req->req);
-  reader->ReadAsync(SpanScope::GetContext(span), req->dst,
-                    [this, reader, req, span](Status s) {
+  auto reader = std::make_shared<ChunkReader>(vfs_hub_, fh_, req->req);
+  reader->ReadAsync(SpanScope::GetContext(span, ctx), req->dst,
+                    [this, reader, req, span, ctx](Status s) {
                       SpanScope::AddEvent(span, "Complete ReadAsync callback");
-                      this->OnReadRequestComplete(req, s);
-                      delete reader;
+                      this->OnReadRequestComplete(ctx, req, s);
                       ReleaseRef();
                     });
 }
@@ -482,8 +491,8 @@ bool FileReader::IsProtectedReq(const ReadRequestSptr& req) const {
 
 void FileReader::MakeReadahead(ContextSPtr ctx, const FileRange& frange,
                                std::vector<ReadRequestSptr>& submit) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::MakeReadahead", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::MakeReadahead", ctx);
   VLOG(9) << fmt::format("{} MakeReadahead, input frange: {}", uuid_,
                          frange.ToString());
   CHECK_GT(frange.len, 0);
@@ -573,8 +582,8 @@ void FileReader::MakeReadahead(ContextSPtr ctx, const FileRange& frange,
 void FileReader::CheckReadahead(ContextSPtr ctx, const FileRange& frange,
                                 int64_t flen,
                                 std::vector<ReadRequestSptr>& submit) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::CheckReadahead", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::CheckReadahead", ctx);
 
   VLOG(9) << fmt::format("{} CheckReadahead frange: {} policy: {}, flen: {}",
                          uuid_, frange.ToString(), policy_->ToString(), flen);
@@ -600,7 +609,7 @@ void FileReader::CheckReadahead(ContextSPtr ctx, const FileRange& frange,
         policy_->ToString());
 
     if (ahead.len > 0) {
-      MakeReadahead(SpanScope::GetContext(span), ahead, submit);
+      MakeReadahead(SpanScope::GetContext(span, ctx), ahead, submit);
     }
   }
 
@@ -609,8 +618,8 @@ void FileReader::CheckReadahead(ContextSPtr ctx, const FileRange& frange,
 
 std::vector<int64_t> FileReader::SplitRange(ContextSPtr ctx,
                                             const FileRange& frange) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::SplitRange", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::SplitRange", ctx);
 
   std::vector<int64_t> ranges;
   ranges.push_back(frange.offset);
@@ -650,8 +659,8 @@ std::vector<int64_t> FileReader::SplitRange(ContextSPtr ctx,
 std::vector<PartialReadRequest> FileReader::PrepareRequests(
     ContextSPtr ctx, const std::vector<int64_t>& ranges,
     std::vector<ReadRequestSptr>& submit) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::PrepareRequests", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::PrepareRequests", ctx);
   std::vector<PartialReadRequest> read_reqs;
 
   int64_t edges = ranges.size();
@@ -708,13 +717,28 @@ std::vector<PartialReadRequest> FileReader::PrepareRequests(
   return read_reqs;
 };
 
+void FileReader::ReclaimIdleLocked(const FileRange& keep,
+                                   std::vector<ReadRequestSptr>& retired) {
+  for (const auto& [id, req] : requests_) {
+    std::lock_guard<std::mutex> lock(req->mutex);
+    if (req->readers > 0 || keep.Overlaps(req->req.frange)) continue;
+    if (req->state == kReady) {
+      req->ToStateUnLock(kInvalid, TransitionReason::kCleanUp);
+    }
+    if (req->state == kInvalid) retired.push_back(req);
+  }
+  for (const auto& req : retired) DeleteReadRequestUnlock(req);
+}
+
 void FileReader::CleanUpRequest(ContextSPtr ctx, const FileRange& frange,
                                 std::vector<ReadRequestSptr>& to_delete) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::CleanUpRequest", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::CleanUpRequest", ctx);
 
   const uint64_t now = butil::monotonic_time_s();
-  uint32_t req_num = requests_.size();
+  if (requests_.size() <= kMaxReadRequests && now == last_cleanup_sec_) return;
+  last_cleanup_sec_ = now;
+  size_t req_num = requests_.size();
 
   auto can_remove = [&req_num, now, this](const ReadRequestSptr& req) -> bool {
     if (req->access_sec + kReqValidityTimeoutS < now) {
@@ -778,8 +802,8 @@ void FileReader::CleanUpRequest(ContextSPtr ctx, const FileRange& frange,
 
 void FileReader::CheckPrefetch(ContextSPtr ctx, const Attr& attr,
                                const FileRange& frange) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::CheckPrefetch", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::CheckPrefetch", ctx);
 
   uint64_t time_now = butil::monotonic_time_s();
   bool trigger_warmup = false;
@@ -872,10 +896,13 @@ Status FileReader::Read(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
 }
 
 Status FileReader::GetAttr(ContextSPtr ctx, Attr* attr) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("FileWriter::GetAttr",
-                                                          ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileWriter::GetAttr", ctx);
 
-  auto span_ctx = SpanScope::GetContext(span);
+  // GetAttr changes inner_req and may set reason. Keep those fields private
+  // to this metadata lookup while preserving the caller's request identity.
+  auto span_ctx = !span && ctx ? std::make_shared<Context>(*ctx)
+                               : SpanScope::GetContext(span);
   span_ctx->inner_req = true;
   Status s = vfs_hub_->GetMetaSystem()->GetAttr(span_ctx, ino_, attr);
   if (!s.ok()) {

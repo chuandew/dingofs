@@ -134,27 +134,34 @@ struct FileReader::AsyncRead : std::enable_shared_from_this<AsyncRead> {
                           static_cast<int64_t>(std::min<uint64_t>(
                               requested.len, attr.length - requested.offset))};
     if (!deadline) reader.CheckPrefetch(ctx, attr, range);
-    std::vector<ReadRequestSptr> submit, retired;
+    std::vector<ReadRequestSptr> fg_submit, bg_submit, retired;
     {
       std::unique_lock<std::mutex> lock(reader.mutex_);
-      if (reader.AppendReady(range, output)) {
+      bool ready = reader.AppendReady(range, output);
+      if (!ready && !skip_backpressure && FLAGS_vfs_read_waiter_v2 &&
+          reader.UsedRatio() > FLAGS_vfs_read_mempool_backpressure_watermark) {
+        reader.ReclaimIdleLocked(range, retired);
+        lock.unlock();
+        // Returning pool slots may resume other parked reads.
+        retired.clear();
+        if (reader.UsedRatio() > FLAGS_vfs_read_mempool_backpressure_watermark)
+          return Park(attr);
+        lock.lock();
+        ready = reader.AppendReady(range, output);
+      }
+      if (ready) {
         if (reader.UsedRatio() <
             std::min(FLAGS_vfs_read_mempool_readahead_watermark,
                      FLAGS_vfs_read_mempool_backpressure_watermark)) {
-          reader.CheckReadahead(ctx, range, attr.length, submit);
+          reader.CheckReadahead(ctx, range, attr.length, bg_submit);
         }
         lock.unlock();
-        for (auto& req : submit) reader.RunReadRequest(std::move(req));
+        for (auto& req : bg_submit) reader.RunReadRequest(ctx, std::move(req));
         return done(Status::OK(), range.len);
-      }
-      if (!skip_backpressure && FLAGS_vfs_read_waiter_v2 &&
-          reader.UsedRatio() > FLAGS_vfs_read_mempool_backpressure_watermark) {
-        lock.unlock();
-        return Park(attr);
       }
       reader.CleanUpRequest(ctx, range, retired);
       auto ranges = reader.SplitRange(ctx, range);
-      parts = reader.PrepareRequests(ctx, ranges, submit);
+      parts = reader.PrepareRequests(ctx, ranges, fg_submit);
       if (parts.size() > 1) {
         epoch = reader.invalidate_epoch_;
         version = {range, epoch};
@@ -165,12 +172,12 @@ struct FileReader::AsyncRead : std::enable_shared_from_this<AsyncRead> {
           static_cast<int64_t>(std::min<uint64_t>(attr.length, kTailSize));
       if (attr.length - range.End() < kTailSize) {
         reader.MakeReadahead(
-            ctx, {static_cast<int64_t>(attr.length) - tail, tail}, submit);
+            ctx, {static_cast<int64_t>(attr.length) - tail, tail}, bg_submit);
       }
-      reader.CheckReadahead(ctx, range, attr.length, submit);
+      reader.CheckReadahead(ctx, range, attr.length, bg_submit);
     }
     retired.clear();
-    Submit(std::move(submit));
+    Submit(std::move(fg_submit), std::move(bg_submit));
   }
 
   void Park(const Attr& attr) {
@@ -238,7 +245,8 @@ struct FileReader::AsyncRead : std::enable_shared_from_this<AsyncRead> {
     }
   }
 
-  void Submit(std::vector<ReadRequestSptr> submit) {
+  void Submit(std::vector<ReadRequestSptr> fg_submit,
+              std::vector<ReadRequestSptr> bg_submit) {
     remaining = parts.size() + 1;
     auto wake = [self = shared_from_this()] { self->Arrive(); };
     for (const auto& part : parts) {
@@ -249,7 +257,14 @@ struct FileReader::AsyncRead : std::enable_shared_from_this<AsyncRead> {
         part.req->waiters.emplace_back(wake);
       }
     }
-    for (auto& req : submit) reader.RunReadRequest(std::move(req));
+    for (auto& req : fg_submit) {
+      if (FLAGS_vfs_inline_submit) {
+        reader.DoReadRequstInline(ctx, std::move(req));
+      } else {
+        reader.RunReadRequest(ctx, std::move(req));
+      }
+    }
+    for (auto& req : bg_submit) reader.RunReadRequest(ctx, std::move(req));
     Arrive();
   }
 

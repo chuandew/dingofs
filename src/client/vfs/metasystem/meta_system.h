@@ -107,6 +107,13 @@ class MetaSystem {
    * @param index the chunk index
    * @param slices output
    */
+  virtual bool TryNewSliceIdLocal(Ino, uint64_t*) { return false; }
+  virtual bool TryReadSliceLocal(ContextSPtr, Ino, uint64_t, uint64_t,
+                                 std::vector<Slice>*, uint64_t*, Status*) {
+    return false;
+  }
+  virtual bool IsWriteSliceBlocking() const { return false; }
+
   virtual Status ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                            uint64_t fh, std::vector<Slice>* slices,
                            uint64_t& version) = 0;

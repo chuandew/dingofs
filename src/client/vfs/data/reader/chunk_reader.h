@@ -32,7 +32,7 @@ namespace vfs {
 class VFSHub;
 
 struct ChunkSlices {
-  uint32_t version;
+  uint64_t version{0};
   std::vector<Slice> slices;
 };
 
@@ -45,6 +45,7 @@ class ChunkReader {
   void ReadAsync(ContextSPtr ctx, ReadBufView dst, StatusCallback cb);
 
  private:
+  void ReadWithMetadata(ContextSPtr ctx, ReadBufView dst, StatusCallback cb);
   Status GetSlices(ContextSPtr ctx, ChunkSlices* chunk_slices);
 
   std::string UUID() const { return reader_->UUID(); }

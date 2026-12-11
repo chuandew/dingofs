@@ -158,6 +158,38 @@ TEST_F(FileReaderAsyncTest, ReadyHitBypassesBackpressure) {
             second.GatherIOVecs()[0].iov_base);
 }
 
+TEST_F(FileReaderAsyncTest, ReclaimsOwnIdleReadyBlockBeforeParking) {
+  gflags::FlagSaver restore_flags;
+  FLAGS_vfs_inline_submit = true;
+  FLAGS_vfs_inline_completion = true;
+  FLAGS_vfs_read_waiter_v2 = true;
+  FLAGS_vfs_read_mempool_readahead_watermark = 0.0;
+  FLAGS_vfs_read_mempool_backpressure_watermark = 0.0;
+  FLAGS_vfs_read_mempool_max_waiters = 0;
+
+  constexpr int64_t kBlock = 4096;
+  EXPECT_CALL(*mock_meta_system_, GetAttr(_, 42, _))
+      .WillRepeatedly([](auto, auto, Attr* attr) {
+        attr->length = 1 << 20;
+        return Status::OK();
+      });
+  {
+    DataBuffer first;
+    ASSERT_TRUE(Read(first).get().ok());
+  }
+  ASSERT_EQ(read_mem_pool_->OutstandingBytes(), kBlock);
+  ASSERT_GT(read_mem_pool_->UsageRatio(),
+            FLAGS_vfs_read_mempool_backpressure_watermark);
+
+  // Park always schedules a timeout, even if admission immediately fails.
+  EXPECT_CALL(*mock_hub_, GetReadCleanupExecutor()).Times(0);
+  DataBuffer next;
+  uint64_t bytes = 0;
+  ASSERT_TRUE(reader_->Read(ctx_, &next, kBlock, kBlock, &bytes).ok());
+  EXPECT_EQ(bytes, kBlock);
+  EXPECT_EQ(read_mem_pool_->OutstandingBytes(), kBlock);
+}
+
 TEST_F(FileReaderAsyncTest, SequentialReadyHitsSubmitReadaheadForNextBlock) {
   constexpr int64_t kBlock = 4096;
   EXPECT_CALL(*mock_meta_system_, GetAttr(_, 42, _))

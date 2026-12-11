@@ -47,6 +47,9 @@ DECLARE_bool(s3_use_virtual_address);
 DECLARE_bool(s3_enable_telemetry);
 DECLARE_int32(s3_sdk_max_retries);
 
+DECLARE_bool(use_fake_poller_accesser);
+DECLARE_int32(fake_poller_threads);
+DECLARE_uint32(fake_poller_latency_us);
 DECLARE_bool(use_fake_block_access);
 
 // throttle options
