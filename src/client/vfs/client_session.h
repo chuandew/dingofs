@@ -17,16 +17,18 @@
 #ifndef DINGOFS_CLIENT_VFS_CLIENT_SESSION_H_
 #define DINGOFS_CLIENT_VFS_CLIENT_SESSION_H_
 
-#include <condition_variable>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "client/vfs/operation_tracker.h"
+#include "client/vfs/session_lifecycle.h"
 #include "client/vfs/vfs.h"
 #include "common/meta.h"
 #include "common/status.h"
@@ -89,6 +91,11 @@ class ClientSession {
   // it would wait for itself. Stop does not replace the owner's caller join.
   Status Stop(bool handover = false);
 
+  bool SupportsCheckpoint() const;
+  Status WaitHandoverDrain(std::chrono::steady_clock::time_point deadline);
+  void CancelHandoverDrain();
+  void ResumeHandoverAdmit();
+
   Status GetInfo(std::string* info);
 
   // Valid after a successful Start, including after Stop. Timeout and
@@ -138,6 +145,30 @@ class ClientSession {
   Status Create(const Context& ctx, Ino parent, const std::string& name,
                 uint32_t mode, int flags, uint64_t* fh, Attr* attr);
 
+  class AsyncOpToken {
+   public:
+    AsyncOpToken();
+    AsyncOpToken(AsyncOpToken&&) noexcept;
+    ~AsyncOpToken();
+    void Finish(const Status& s, uint64_t bytes, int reply_rc);
+
+   private:
+    friend class ClientSession;
+    struct State;
+    std::shared_ptr<State> state_;
+  };
+
+  using StatusReply = std::function<void(Status, AsyncOpToken)>;
+  using ReadReply = std::function<void(Status, uint64_t, AsyncOpToken)>;
+  void FlushAsync(const Context& ctx, Ino ino, uint64_t fh, StatusReply cb);
+  void FsyncAsync(const Context& ctx, Ino ino, int datasync, uint64_t fh,
+                  StatusReply cb);
+  void ReleaseAsync(const Context& ctx, Ino ino, uint64_t fh, StatusReply cb);
+
+  void ReadAsync(const Context& ctx, Ino ino, DataBuffer* buffer, uint64_t size,
+                 uint64_t offset, uint64_t fh, std::atomic<bool>* cancelled,
+                 ReadReply cb, vfs::RegisterReadInterrupt on_wait = {});
+
   Status Read(const Context& ctx, Ino ino, DataBuffer* data_buffer,
               uint64_t size, uint64_t offset, uint64_t fh, uint64_t* out_rsize);
 
@@ -184,14 +215,8 @@ class ClientSession {
 
  private:
   friend class ClientSessionLifecycleTest;
-
-  enum class LifecycleState : uint8_t {
-    kCreated,
-    kStarting,
-    kRunning,
-    kQuiescing,
-    kStopped,
-  };
+  struct Operation;
+  struct PendingReply;
 
   class OperationLease {
    public:
@@ -218,13 +243,7 @@ class ClientSession {
 
   bool Load(const Json::Value& value);
 
-  mutable std::mutex lifecycle_mutex_;
-  std::condition_variable lifecycle_cv_;
-  LifecycleState lifecycle_state_{LifecycleState::kCreated};
-  OperationTracker operations_;
-  Status stop_status_;
-  bool stop_handover_{false};
-  bool trace_started_{false};
+  SessionLifecycle lifecycle_;
 
   // Declared before vfs_ so borrowed tracing outlives every VFS component.
   std::unique_ptr<TraceManager> trace_manager_;

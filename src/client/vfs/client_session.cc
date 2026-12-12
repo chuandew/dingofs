@@ -313,7 +313,7 @@ ClientSession::OperationLease::~OperationLease() {
 
 std::optional<ClientSession::OperationLease>
 ClientSession::TryAcquireOperation() {
-  auto lease = operations_.TryEnter();
+  auto lease = lifecycle_.TryEnter();
   if (!lease) {
     g_rejected_public_operations << 1;
     return std::nullopt;
@@ -331,30 +331,19 @@ Status ClientSession::FinishStartFailure(const Status& status) {
                  << cleanup_status.ToString();
     }
   }
-  if (trace_started_) {
+  if (trace_manager_ != nullptr) {
     trace_manager_->Stop();
-    trace_started_ = false;
   }
 
-  {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    stop_status_ = status;
-    lifecycle_state_ = LifecycleState::kStopped;
-  }
-  lifecycle_cv_.notify_all();
+  lifecycle_.PublishStartFailure(status);
   return status;
 }
 
 Status ClientSession::Start(const DingofsConfig& config, int upgrade_from_pid) {
   LOG(INFO) << "vfs start";
 
-  {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (lifecycle_state_ != LifecycleState::kCreated) {
-      return Status::InvalidParam("VFS can only be started once");
-    }
-    lifecycle_state_ = LifecycleState::kStarting;
-  }
+  Status s = lifecycle_.BeginStart();
+  if (!s.ok()) return s;
 
   if (config.fs_name.empty()) {
     return FinishStartFailure(Status::InvalidParam("fs_name is empty"));
@@ -374,7 +363,7 @@ Status ClientSession::Start(const DingofsConfig& config, int upgrade_from_pid) {
   vfs_conf.metasystem_type = ParseMetaSystemType(config.metasystem_type);
   vfs_conf.storage_info = config.storage_info;
 
-  Status s = NormalizeMountRootPath(config.subdir, vfs_conf.mount_root_path);
+  s = NormalizeMountRootPath(config.subdir, vfs_conf.mount_root_path);
   if (!s.ok()) return FinishStartFailure(s);
   LOG(INFO) << "vfs mount_root_path: " << vfs_conf.mount_root_path;
 
@@ -389,144 +378,121 @@ Status ClientSession::Start(const DingofsConfig& config, int upgrade_from_pid) {
   LOG(INFO) << "use vfs type: "
             << MetaSystemTypeToString(vfs_conf.metasystem_type);
 
-  AccessLogGuard log(
-      [&]() { return absl::StrFormat("start: %s", s.ToString()); });
-
-  if (FLAGS_log_dir.empty()) {
-    FLAGS_log_dir = "/tmp";
-  }
-
-  s = InitLog();
-  if (!s.ok()) return FinishStartFailure(s);
-
-  if (FLAGS_vfs_bthread_worker_num > 0) {
-    bthread_setconcurrency(FLAGS_vfs_bthread_worker_num);
-    LOG(INFO) << fmt::format(
-        "set bthread concurrency({}) actual concurrency({}).",
-        FLAGS_vfs_bthread_worker_num, bthread_getconcurrency());
-  }
-
-  trace_manager_ = std::make_unique<TraceManager>();
-  client_metrics_ = std::make_unique<metrics::client::ClientOpMetric>();
-  if (FLAGS_enable_trace) {
-    if (!trace_manager_->Init()) {
-      return FinishStartFailure(Status::Internal("init trace manager fail"));
-    }
-    trace_started_ = true;
-  }
-
-  const bool is_upgrade = upgrade_from_pid > 0;
-
-  Json::Value root;
-  if (is_upgrade && !LoadStateFile(upgrade_from_pid, root)) {
-    return FinishStartFailure(Status::InvalidParam("load vfs state fail"));
-  }
-
-  const std::string hostname = dingofs::Helper::GetHostName();
-  if (hostname.empty()) {
-    return FinishStartFailure(Status::Internal("get hostname fail"));
-  }
-
-  vfs::ClientId client_id(utils::GenerateUUID(), hostname,
-                          FLAGS_vfs_dummy_server_port, vfs_conf.mount_point);
-  if (is_upgrade) client_id.Load(root);
-  CHECK(!client_id.ID().empty()) << "client id is empty.";
-
-  LOG(INFO) << "client id: " << client_id.Description();
-
-  vfs_ = std::make_unique<vfs::VFSImpl>(vfs_conf, client_id, *trace_manager_);
-  s = vfs_->Start(/*skip_mount=*/is_upgrade);
-  if (!s.ok()) return FinishStartFailure(s);
-
-  if (is_upgrade) {
-    if (!Load(root)) {
-      return FinishStartFailure(Status::InvalidParam("load vfs state fail"));
-    }
-    // Remove the old process's state file now that we've consumed it.
-    const std::string state_path =
-        fmt::format("{}.{}", kFdStatePath, upgrade_from_pid);
-    std::remove(state_path.c_str());  // NOLINT
-  }
-
-  uid_ = dingofs::Helper::GetOriginalUid();
-  gid_ = dingofs::Helper::GetOriginalGid();
-
   {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    lifecycle_state_ = LifecycleState::kRunning;
-    stop_status_ = Status::OK();
-    operations_.OpenOnce();
+    AccessLogGuard log(
+        [&]() { return absl::StrFormat("start: %s", s.ToString()); });
+
+    if (FLAGS_log_dir.empty()) {
+      FLAGS_log_dir = "/tmp";
+    }
+
+    s = InitLog();
+    if (!s.ok()) return FinishStartFailure(s);
+
+    if (FLAGS_vfs_bthread_worker_num > 0) {
+      bthread_setconcurrency(FLAGS_vfs_bthread_worker_num);
+      LOG(INFO) << fmt::format(
+          "set bthread concurrency({}) actual concurrency({}).",
+          FLAGS_vfs_bthread_worker_num, bthread_getconcurrency());
+    }
+
+    trace_manager_ = std::make_unique<TraceManager>();
+    client_metrics_ = std::make_unique<metrics::client::ClientOpMetric>();
+    if (FLAGS_enable_trace && !trace_manager_->Init()) {
+      s = Status::Internal("init trace manager fail");
+      return FinishStartFailure(s);
+    }
+
+    const bool is_upgrade = upgrade_from_pid > 0;
+
+    Json::Value root;
+    if (is_upgrade && !LoadStateFile(upgrade_from_pid, root)) {
+      s = Status::InvalidParam("load vfs state fail");
+      return FinishStartFailure(s);
+    }
+
+    const std::string hostname = dingofs::Helper::GetHostName();
+    if (hostname.empty()) {
+      s = Status::Internal("get hostname fail");
+      return FinishStartFailure(s);
+    }
+
+    vfs::ClientId client_id(utils::GenerateUUID(), hostname,
+                            FLAGS_vfs_dummy_server_port, vfs_conf.mount_point);
+    if (is_upgrade) client_id.Load(root);
+    CHECK(!client_id.ID().empty()) << "client id is empty.";
+
+    LOG(INFO) << "client id: " << client_id.Description();
+
+    vfs_ = std::make_unique<vfs::VFSImpl>(vfs_conf, client_id, *trace_manager_);
+    s = vfs_->Start(/*skip_mount=*/is_upgrade);
+    if (!s.ok()) return FinishStartFailure(s);
+
+    if (is_upgrade) {
+      if (!Load(root)) {
+        s = Status::InvalidParam("load vfs state fail");
+        return FinishStartFailure(s);
+      }
+      // Remove the old process's state file now that we've consumed it.
+      const std::string state_path =
+          fmt::format("{}.{}", kFdStatePath, upgrade_from_pid);
+      std::remove(state_path.c_str());  // NOLINT
+    }
+
+    uid_ = dingofs::Helper::GetOriginalUid();
+    gid_ = dingofs::Helper::GetOriginalGid();
+
+    lifecycle_.PublishRunning();
   }
-  lifecycle_cv_.notify_all();
-  return Status::OK();
+  return s;
 }
 
+bool ClientSession::SupportsCheckpoint() const {
+  return lifecycle_.RunIfRunning([this] { return vfs_->SupportsCheckpoint(); });
+}
+
+Status ClientSession::WaitHandoverDrain(
+    std::chrono::steady_clock::time_point deadline) {
+  return lifecycle_.PauseAndDrainForHandover(deadline);
+}
+
+void ClientSession::ResumeHandoverAdmit() { lifecycle_.ResumeHandoverAdmit(); }
+
+void ClientSession::CancelHandoverDrain() { lifecycle_.CancelHandoverDrain(); }
+
 Status ClientSession::Stop(bool handover) {
-  {
-    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
-    while (lifecycle_state_ == LifecycleState::kStarting) {
-      if (lifecycle_cv_.wait_for(lock, std::chrono::seconds(30)) ==
-          std::cv_status::timeout) {
-        LOG(ERROR) << "VFS Stop still waiting for Start to finish";
-      }
-    }
-
-    if (lifecycle_state_ == LifecycleState::kCreated) {
-      lifecycle_state_ = LifecycleState::kStopped;
-      stop_status_ = Status::OK();
-      return stop_status_;
-    }
-
-    if (lifecycle_state_ == LifecycleState::kStopped) {
-      return stop_status_;
-    }
-
-    if (lifecycle_state_ == LifecycleState::kQuiescing) {
-      const bool same_stop_mode = stop_handover_ == handover;
-      lifecycle_cv_.wait(lock, [this]() {
-        return lifecycle_state_ == LifecycleState::kStopped;
-      });
-      if (!same_stop_mode) {
-        return Status::InvalidParam(
-            "concurrent VFS Stop requested with conflicting handover mode");
-      }
-      return stop_status_;
-    }
-
-    CHECK(lifecycle_state_ == LifecycleState::kRunning);
-    operations_.Close();
-    lifecycle_state_ = LifecycleState::kQuiescing;
-    stop_handover_ = handover;
+  auto decision = lifecycle_.BeginStop(handover);
+  if (decision.action != SessionLifecycle::StopDecision::Action::kRunStop) {
+    return decision.status;
   }
-  operations_.WaitForDrain();
+
+  vfs_->OnQuiescing();
+  lifecycle_.WaitOperationDrain();
 
   LOG(INFO) << fmt::format("stopping vfs, handover({}).", handover);
 
   Status s;
-  AccessLogGuard log(
-      [&]() { return absl::StrFormat("stop: %s", s.ToString()); });
-  s = vfs_->Stop(/*skip_unmount=*/handover);
-
-  LOG(INFO) << fmt::format("stopped vfs, handover({}).", handover);
-
-  // Handover teardown: dump after vfs_->Stop() so the persisted state reflects
-  // the same stop -> dump order used by normal teardown. This is currently past
-  // the clean rollback point; callers treat a non-OK return here as an
-  // unrecoverable handover fault after the pre-teardown flush has succeeded.
-  if (handover && s.ok() && !Dump()) {
-    s = Status::InvalidParam("dump vfs state fail");
-  }
-  if (trace_started_) {
-    trace_manager_->Stop();
-    trace_started_ = false;
-  }
-
   {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    stop_status_ = s;
-    lifecycle_state_ = LifecycleState::kStopped;
+    AccessLogGuard log(
+        [&]() { return absl::StrFormat("stop: %s", s.ToString()); });
+    s = vfs_->Stop(/*skip_unmount=*/handover);
+
+    LOG(INFO) << fmt::format("stopped vfs, handover({}).", handover);
+
+    // Handover teardown: dump after vfs_->Stop() so the persisted state
+    // reflects the same stop -> dump order used by normal teardown. This is
+    // currently past the clean rollback point; callers treat a non-OK return
+    // here as an unrecoverable handover fault after the pre-teardown flush has
+    // succeeded.
+    if (handover && s.ok() && !Dump()) {
+      s = Status::InvalidParam("dump vfs state fail");
+    }
+    if (trace_manager_ != nullptr) {
+      trace_manager_->Stop();
+    }
+
+    lifecycle_.FinishStop(s);
   }
-  lifecycle_cv_.notify_all();
   return s;
 }
 
@@ -611,36 +577,37 @@ Status ClientSession::Lookup(const Context& ctx, Ino parent,
   auto span_ctx = dingofs::SpanScope::GetContext(span);
 
   Status s;
-  AccessLogGuard log(
-      [&]() {
-        if (s.ok()) {
-          return absl::StrFormat(
-              "[%s] lookup (%llu/%s): %s %s %s", ctx.ToShortString(), parent,
-              name, s.ToString(), StrAttr(attr), span_ctx->ToLatencyTraceStr());
-        } else {
-          return absl::StrFormat("[%s] lookup (%llu/%s): %s",
-                                 ctx.ToShortString(), parent, name,
-                                 s.ToString());
-        }
-      },
-      !dingofs::IsInternalName(name));
+  {
+    AccessLogGuard log(
+        [&]() {
+          if (s.ok()) {
+            return absl::StrFormat("[%s] lookup (%llu/%s): %s %s %s",
+                                   ctx.ToShortString(), parent, name,
+                                   s.ToString(), StrAttr(attr),
+                                   span_ctx->ToLatencyTraceStr());
+          } else {
+            return absl::StrFormat("[%s] lookup (%llu/%s): %s",
+                                   ctx.ToShortString(), parent, name,
+                                   s.ToString());
+          }
+        },
+        !dingofs::IsInternalName(name));
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opLookup, &client_metrics_->opAll},
-      !dingofs::IsInternalName(name));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opLookup, &client_metrics_->opAll},
+        !dingofs::IsInternalName(name));
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      utils::Duration duration;
+
+      s = vfs_->Lookup(span_ctx, parent, name, attr);
+      if (!s.ok()) op_metric.FailOp();
+
+      span_ctx->AddLatencyTrace("vfs", duration.ElapsedUs(true));
+    }
   }
-
-  utils::Duration duration;
-
-  s = vfs_->Lookup(span_ctx, parent, name, attr);
-  if (!s.ok()) op_metric.FailOp();
-
-  span_ctx->AddLatencyTrace("vfs", duration.ElapsedUs(true));
-
   return s;
 }
 
@@ -651,27 +618,28 @@ Status ClientSession::GetAttr(const Context& ctx, Ino ino, Attr* attr) {
   auto span = trace_manager_->StartSpan("ClientSession::GetAttr");
 
   Status s;
-  AccessLogGuard log(
-      [&]() {
-        return absl::StrFormat("[%s] getattr (%llu): %s %s",
-                               ctx.ToShortString(), ino, s.ToString(),
-                               StrAttr(attr));
-      },
-      !dingofs::IsInternalIno(ino));
+  {
+    AccessLogGuard log(
+        [&]() {
+          return absl::StrFormat("[%s] getattr (%llu): %s %s",
+                                 ctx.ToShortString(), ino, s.ToString(),
+                                 StrAttr(attr));
+        },
+        !dingofs::IsInternalIno(ino));
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opGetAttr, &client_metrics_->opAll},
-      !dingofs::IsInternalIno(ino));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opGetAttr, &client_metrics_->opAll},
+        !dingofs::IsInternalIno(ino));
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->GetAttr(span_ctx, ino, attr);
-  if (!s.ok()) op_metric.FailOp();
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->GetAttr(span_ctx, ino, attr);
+    if (!s.ok()) op_metric.FailOp();
 
-  if (ino == dingofs::kRootIno) {
-    attr->uid = uid_;
-    attr->gid = gid_;
+    if (ino == dingofs::kRootIno) {
+      attr->uid = uid_;
+      attr->gid = gid_;
+    }
   }
-
   return s;
 }
 
@@ -683,24 +651,24 @@ Status ClientSession::SetAttr(const Context& ctx, Ino ino, int set,
   auto span = trace_manager_->StartSpan("ClientSession::SetAttr");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] setattr (%llu,0x%X[%s]): %s %s",
-                           ctx.ToShortString(), ino, set, DescribeSetAttr(set),
-                           s.ToString(), StrAttr(out_attr));
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat(
+          "[%s] setattr (%llu,0x%X[%s]): %s %s", ctx.ToShortString(), ino, set,
+          DescribeSetAttr(set), s.ToString(), StrAttr(out_attr));
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opSetAttr, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opSetAttr, &client_metrics_->opAll});
 
-  if (set & (kSetAttrOpen | kSetAttrTimesSet)) {
-    s = Status::InvalidParam("not supported");
-    return s;
+    if (set & (kSetAttrOpen | kSetAttrTimesSet)) {
+      s = Status::InvalidParam("not supported");
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->SetAttr(span_ctx, ino, set, in_attr, out_attr);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->SetAttr(span_ctx, ino, set, in_attr, out_attr);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -714,19 +682,20 @@ Status ClientSession::Fallocate(const Context& ctx, Ino ino, int mode,
   auto span = trace_manager_->StartSpan("ClientSession::Fallocate");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat(
-        "[%s] fallocate (%llu, mode=0x%X, off=%lu, len=%lu): %s",
-        ctx.ToShortString(), ino, mode, offset, length, s.ToString());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat(
+          "[%s] fallocate (%llu, mode=0x%X, off=%lu, len=%lu): %s",
+          ctx.ToShortString(), ino, mode, offset, length, s.ToString());
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opFallocate, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opFallocate, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->Fallocate(span_ctx, ino, mode, offset, length);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->Fallocate(span_ctx, ino, mode, offset, length);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -746,22 +715,23 @@ Status ClientSession::CopyFileRange(const Context& ctx, Ino src_ino,
   auto span = trace_manager_->StartSpan("ClientSession::CopyFileRange");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat(
-        "[%s] copyfilerange (%llu %lu fh:%lu, %llu %lu fh:%lu, %lu 0x%X): %s "
-        "%lu",
-        ctx.ToShortString(), src_ino, src_off, src_fh, dst_ino, dst_off, dst_fh,
-        len, flags, s.ToString(), *bytes_copied);
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat(
+          "[%s] copyfilerange (%llu %lu fh:%lu, %llu %lu fh:%lu, %lu 0x%X): %s "
+          "%lu",
+          ctx.ToShortString(), src_ino, src_off, src_fh, dst_ino, dst_off,
+          dst_fh, len, flags, s.ToString(), *bytes_copied);
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opCopyFileRange, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opCopyFileRange, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->CopyFileRange(span_ctx, src_ino, src_off, src_fh, dst_ino, dst_off,
-                          dst_fh, len, flags, bytes_copied);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->CopyFileRange(span_ctx, src_ino, src_off, src_fh, dst_ino,
+                            dst_off, dst_fh, len, flags, bytes_copied);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -772,18 +742,19 @@ Status ClientSession::ReadLink(const Context& ctx, Ino ino, std::string* link) {
   auto span = trace_manager_->StartSpan("ClientSession::ReadLink");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] readlink (%llu): %s %s", ctx.ToShortString(),
-                           ino, s.ToString(), *link);
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] readlink (%llu): %s %s", ctx.ToShortString(),
+                             ino, s.ToString(), *link);
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opReadLink, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opReadLink, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->ReadLink(span_ctx, ino, link);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->ReadLink(span_ctx, ino, link);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -798,25 +769,26 @@ Status ClientSession::MkNod(const Context& ctx, Ino parent,
   auto span = trace_manager_->StartSpan("ClientSession::MkNod");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] mknod (%llu,%s,%s:0%04o): %s %s",
-                           ctx.ToShortString(), parent, name, StrMode(mode),
-                           mode, s.ToString(), StrAttr(attr));
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] mknod (%llu,%s,%s:0%04o): %s %s",
+                             ctx.ToShortString(), parent, name, StrMode(mode),
+                             mode, s.ToString(), StrAttr(attr));
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opMkNod, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opMkNod, &client_metrics_->opAll});
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->MkNod(span_ctx, parent, name, ctx.uid, ctx.gid, mode, dev,
+                      attr);
+      VLOG(2) << "VFSMknod end, status: " << s.ToString();
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->MkNod(span_ctx, parent, name, ctx.uid, ctx.gid, mode, dev, attr);
-  VLOG(2) << "VFSMknod end, status: " << s.ToString();
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -828,25 +800,25 @@ Status ClientSession::Unlink(const Context& ctx, Ino parent,
   auto span = trace_manager_->StartSpan("ClientSession::Unlink");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] unlink (%llu,%s): %s", ctx.ToShortString(),
-                           parent, name, s.ToString());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] unlink (%llu,%s): %s", ctx.ToShortString(),
+                             parent, name, s.ToString());
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opUnlink, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opUnlink, &client_metrics_->opAll});
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      if (span_ctx) span_ctx->uid = ctx.uid;
+
+      s = vfs_->Unlink(span_ctx, parent, name);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  if (span_ctx) span_ctx->uid = ctx.uid;
-
-  s = vfs_->Unlink(span_ctx, parent, name);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -860,24 +832,24 @@ Status ClientSession::Symlink(const Context& ctx, Ino parent,
   auto span = trace_manager_->StartSpan("ClientSession::Symlink");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] symlink (%llu,%s,%s): %s %s",
-                           ctx.ToShortString(), parent, name, link,
-                           s.ToString(), Attr2Str(*attr));
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] symlink (%llu,%s,%s): %s %s",
+                             ctx.ToShortString(), parent, name, link,
+                             s.ToString(), Attr2Str(*attr));
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opSymlink, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opSymlink, &client_metrics_->opAll});
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->Symlink(span_ctx, parent, name, ctx.uid, ctx.gid, link, attr);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->Symlink(span_ctx, parent, name, ctx.uid, ctx.gid, link, attr);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -891,29 +863,29 @@ Status ClientSession::Rename(const Context& ctx, Ino old_parent,
   auto span = trace_manager_->StartSpan("ClientSession::Rename");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] rename (%llu,%s,%llu,%s): %s",
-                           ctx.ToShortString(), old_parent, old_name,
-                           new_parent, new_name, s.ToString());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] rename (%llu,%s,%llu,%s): %s",
+                             ctx.ToShortString(), old_parent, old_name,
+                             new_parent, new_name, s.ToString());
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opRename, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opRename, &client_metrics_->opAll});
 
-  const uint64_t max_name_length = FLAGS_vfs_meta_max_name_length;
-  if (old_name.length() > max_name_length ||
-      new_name.length() > max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}|{}) too long",
-                                        old_name.length(), new_name.length()));
-    return s;
+    const uint64_t max_name_length = FLAGS_vfs_meta_max_name_length;
+    if (old_name.length() > max_name_length ||
+        new_name.length() > max_name_length) {
+      s = Status::NameTooLong(fmt::format(
+          "name({}|{}) too long", old_name.length(), new_name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      if (span_ctx) span_ctx->uid = ctx.uid;
+
+      s = vfs_->Rename(span_ctx, old_parent, old_name, new_parent, new_name);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  if (span_ctx) span_ctx->uid = ctx.uid;
-
-  s = vfs_->Rename(span_ctx, old_parent, old_name, new_parent, new_name);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -926,28 +898,28 @@ Status ClientSession::Link(const Context& ctx, Ino ino, Ino new_parent,
   auto span = trace_manager_->StartSpan("ClientSession::Link");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] link (%llu,%llu,%s): %s %s",
-                           ctx.ToShortString(), ino, new_parent, new_name,
-                           s.ToString(), StrAttr(attr));
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] link (%llu,%llu,%s): %s %s",
+                             ctx.ToShortString(), ino, new_parent, new_name,
+                             s.ToString(), StrAttr(attr));
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opLink, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opLink, &client_metrics_->opAll});
 
-  uint64_t max_name_len = FLAGS_vfs_meta_max_name_length;
-  if (new_name.length() > max_name_len) {
-    LOG(WARNING) << "name too long, name: " << new_name
-                 << ", maxNameLength: " << max_name_len;
-    s = Status::NameTooLong("name too long, length: " +
-                            std::to_string(new_name.length()));
-    return s;
+    uint64_t max_name_len = FLAGS_vfs_meta_max_name_length;
+    if (new_name.length() > max_name_len) {
+      LOG(WARNING) << "name too long, name: " << new_name
+                   << ", maxNameLength: " << max_name_len;
+      s = Status::NameTooLong("name too long, length: " +
+                              std::to_string(new_name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->Link(span_ctx, ino, new_parent, new_name, attr);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->Link(span_ctx, ino, new_parent, new_name, attr);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -962,26 +934,27 @@ Status ClientSession::Open(const Context& ctx, Ino ino, int flags, uint64_t* fh,
   auto span_ctx = dingofs::SpanScope::GetContext(span);
 
   Status s;
-  AccessLogGuard log(
-      [&]() {
-        return absl::StrFormat(
-            "[%s] open (%llu): %d %s %s [fh:%d] %s %s", ctx.ToShortString(),
-            ino, flags, Helper::DescOpenFlags(flags), s.ToString(), *fh,
-            *keep_cache ? "true" : "false", span_ctx->ToLatencyTraceStr());
-      },
-      !dingofs::IsInternalIno(ino));
+  {
+    AccessLogGuard log(
+        [&]() {
+          return absl::StrFormat(
+              "[%s] open (%llu): %d %s %s [fh:%d] %s %s", ctx.ToShortString(),
+              ino, flags, Helper::DescOpenFlags(flags), s.ToString(), *fh,
+              *keep_cache ? "true" : "false", span_ctx->ToLatencyTraceStr());
+        },
+        !dingofs::IsInternalIno(ino));
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opOpen, &client_metrics_->opAll},
-      !dingofs::IsInternalIno(ino));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opOpen, &client_metrics_->opAll},
+        !dingofs::IsInternalIno(ino));
 
-  utils::Duration duration;
+    utils::Duration duration;
 
-  s = vfs_->Open(span_ctx, ino, flags, fh, keep_cache);
-  if (!s.ok()) op_metric.FailOp();
+    s = vfs_->Open(span_ctx, ino, flags, fh, keep_cache);
+    if (!s.ok()) op_metric.FailOp();
 
-  span_ctx->AddLatencyTrace("vfs", duration.ElapsedUs(true));
-
+    span_ctx->AddLatencyTrace("vfs", duration.ElapsedUs(true));
+  }
   return s;
 }
 
@@ -996,26 +969,188 @@ Status ClientSession::Create(const Context& ctx, Ino parent,
   auto span = trace_manager_->StartSpan("ClientSession::Create");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] create (%llu,%s): %s %s [fh:%d]",
-                           ctx.ToShortString(), parent, name, s.ToString(),
-                           StrAttr(attr), *fh);
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] create (%llu,%s): %s %s [fh:%d]",
+                             ctx.ToShortString(), parent, name, s.ToString(),
+                             StrAttr(attr), *fh);
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opCreate, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opCreate, &client_metrics_->opAll});
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->Create(span_ctx, parent, name, ctx.uid, ctx.gid, mode, flags,
+                       fh, attr);
+      if (!s.ok()) op_metric.FailOp();
+    }
+  }
+  return s;
+}
+
+struct ClientSession::Operation {
+  enum class OpKind { kRead, kFlush, kFsync, kRelease };
+  OpKind kind;
+  Context ctx;
+  Ino ino;
+  uint64_t fh;
+  uint64_t size{0}, offset{0};
+  int datasync{0};
+  SpanScopeSPtr span;
+  bool record_metric;
+  Status status;
+  uint64_t bytes{0};
+  ClientOpMetricGuard op;
+  std::optional<VFSRWMetricGuard> rw;
+
+  Operation(OpKind kind, const Context& ctx, Ino ino, uint64_t fh,
+            SpanScopeSPtr span, metrics::OpMetric* metric,
+            metrics::OpMetric* all)
+      : kind(kind),
+        ctx(ctx),
+        ino(ino),
+        fh(fh),
+        span(std::move(span)),
+        record_metric(kind == OpKind::kFsync || !IsInternalIno(ino)),
+        op({metric, all}, record_metric) {
+    if (kind == OpKind::kRead)
+      rw.emplace(&status, &g_rw_metric.read, &bytes, record_metric);
+  }
+};
+
+struct ClientSession::AsyncOpToken::State {
+  // The lease also covers FUSE buffer cleanup after Finish returns.
+  std::optional<OperationLease> lease;
+  std::atomic<bool> delivered{false};
+  std::optional<Operation> operation;
+};
+
+struct ClientSession::PendingReply {
+  using State = AsyncOpToken::State;
+  using Metric = metrics::client::ClientOpMetric;
+
+  static std::shared_ptr<State> Start(ClientSession& session,
+                                      Operation::OpKind kind, const char* name,
+                                      metrics::OpMetric Metric::*metric,
+                                      const Context& ctx, Ino ino,
+                                      uint64_t fh) {
+    auto lease = session.TryAcquireOperation();
+    if (!lease) return nullptr;
+    auto pending = std::make_shared<State>();
+    pending->lease.emplace(std::move(*lease));
+    auto& metrics = *session.client_metrics_;
+    pending->operation.emplace(kind, ctx, ino, fh,
+                               session.trace_manager_->StartSpan(name),
+                               &(metrics.*metric), &metrics.opAll);
+    return pending;
   }
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->Create(span_ctx, parent, name, ctx.uid, ctx.gid, mode, flags, fh,
-                   attr);
-  if (!s.ok()) op_metric.FailOp();
+  template <typename Callback>
+  static auto Once(std::shared_ptr<State> pending, Callback cb) {
+    return [pending = std::move(pending), cb = std::move(cb)](Status s,
+                                                              auto... args) {
+      if (pending->delivered.exchange(true)) return;
+      AsyncOpToken token;
+      token.state_ = pending;
+      cb(std::move(s), args..., std::move(token));
+    };
+  }
+};
 
-  return s;
+ClientSession::AsyncOpToken::AsyncOpToken() = default;
+ClientSession::AsyncOpToken::AsyncOpToken(AsyncOpToken&&) noexcept = default;
+ClientSession::AsyncOpToken::~AsyncOpToken() {
+  if (state_) {
+    // Copies of the backend callback may outlive the delivered token.
+    state_->operation.reset();
+    state_->lease.reset();
+  }
+}
+
+void ClientSession::AsyncOpToken::Finish(const Status& s, uint64_t bytes,
+                                         int reply_rc) {
+  if (!state_ || !state_->operation) return;
+  auto& st = *state_->operation;
+  st.status =
+      s.ok() && reply_rc != 0 ? Status::IoError("FUSE reply failed") : s;
+  st.bytes = bytes;
+  if (!st.status.ok()) st.op.FailOp();
+  SpanScope::SetStatus(st.span, st.status);
+  SpanScope::End(st.span);
+  if (BAIDU_UNLIKELY(st.record_metric && FLAGS_vfs_access_logging && logger)) {
+    const auto elapsed = butil::cpuwide_time_us() - st.op.start_;
+    if (elapsed >= FLAGS_vfs_access_log_threshold_us) {
+      using Kind = Operation::OpKind;
+      if (st.kind == Kind::kRead) {
+        logger->info("[{}] read ({},{},{}): {} ({}) [fh:{} reply:{}] <{:.6f}>",
+                     st.ctx.ToShortString(), st.ino, st.size, st.offset,
+                     s.ToString(), bytes, st.fh, reply_rc, elapsed / 1e6);
+      } else if (st.kind == Kind::kFsync) {
+        logger->info("[{}] fsync ({},{}): {} [fh:{} reply:{}] <{:.6f}>",
+                     st.ctx.ToShortString(), st.ino, st.datasync, s.ToString(),
+                     st.fh, reply_rc, elapsed / 1e6);
+      } else {
+        logger->info("[{}] {} ({}): {} [fh:{} reply:{}] <{:.6f}>",
+                     st.ctx.ToShortString(),
+                     st.kind == Kind::kFlush ? "flush" : "release", st.ino,
+                     s.ToString(), st.fh, reply_rc, elapsed / 1e6);
+      }
+    }
+  }
+  state_->operation.reset();
+}
+
+void ClientSession::ReadAsync(const Context& ctx, Ino ino, DataBuffer* buffer,
+                              uint64_t size, uint64_t offset, uint64_t fh,
+                              std::atomic<bool>* cancelled, ReadReply cb,
+                              vfs::RegisterReadInterrupt on_wait) {
+  auto pending = PendingReply::Start(
+      *this, Operation::OpKind::kRead, "ClientSession::ReadAsync",
+      &PendingReply::Metric::opRead, ctx, ino, fh);
+  if (!pending) return cb(Status::Stop("vfs not running"), 0, {});
+  auto& st = *pending->operation;
+  st.size = size;
+  st.offset = offset;
+  vfs_->ReadAsync(SpanScope::GetContext(st.span), ino, buffer, size, offset, fh,
+                  cancelled, PendingReply::Once(pending, std::move(cb)),
+                  std::move(on_wait));
+}
+
+void ClientSession::FlushAsync(const Context& ctx, Ino ino, uint64_t fh,
+                               StatusReply cb) {
+  auto pending = PendingReply::Start(
+      *this, Operation::OpKind::kFlush, "ClientSession::FlushAsync",
+      &PendingReply::Metric::opFlush, ctx, ino, fh);
+  if (!pending) return cb(Status::Stop("vfs not running"), {});
+  auto& st = *pending->operation;
+  vfs_->FlushAsync(SpanScope::GetContext(st.span), ino, fh,
+                   PendingReply::Once(pending, std::move(cb)));
+}
+
+void ClientSession::FsyncAsync(const Context& ctx, Ino ino, int datasync,
+                               uint64_t fh, StatusReply cb) {
+  auto pending = PendingReply::Start(
+      *this, Operation::OpKind::kFsync, "ClientSession::FsyncAsync",
+      &PendingReply::Metric::opFsync, ctx, ino, fh);
+  if (!pending) return cb(Status::Stop("vfs not running"), {});
+  auto& st = *pending->operation;
+  st.datasync = datasync;
+  vfs_->FsyncAsync(SpanScope::GetContext(st.span), ino, datasync, fh,
+                   PendingReply::Once(pending, std::move(cb)));
+}
+
+void ClientSession::ReleaseAsync(const Context& ctx, Ino ino, uint64_t fh,
+                                 StatusReply cb) {
+  auto pending = PendingReply::Start(
+      *this, Operation::OpKind::kRelease, "ClientSession::ReleaseAsync",
+      &PendingReply::Metric::opRelease, ctx, ino, fh);
+  if (!pending) return cb(Status::Stop("vfs not running"), {});
+  auto& st = *pending->operation;
+  vfs_->ReleaseAsync(SpanScope::GetContext(st.span), ino, fh,
+                     PendingReply::Once(pending, std::move(cb)));
 }
 
 Status ClientSession::Read(const Context& ctx, Ino ino, DataBuffer* data_buffer,
@@ -1031,27 +1166,28 @@ Status ClientSession::Read(const Context& ctx, Ino ino, DataBuffer* data_buffer,
   }
 
   Status s;
-  AccessLogGuard log(
-      [&]() {
-        return absl::StrFormat(
-            "[%s] read (%llu,%llu,%llu): %s (%llu) [fh:%llu]",
-            ctx.ToShortString(), ino, size, offset, s.ToString(), *out_rsize,
-            fh);
-      },
-      !dingofs::IsInternalIno(ino));
+  {
+    AccessLogGuard log(
+        [&]() {
+          return absl::StrFormat(
+              "[%s] read (%llu,%llu,%llu): %s (%llu) [fh:%llu]",
+              ctx.ToShortString(), ino, size, offset, s.ToString(), *out_rsize,
+              fh);
+        },
+        !dingofs::IsInternalIno(ino));
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opRead, &client_metrics_->opAll},
-      !dingofs::IsInternalIno(ino));
-  VFSRWMetricGuard guard(&s, &g_rw_metric.read, out_rsize,
-                         !dingofs::IsInternalIno(ino));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opRead, &client_metrics_->opAll},
+        !dingofs::IsInternalIno(ino));
+    VFSRWMetricGuard guard(&s, &g_rw_metric.read, out_rsize,
+                           !dingofs::IsInternalIno(ino));
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->Read(span_ctx, ino, data_buffer, size, offset, fh, out_rsize);
-  if (!s.ok()) op_metric.FailOp();
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->Read(span_ctx, ino, data_buffer, size, offset, fh, out_rsize);
+    if (!s.ok()) op_metric.FailOp();
 
-  dingofs::SpanScope::SetStatus(span, s);
-
+    dingofs::SpanScope::SetStatus(span, s);
+  }
   return s;
 }
 
@@ -1066,21 +1202,22 @@ Status ClientSession::Write(const Context& ctx, Ino ino, const char* buf,
   auto span = trace_manager_->StartSpan("ClientSession::Write");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] write (%llu,%llu,%llu): %s (%llu) [fh:%llu]",
-                           ctx.ToShortString(), ino, size, offset, s.ToString(),
-                           *out_wsize, fh);
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] write (%llu,%llu,%llu): %s (%llu) [fh:%llu]",
+                             ctx.ToShortString(), ino, size, offset,
+                             s.ToString(), *out_wsize, fh);
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opWrite, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opWrite, &client_metrics_->opAll});
 
-  VFSRWMetricGuard guard(&s, &g_rw_metric.write, out_wsize);
+    VFSRWMetricGuard guard(&s, &g_rw_metric.write, out_wsize);
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->Write(span_ctx, ino, buf, size, offset, fh, out_wsize);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->Write(span_ctx, ino, buf, size, offset, fh, out_wsize);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -1092,24 +1229,25 @@ Status ClientSession::Flush(const Context& ctx, Ino ino, uint64_t fh) {
   auto span_ctx = dingofs::SpanScope::GetContext(span);
 
   Status s;
-  AccessLogGuard log(
-      [&]() {
-        return absl::StrFormat("[%s] flush (%llu): %s [fh:%llu]",
-                               ctx.ToShortString(), ino, s.ToString(), fh);
-      },
-      !dingofs::IsInternalIno(ino));
+  {
+    AccessLogGuard log(
+        [&]() {
+          return absl::StrFormat("[%s] flush (%llu): %s [fh:%llu]",
+                                 ctx.ToShortString(), ino, s.ToString(), fh);
+        },
+        !dingofs::IsInternalIno(ino));
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opFlush, &client_metrics_->opAll},
-      !dingofs::IsInternalIno(ino));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opFlush, &client_metrics_->opAll},
+        !dingofs::IsInternalIno(ino));
 
-  utils::Duration duration;
+    utils::Duration duration;
 
-  s = vfs_->Flush(span_ctx, ino, fh);
-  if (!s.ok()) op_metric.FailOp();
+    s = vfs_->Flush(span_ctx, ino, fh);
+    if (!s.ok()) op_metric.FailOp();
 
-  span_ctx->AddLatencyTrace("vfs", duration.ElapsedUs(true));
-
+    span_ctx->AddLatencyTrace("vfs", duration.ElapsedUs(true));
+  }
   return s;
 }
 
@@ -1121,25 +1259,26 @@ Status ClientSession::Release(const Context& ctx, Ino ino, uint64_t fh) {
   auto span_ctx = dingofs::SpanScope::GetContext(span);
 
   Status s;
-  AccessLogGuard log(
-      [&]() {
-        return absl::StrFormat("[%s] release (%llu): %s [fh:%llu] %s",
-                               ctx.ToShortString(), ino, s.ToString(), fh,
-                               span_ctx->ToLatencyTraceStr());
-      },
-      !dingofs::IsInternalIno(ino));
+  {
+    AccessLogGuard log(
+        [&]() {
+          return absl::StrFormat("[%s] release (%llu): %s [fh:%llu] %s",
+                                 ctx.ToShortString(), ino, s.ToString(), fh,
+                                 span_ctx->ToLatencyTraceStr());
+        },
+        !dingofs::IsInternalIno(ino));
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opRelease, &client_metrics_->opAll},
-      !dingofs::IsInternalIno(ino));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opRelease, &client_metrics_->opAll},
+        !dingofs::IsInternalIno(ino));
 
-  utils::Duration duration;
+    utils::Duration duration;
 
-  s = vfs_->Release(span_ctx, ino, fh);
-  if (!s.ok()) op_metric.FailOp();
+    s = vfs_->Release(span_ctx, ino, fh);
+    if (!s.ok()) op_metric.FailOp();
 
-  span_ctx->AddLatencyTrace("vfs", duration.ElapsedUs(true));
-
+    span_ctx->AddLatencyTrace("vfs", duration.ElapsedUs(true));
+  }
   return s;
 }
 
@@ -1152,19 +1291,20 @@ Status ClientSession::Fsync(const Context& ctx, Ino ino, int datasync,
   auto span = trace_manager_->StartSpan("ClientSession::Fsync");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] fsync (%llu,%d): %s [fh:%llu]",
-                           ctx.ToShortString(), ino, datasync, s.ToString(),
-                           fh);
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] fsync (%llu,%d): %s [fh:%llu]",
+                             ctx.ToShortString(), ino, datasync, s.ToString(),
+                             fh);
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opFsync, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opFsync, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->Fsync(span_ctx, ino, datasync, fh);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->Fsync(span_ctx, ino, datasync, fh);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -1178,24 +1318,24 @@ Status ClientSession::SetXattr(const Context& ctx, Ino ino,
   auto span = trace_manager_->StartSpan("ClientSession::SetXattr");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] setxattr (%llu,%s): %s", ctx.ToShortString(),
-                           ino, name, s.ToString());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] setxattr (%llu,%s): %s", ctx.ToShortString(),
+                             ino, name, s.ToString());
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opSetXattr, &client_metrics_->opAll},
-      !dingofs::IsInternalIno(ino));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opSetXattr, &client_metrics_->opAll},
+        !dingofs::IsInternalIno(ino));
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->SetXattr(span_ctx, ino, name, value, flags);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->SetXattr(span_ctx, ino, name, value, flags);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -1207,32 +1347,32 @@ Status ClientSession::GetXattr(const Context& ctx, Ino ino,
   auto span = trace_manager_->StartSpan("ClientSession::GetXattr");
 
   Status s;
-  AccessLogGuard log(
-      [&]() {
-        return absl::StrFormat("[%s] getxattr (%llu,%s): %s %s",
-                               ctx.ToShortString(), ino, name, s.ToString(),
-                               *value);
-      },
-      !dingofs::IsInternalIno(ino));
+  {
+    AccessLogGuard log(
+        [&]() {
+          return absl::StrFormat("[%s] getxattr (%llu,%s): %s %s",
+                                 ctx.ToShortString(), ino, name, s.ToString(),
+                                 *value);
+        },
+        !dingofs::IsInternalIno(ino));
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opGetXattr, &client_metrics_->opAll},
-      !dingofs::IsInternalIno(ino));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opGetXattr, &client_metrics_->opAll},
+        !dingofs::IsInternalIno(ino));
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->GetXattr(span_ctx, ino, name, value);
+      if (!s.ok()) op_metric.FailOp();
+
+      if (value->empty()) s = Status::NoData("no data");
+
+      LOG_DEBUG << "value size: " << value->size() << " value:" << *value
+                << " s: " << s.ToString();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->GetXattr(span_ctx, ino, name, value);
-  if (!s.ok()) op_metric.FailOp();
-
-  if (value->empty()) s = Status::NoData("no data");
-
-  LOG_DEBUG << "value size: " << value->size() << " value:" << *value
-            << " s: " << s.ToString();
-
   return s;
 }
 
@@ -1244,24 +1384,24 @@ Status ClientSession::RemoveXattr(const Context& ctx, Ino ino,
   auto span = trace_manager_->StartSpan("ClientSession::RemoveXattr");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] removexattr (%llu,%s): %s",
-                           ctx.ToShortString(), ino, name, s.ToString());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] removexattr (%llu,%s): %s",
+                             ctx.ToShortString(), ino, name, s.ToString());
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opRemoveXattr, &client_metrics_->opAll},
-      !dingofs::IsInternalIno(ino));
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opRemoveXattr, &client_metrics_->opAll},
+        !dingofs::IsInternalIno(ino));
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->RemoveXattr(span_ctx, ino, name);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->RemoveXattr(span_ctx, ino, name);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -1273,18 +1413,20 @@ Status ClientSession::ListXattr(const Context& ctx, Ino ino,
   auto span = trace_manager_->StartSpan("ClientSession::ListXattr");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] listxattr (%llu): %s %d", ctx.ToShortString(),
-                           ino, s.ToString(), xattrs->size());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] listxattr (%llu): %s %d",
+                             ctx.ToShortString(), ino, s.ToString(),
+                             xattrs->size());
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opListXattr, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opListXattr, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->ListXattr(span_ctx, ino, xattrs);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->ListXattr(span_ctx, ino, xattrs);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -1298,25 +1440,26 @@ Status ClientSession::MkDir(const Context& ctx, Ino parent,
   auto span = trace_manager_->StartSpan("ClientSession::MkDir");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] mkdir (%llu,%s,%s:0%04o,%d,%d): %s %s",
-                           ctx.ToShortString(), parent, name, StrMode(mode),
-                           mode, ctx.uid, ctx.gid, s.ToString(), StrAttr(attr));
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] mkdir (%llu,%s,%s:0%04o,%d,%d): %s %s",
+                             ctx.ToShortString(), parent, name, StrMode(mode),
+                             mode, ctx.uid, ctx.gid, s.ToString(),
+                             StrAttr(attr));
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opMkDir, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opMkDir, &client_metrics_->opAll});
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      s = vfs_->MkDir(span_ctx, parent, name, ctx.uid, ctx.gid, S_IFDIR | mode,
+                      attr);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->MkDir(span_ctx, parent, name, ctx.uid, ctx.gid, S_IFDIR | mode,
-                  attr);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -1328,19 +1471,20 @@ Status ClientSession::OpenDir(const Context& ctx, Ino ino, uint64_t* fh,
   auto span = trace_manager_->StartSpan("ClientSession::OpenDir");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] opendir (%llu): %s [fh:%llu] %s",
-                           ctx.ToShortString(), ino, s.ToString(), *fh,
-                           need_cache ? "cache" : "nocache");
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] opendir (%llu): %s [fh:%llu] %s",
+                             ctx.ToShortString(), ino, s.ToString(), *fh,
+                             need_cache ? "cache" : "nocache");
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opOpenDir, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opOpenDir, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->OpenDir(span_ctx, ino, fh, need_cache);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->OpenDir(span_ctx, ino, fh, need_cache);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -1354,21 +1498,22 @@ Status ClientSession::ReadDir(const Context& ctx, Ino ino, uint64_t fh,
   auto span = trace_manager_->StartSpan("ClientSession::ReadDir");
 
   Status s;
-  uint32_t count = 0;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] readdir (%llu): %s (%llu %u) [fh:%llu] %s",
-                           ctx.ToShortString(), ino, s.ToString(), offset,
-                           count, fh, with_attr ? "true" : "false");
-  });
+  {
+    uint32_t count = 0;
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] readdir (%llu): %s (%llu %u) [fh:%llu] %s",
+                             ctx.ToShortString(), ino, s.ToString(), offset,
+                             count, fh, with_attr ? "true" : "false");
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opReadDir, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opReadDir, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->ReadDir(span_ctx, ino, fh, offset, with_attr, std::move(handler),
-                    count);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->ReadDir(span_ctx, ino, fh, offset, with_attr, std::move(handler),
+                      count);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -1379,18 +1524,19 @@ Status ClientSession::ReleaseDir(const Context& ctx, Ino ino, uint64_t fh) {
   auto span = trace_manager_->StartSpan("ClientSession::ReleaseDir");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] releasedir (%llu): %s [fh:%llu]",
-                           ctx.ToShortString(), ino, s.ToString(), fh);
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] releasedir (%llu): %s [fh:%llu]",
+                             ctx.ToShortString(), ino, s.ToString(), fh);
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opReleaseDir, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opReleaseDir, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->ReleaseDir(span_ctx, ino, fh);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->ReleaseDir(span_ctx, ino, fh);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -1402,25 +1548,25 @@ Status ClientSession::RmDir(const Context& ctx, Ino parent,
   auto span = trace_manager_->StartSpan("ClientSession::RmDir");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] rmdir (%llu,%s): %s", ctx.ToShortString(),
-                           parent, name, s.ToString());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] rmdir (%llu,%s): %s", ctx.ToShortString(),
+                             parent, name, s.ToString());
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opRmDir, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opRmDir, &client_metrics_->opAll});
 
-  if (name.length() > FLAGS_vfs_meta_max_name_length) {
-    s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
-    return s;
+    if (name.length() > FLAGS_vfs_meta_max_name_length) {
+      s = Status::NameTooLong(fmt::format("name({}) too long", name.length()));
+    } else {
+      auto span_ctx = dingofs::SpanScope::GetContext(span);
+      if (span_ctx) span_ctx->uid = ctx.uid;
+
+      s = vfs_->RmDir(span_ctx, parent, name);
+      if (!s.ok()) op_metric.FailOp();
+    }
   }
-
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  if (span_ctx) span_ctx->uid = ctx.uid;
-
-  s = vfs_->RmDir(span_ctx, parent, name);
-  if (!s.ok()) op_metric.FailOp();
-
   return s;
 }
 
@@ -1431,18 +1577,19 @@ Status ClientSession::StatFs(const Context& ctx, Ino ino, FsStat* fs_stat) {
   auto span = trace_manager_->StartSpan("ClientSession::StatFs");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] statfs (%llu): %s", ctx.ToShortString(), ino,
-                           s.ToString());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] statfs (%llu): %s", ctx.ToShortString(), ino,
+                             s.ToString());
+    });
 
-  ClientOpMetricGuard op_metric(
-      {&client_metrics_->opStatfs, &client_metrics_->opAll});
+    ClientOpMetricGuard op_metric(
+        {&client_metrics_->opStatfs, &client_metrics_->opAll});
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->StatFs(span_ctx, ino, fs_stat);
-  if (!s.ok()) op_metric.FailOp();
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->StatFs(span_ctx, ino, fs_stat);
+    if (!s.ok()) op_metric.FailOp();
+  }
   return s;
 }
 
@@ -1456,16 +1603,17 @@ Status ClientSession::Ioctl(const Context& ctx, Ino ino, unsigned int cmd,
   auto span = trace_manager_->StartSpan("ClientSession::Ioctl");
 
   Status s;
-  AccessLogGuard log([&]() {
-    return absl::StrFormat("[%s] ioctl (%llu,%u,%u,%zu,%zu): %s",
-                           ctx.ToShortString(), ino, cmd, flags, in_bufsz,
-                           out_bufsz, s.ToString());
-  });
+  {
+    AccessLogGuard log([&]() {
+      return absl::StrFormat("[%s] ioctl (%llu,%u,%u,%zu,%zu): %s",
+                             ctx.ToShortString(), ino, cmd, flags, in_bufsz,
+                             out_bufsz, s.ToString());
+    });
 
-  auto span_ctx = dingofs::SpanScope::GetContext(span);
-  s = vfs_->Ioctl(span_ctx, ino, ctx.uid, cmd, flags, in_buf, in_bufsz, out_buf,
-                  out_bufsz);
-
+    auto span_ctx = dingofs::SpanScope::GetContext(span);
+    s = vfs_->Ioctl(span_ctx, ino, ctx.uid, cmd, flags, in_buf, in_bufsz,
+                    out_buf, out_bufsz);
+  }
   return s;
 }
 

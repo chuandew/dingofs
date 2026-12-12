@@ -18,14 +18,17 @@
 #define DINGOFS_SRC_CLIENT_FUSE_UPGRADE_HANDOVER_CONTROLLER_H_
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 
+#include "client/fuse/upgrade/exit_arbiter.h"
 #include "client/fuse/upgrade/handover_peer.h"
 #include "client/fuse/upgrade/handover_session.h"
+#include "client/fuse/upgrade/state_store.h"
 #include "common/status.h"
 
 namespace dingofs {
@@ -57,6 +60,15 @@ class HandoverController {
 
   void Stop();
 
+  using PreDrainFn =
+      std::function<Status(std::chrono::steady_clock::time_point)>;
+  using SimpleFn = std::function<void()>;
+  using SupportsCheckpointFn = std::function<bool()>;
+  void SetDrainHooks(PreDrainFn pre_drain, SimpleFn abort_drain,
+                     SimpleFn cancel_drain = {});
+  void SetSupportsCheckpoint(SupportsCheckpointFn fn);
+  void SetExitArbiter(ExitArbiter* arbiter);
+
   void SetCheckpoint(HandoverCheckpoint checkpoint);
 
   bool RequestHandover();
@@ -68,11 +80,10 @@ class HandoverController {
 
   void Run();
 
-  Status DrainSessionForHandover();
+  Status DrainSessionForHandover(const PreDrainFn& pre_drain);
 
-  Status RunCheckpoint();
-
-  void AbortHandover(const Status& status);
+  void AbortHandover(const Status& status, FuseUpgradeState prior,
+                     const SimpleFn& abort_drain);
 
   void CommitHandover();
 
@@ -81,6 +92,11 @@ class HandoverController {
   HandoverSession* session_{nullptr};
 
   std::mutex checkpoint_mutex_;
+  PreDrainFn pre_drain_;
+  SimpleFn abort_drain_;
+  SimpleFn cancel_drain_;
+  SupportsCheckpointFn supports_checkpoint_;
+  ExitArbiter* exit_arbiter_{nullptr};
   HandoverCheckpoint checkpoint_;
 
   std::unique_ptr<HandoverRequestEvent> request_event_;

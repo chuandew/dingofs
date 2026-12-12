@@ -231,6 +231,16 @@ int main(int argc, char* argv[]) {
       dingofs::MakeScopedCleanup([&]() { fuse_server->SessionUnmount(); });
 
   fuse_server->ArmHandoverController();
+  auto defer_quiesce = dingofs::MakeScopedCleanup([&]() {
+    auto* arbiter = fuse_server->GetExitArbiter();
+    if (arbiter->TryClaimNormalExit() && fs_context.session) {
+      fs_context.session->CancelHandoverDrain();
+    }
+    fuse_server->StopHandoverThreads();
+    if (fs_context.session) {
+      fs_context.session->Stop(arbiter->IsHandoverCommitted());
+    }
+  });
 
   if (fuse_server->Serve() == 1) return EXIT_FAILURE;
 

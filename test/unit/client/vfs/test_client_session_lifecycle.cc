@@ -5,6 +5,7 @@
  * you may not use this file except in compliance with the License.
  */
 
+#include <butil/files/scoped_temp_dir.h>
 #include <bvar/variable.h>
 #include <fcntl.h>
 #include <gflags/gflags.h>
@@ -17,6 +18,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -27,15 +29,39 @@
 #include "client/vfs/access_log.h"
 #include "client/vfs/client_session.h"
 #include "client/vfs/vfs_impl.h"
+#include "common/const.h"
 #include "common/metrics/client/client.h"
+#include "common/metrics/metric_guard.h"
 #include "common/options/client.h"
 #include "common/trace/trace_manager.h"
+#include "common/writemempool/write_mem_pool.h"
+#include "test/unit/blockcache/base/scoped_env.h"
 #include "test/unit/client/vfs/test_base.h"
 #include "utils/scoped_cleanup.h"
 
 DECLARE_string(log_dir);
 namespace dingofs {
+
+class TraceManagerTestPeer {
+ public:
+  static void SetStarted(TraceManager& manager, bool started) {
+    manager.started_.store(started, std::memory_order_release);
+  }
+};
+
 namespace client {
+
+class SessionLifecycleTestPeer {
+ public:
+  static void SetRunning(SessionLifecycle& lifecycle) {
+    lifecycle.PublishRunning();
+  }
+
+  static bool IsHandoverAdmitPaused(const SessionLifecycle& lifecycle) {
+    std::lock_guard<std::mutex> lock(lifecycle.mutex_);
+    return lifecycle.handover_admit_paused_;
+  }
+};
 
 using ::testing::_;
 using ::testing::Invoke;
@@ -52,9 +78,9 @@ class Event {
     cv_.notify_all();
   }
 
-  bool Wait() {
+  bool Wait(std::chrono::steady_clock::duration timeout = kWaitLimit) {
     std::unique_lock<std::mutex> lock(mutex_);
-    return cv_.wait_for(lock, kWaitLimit, [this] { return ready_; });
+    return cv_.wait_for(lock, timeout, [this] { return ready_; });
   }
 
  private:
@@ -126,20 +152,33 @@ class RealVFSResources : public vfs::test::VFSTestBase {
   vfs::HandleManager& Handles() { return *handle_manager_; }
   vfs::ReaderRegistry* Readers() { return reader_registry_.get(); }
 
+  WriteMemPool& UseOnePageWritePool() {
+    // Pools expose process-wide bvars, so retire the fixture pool first.
+    write_buf_mgr_.reset();
+    write_buf_mgr_ = std::make_unique<WriteMemPool>(4096, 4096);
+    ON_CALL(Hub(), GetWriteMemPool())
+        .WillByDefault(Return(write_buf_mgr_.get()));
+    return *write_buf_mgr_;
+  }
+
   void StopResources() {
     EXPECT_TRUE(handle_manager_->Stop().ok());
     writer_table_->Stop();
+    EXPECT_TRUE(cleanup_executor_->DrainAndStopIoPhase().ok());
     write_background_executor_->Stop();
     flush_executor_->Stop();
     read_executor_->Stop();
     read_cleanup_executor_->Stop();
     cb_executor_->Stop();
+    cleanup_executor_->Stop();
   }
 };
 
 class MockLifecycleVFS : public vfs::VFS {
  public:
   MOCK_METHOD(Status, Start, (bool), (override));
+  MOCK_METHOD(void, OnQuiescing, (), (override));
+  MOCK_METHOD(bool, SupportsCheckpoint, (), (const, override));
   MOCK_METHOD(Status, Stop, (bool), (override));
   MOCK_METHOD(bool, Dump, (ContextSPtr, Json::Value&), (override));
   MOCK_METHOD(bool, Load, (ContextSPtr, const Json::Value&), (override));
@@ -231,8 +270,7 @@ class ClientSessionLifecycleTest : public ::testing::Test {
     auto core = std::make_unique<MockLifecycleVFS>();
     core_ = core.get();
     session_->vfs_ = std::move(core);
-    session_->lifecycle_state_ = ClientSession::LifecycleState::kRunning;
-    session_->operations_.OpenOnce();
+    SessionLifecycleTestPeer::SetRunning(session_->lifecycle_);
   }
 
   void TearDown() override {
@@ -254,13 +292,42 @@ class ClientSessionLifecycleTest : public ::testing::Test {
     resources_.reset();
   }
 
-  void SetTraceStarted(bool started) { session_->trace_started_ = started; }
+  void SetTraceStarted(bool started) {
+    TraceManagerTestPeer::SetStarted(*session_->trace_manager_, started);
+  }
 
-  bool TraceStarted() const { return session_->trace_started_; }
+  bool TraceStarted() const { return session_->trace_manager_->IsStarted(); }
 
   void InitializeMetrics() {
     session_->client_metrics_ =
         std::make_unique<metrics::client::ClientOpMetric>();
+  }
+
+  void CheckStopWakesBlockedWriter(WriteMemPool& pool, Ino ino, uint64_t fh) {
+    WriteCredit held;
+    ASSERT_TRUE(pool.Reserve(pool.BufferCount(), &held).ok());
+    const auto active = ActiveOperations();
+    uint64_t written = 0;
+    std::future<Status> stop;
+    auto writer = std::async(std::launch::async, [&] {
+      return session_->Write({}, ino, "x", 1, 0, fh, &written);
+    });
+    // A failed assertion must still wake the writer before the futures join.
+    auto unblock = MakeScopedCleanup([&] { pool.Close(); });
+    const auto deadline = std::chrono::steady_clock::now() + kWaitLimit;
+    while (!pool.IsPressured() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_TRUE(pool.IsPressured());
+    EXPECT_EQ(ActiveOperations(), active + 1);
+    stop = std::async(std::launch::async, [&] { return session_->Stop(); });
+    ASSERT_EQ(stop.wait_for(kWaitLimit), std::future_status::ready);
+    EXPECT_TRUE(stop.get().ok());
+    ASSERT_EQ(writer.wait_for(kWaitLimit), std::future_status::ready);
+    EXPECT_TRUE(writer.get().IsStop());
+    unblock.cancel();
+    EXPECT_EQ(written, 0u);
+    EXPECT_EQ(ActiveOperations(), active);
   }
 
   void RunLocalStart() {
@@ -303,12 +370,25 @@ class ClientSessionLifecycleTest : public ::testing::Test {
     Attr attr;
     EXPECT_TRUE(session_->GetAttr(Context{0, 0, 0, 0}, kRootIno, &attr).ok());
     EXPECT_EQ(attr.ino, kRootIno);
+    uint64_t fh = 0;
+    const auto create = session_->Create({}, kRootIno, "blocked-writer", 0644,
+                                         O_WRONLY, &fh, &attr);
+    ASSERT_TRUE(create.ok()) << create.ToString();
+    auto& core = static_cast<vfs::VFSImpl&>(*session_->vfs_);
+    CheckStopWakesBlockedWriter(*core.vfs_hub_->GetWriteMemPool(), attr.ino,
+                                fh);
     EXPECT_TRUE(session_->Stop().ok());
     EXPECT_TRUE(
         session_->GetAttr(Context{0, 0, 0, 0}, kRootIno, &attr).IsStop());
   }
 
   auto AcquireOperation() { return session_->TryAcquireOperation(); }
+
+  bool DrainWaiting() {
+    return SessionLifecycleTestPeer::IsHandoverAdmitPaused(
+        session_->lifecycle_);
+  }
+  auto& Metrics() { return *session_->client_metrics_; }
 
   bool WaitForAdmissionClosed() {
     // A rejected public call observes closure; it does not identify the
@@ -356,6 +436,251 @@ class ClientSessionLifecycleTest : public ::testing::Test {
   std::unique_ptr<ClientSession> session_;
   MockLifecycleVFS* core_{nullptr};
 };
+
+TEST(ClientSessionMetricTest, GuardsObserveFailureBeforeForcedMove) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_access_logging = true;
+  FLAGS_vfs_access_log_threshold_us = 0;
+  auto previous_logger = logger;
+  logger = std::make_shared<spdlog::logger>("status-move");
+  auto restore =
+      MakeScopedCleanup([&] { logger = std::move(previous_logger); });
+  metrics::InterfaceMetric metric("test_session", "forced_move");
+  std::string logged;
+  auto run = [&] {
+    Status s;
+    {
+      size_t bytes = 0;
+      AccessLogGuard log([&] { return logged = s.ToString(); });
+      metrics::VFSRWMetricGuard guard(&s, &metric, &bytes);
+      s = Status::IoError("read failed");
+    }
+    return std::move(s);  // Deliberately disable NRVO.
+  };
+  auto result = run();
+  EXPECT_TRUE(result.IsIoError());
+  EXPECT_EQ(logged, result.ToString());
+  EXPECT_EQ(metric.eps.count.get_value(), 1u);
+  EXPECT_EQ(metric.qps.count.get_value(), 0u);
+}
+
+TEST_F(ClientSessionLifecycleTest, SyncReadAndWriteCountFailures) {
+  InitializeMetrics();
+  auto& rw = metrics::client::VFSRWMetric::GetInstance();
+  const auto read_errors = rw.read.eps.count.get_value();
+  const auto write_errors = rw.write.eps.count.get_value();
+  const auto reads = rw.read.qps.count.get_value();
+  const auto writes = rw.write.qps.count.get_value();
+  EXPECT_CALL(*core_, Read).WillOnce(Return(Status::IoError("read")));
+  EXPECT_CALL(*core_, Write).WillOnce(Return(Status::IoError("write")));
+  DataBuffer data;
+  uint64_t bytes = 0;
+  EXPECT_TRUE(session_->Read({}, 42, &data, 1, 0, 1, &bytes).IsIoError());
+  EXPECT_TRUE(session_->Write({}, 42, "x", 1, 0, 1, &bytes).IsIoError());
+  EXPECT_EQ(rw.read.eps.count.get_value(), read_errors + 1);
+  EXPECT_EQ(rw.write.eps.count.get_value(), write_errors + 1);
+  EXPECT_EQ(rw.read.qps.count.get_value(), reads);
+  EXPECT_EQ(rw.write.qps.count.get_value(), writes);
+}
+
+TEST_F(ClientSessionLifecycleTest, HandoverDrainPausesAndResumesAdmission) {
+  auto lease = AcquireOperation();
+  ASSERT_TRUE(lease);
+  EXPECT_TRUE(session_->WaitHandoverDrain(std::chrono::steady_clock::now())
+                  .IsTimeout());
+  EXPECT_TRUE(AcquireOperation());
+  lease.reset();
+  EXPECT_TRUE(
+      session_->WaitHandoverDrain(std::chrono::steady_clock::now()).ok());
+  EXPECT_FALSE(AcquireOperation());
+  session_->ResumeHandoverAdmit();
+  EXPECT_TRUE(AcquireOperation());
+}
+
+TEST_F(ClientSessionLifecycleTest,
+       ConcurrentResumeDuringPauseAndDrainReturnsAbort) {
+  auto held = AcquireOperation();
+  ASSERT_TRUE(held);
+  const auto deadline = std::chrono::steady_clock::now() + kWaitLimit;
+  auto drain = std::async(std::launch::async, [&] {
+    return session_->WaitHandoverDrain(deadline);
+  });
+  ASSERT_TRUE(WaitForAdmissionClosed());
+  session_->ResumeHandoverAdmit();
+  held.reset();
+  EXPECT_TRUE(drain.get().IsAbort());
+  EXPECT_TRUE(AcquireOperation());
+}
+
+TEST_F(ClientSessionLifecycleTest, CancelWakesHandoverDrain) {
+  auto lease = AcquireOperation();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto drain = std::async(std::launch::async, [&] {
+    return session_->WaitHandoverDrain(deadline);
+  });
+  while (!DrainWaiting() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  EXPECT_TRUE(DrainWaiting());
+  EXPECT_FALSE(AcquireOperation());
+  session_->CancelHandoverDrain();
+  EXPECT_TRUE(drain.get().IsStop());
+  EXPECT_TRUE(AcquireOperation());
+  EXPECT_TRUE(session_->WaitHandoverDrain(deadline).IsStop());
+}
+
+TEST_F(ClientSessionLifecycleTest, StopCancelsDrainWithoutReopeningAdmission) {
+  auto held = AcquireOperation();
+  ASSERT_TRUE(held);
+  const auto deadline = std::chrono::steady_clock::now() + kWaitLimit;
+  auto drain = std::async(std::launch::async, [&] {
+    return session_->WaitHandoverDrain(deadline);
+  });
+  EXPECT_TRUE(WaitForAdmissionClosed());
+  auto stop = std::async(std::launch::async, [&] { return session_->Stop(); });
+  EXPECT_TRUE(drain.get().IsStop());
+  EXPECT_FALSE(AcquireOperation());
+  EXPECT_EQ(stop.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  held.reset();
+  EXPECT_TRUE(stop.get().ok());
+}
+
+TEST_F(ClientSessionLifecycleTest, ConcurrentLeasesDrainResumeAndStop) {
+  using namespace std::chrono_literals;
+  std::atomic<bool> done{false};
+  std::atomic<unsigned> started{0};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 4; ++i) {
+    workers.emplace_back([&] {
+      EXPECT_TRUE(AcquireOperation());
+      ++started;
+      while (!done.load(std::memory_order_relaxed)) {
+        auto lease = AcquireOperation();
+        std::this_thread::yield();
+      }
+    });
+  }
+
+  while (started.load() != workers.size()) std::this_thread::yield();
+
+  for (int i = 0; i < 8; ++i) {
+    auto held = AcquireOperation();
+    EXPECT_TRUE(held);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto drain = std::async(std::launch::async, [&] {
+      return session_->WaitHandoverDrain(deadline);
+    });
+    while (!DrainWaiting() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    EXPECT_TRUE(DrainWaiting());
+    held.reset();
+    EXPECT_EQ(drain.wait_until(deadline), std::future_status::ready);
+    EXPECT_TRUE(drain.get().ok());
+    EXPECT_EQ(ActiveOperations(), 0u);
+    EXPECT_FALSE(AcquireOperation());
+    session_->ResumeHandoverAdmit();
+  }
+
+  EXPECT_CALL(*core_, Stop(false)).WillOnce([&](bool) {
+    EXPECT_EQ(ActiveOperations(), 0u);
+    return Status::OK();
+  });
+  EXPECT_TRUE(session_->Stop().ok());
+  done.store(true, std::memory_order_relaxed);
+  for (auto& worker : workers) worker.join();
+  EXPECT_FALSE(AcquireOperation());
+  EXPECT_EQ(ActiveOperations(), 0u);
+}
+
+TEST_F(ClientSessionLifecycleTest,
+       OnQuiescingReleasesParkedOperationBeforeDrain) {
+  auto lease = AcquireOperation();
+  EXPECT_CALL(*core_, OnQuiescing()).WillOnce([&] {
+    EXPECT_FALSE(AcquireOperation());
+    lease.reset();
+  });
+  EXPECT_CALL(*core_, Stop(false)).WillOnce(Return(Status::OK()));
+  EXPECT_TRUE(session_->Stop(false).ok());
+}
+
+TEST_F(ClientSessionLifecycleTest, AsyncReadLeaseLivesThroughReply) {
+  InitializeMetrics();
+  EXPECT_CALL(*core_, Read(_, 42, _, 1, 0, 2, _))
+      .WillOnce(Return(Status::OK()));
+  std::optional<ClientSession::AsyncOpToken> token;
+  DataBuffer data;
+  session_->ReadAsync(Context{}, 42, &data, 1, 0, 2, nullptr,
+                      [&](Status s, uint64_t bytes, auto result) {
+                        EXPECT_TRUE(s.ok());
+                        token.emplace(std::move(result));
+                      });
+  ASSERT_TRUE(token);
+  EXPECT_TRUE(session_->WaitHandoverDrain(std::chrono::steady_clock::now())
+                  .IsTimeout());
+  token->Finish(Status::OK(), 0, 0);
+  token->Finish(Status::OK(), 0, 0);
+  EXPECT_TRUE(session_->WaitHandoverDrain(std::chrono::steady_clock::now())
+                  .IsTimeout());
+  token.reset();
+  EXPECT_TRUE(
+      session_->WaitHandoverDrain(std::chrono::steady_clock::now()).ok());
+}
+
+TEST_F(ClientSessionLifecycleTest, AsyncStatusLeaseLivesThroughReply) {
+  InitializeMetrics();
+  EXPECT_CALL(*core_, Flush(_, 42, 2)).WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*core_, Fsync(_, 42, 1, 2)).WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*core_, Release(_, 42, 2)).WillOnce(Return(Status::OK()));
+  using Submit = std::function<void(ClientSession::StatusReply)>;
+  const std::vector<Submit> operations{
+      [&](auto cb) { session_->FlushAsync({}, 42, 2, std::move(cb)); },
+      [&](auto cb) { session_->FsyncAsync({}, 42, 1, 2, std::move(cb)); },
+      [&](auto cb) { session_->ReleaseAsync({}, 42, 2, std::move(cb)); }};
+  for (const auto& submit : operations) {
+    std::optional<ClientSession::AsyncOpToken> token;
+    submit([&](Status s, auto result) {
+      EXPECT_TRUE(s.ok());
+      token.emplace(std::move(result));
+    });
+    ASSERT_TRUE(token);
+    auto drain = [&] {
+      return session_->WaitHandoverDrain(std::chrono::steady_clock::now());
+    };
+    EXPECT_TRUE(drain().IsTimeout());
+    token->Finish(Status::OK(), 0, 0);
+    token->Finish(Status::OK(), 0, 0);
+    EXPECT_TRUE(drain().IsTimeout());
+    token.reset();
+    EXPECT_TRUE(drain().ok());
+    submit([](Status s, auto) { EXPECT_TRUE(s.IsStop()); });
+    session_->ResumeHandoverAdmit();
+  }
+  EXPECT_CALL(*core_, Stop(false)).WillOnce(Return(Status::OK()));
+  ASSERT_TRUE(session_->Stop().ok());
+  for (const auto& submit : operations) {
+    bool rejected = false;
+    submit([&](Status s, auto) { rejected = s.IsStop(); });
+    EXPECT_TRUE(rejected);
+  }
+}
+
+TEST_F(ClientSessionLifecycleTest, AsyncStatusInternalInodeMetrics) {
+  InitializeMetrics();
+  EXPECT_CALL(*core_, Flush(_, kStatsIno, 2)).WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*core_, Fsync(_, kStatsIno, 0, 2)).WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*core_, Release(_, kStatsIno, 2)).WillOnce(Return(Status::OK()));
+  auto failed_reply = [](Status s, auto token) {
+    token.Finish(s, 0, -1);
+    token.Finish(s, 0, -1);
+  };
+  session_->FlushAsync({}, kStatsIno, 2, failed_reply);
+  session_->FsyncAsync({}, kStatsIno, 0, 2, failed_reply);
+  session_->ReleaseAsync({}, kStatsIno, 2, failed_reply);
+  EXPECT_EQ(Metrics().opFlush.ecount.get_value(), 0u);
+  EXPECT_EQ(Metrics().opFsync.ecount.get_value(), 1u);
+  EXPECT_EQ(Metrics().opRelease.ecount.get_value(), 0u);
+  EXPECT_EQ(Metrics().opAll.ecount.get_value(), 1u);
+}
 
 TEST_F(ClientSessionLifecycleTest, StopWaitsForAdmittedOperation) {
   Pause admitted;
@@ -425,6 +750,87 @@ TEST_F(ClientSessionLifecycleTest, ConcurrentStopRunsCoreStopOnce) {
   EXPECT_TRUE(first.get().ok());
   EXPECT_TRUE(second.get().ok());
 }
+
+TEST_F(ClientSessionLifecycleTest,
+       ConcurrentStopWithConflictingHandoverModeWaitsUntilStopped) {
+  auto run = [&] {
+    Pause teardown;
+    EXPECT_CALL(*core_, Stop(true)).WillOnce([&](bool) {
+      teardown.Block();
+      return Status::OK();
+    });
+    EXPECT_CALL(*core_, Dump(_, _)).WillOnce(Return(true));
+
+    Event called;
+    std::future<Status> conflicting;
+    auto handover =
+        std::async(std::launch::async, [&] { return session_->Stop(true); });
+    auto release = MakeScopedCleanup([&] { teardown.Release(); });
+    ASSERT_TRUE(teardown.entered.Wait());
+    conflicting = std::async(std::launch::async, [&] {
+      called.Signal();
+      return session_->Stop(false);
+    });
+    ASSERT_TRUE(called.Wait());
+    EXPECT_EQ(conflicting.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    teardown.Release();
+    EXPECT_TRUE(handover.get().ok());
+    EXPECT_TRUE(conflicting.get().IsInvalidParam());
+  };
+
+  // The handover file path captures DINGOFS_BASE_DIR before main().
+  butil::ScopedTempDir dir;
+  ASSERT_TRUE(dir.CreateUniqueTempDir());
+  blockcache::ScopedEnv base("DINGOFS_BASE_DIR", dir.path().value().c_str());
+  const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto restore = MakeScopedCleanup(
+      [&] { ::testing::FLAGS_gtest_death_test_style = previous_style; });
+  ASSERT_EXIT(
+      {
+        run();
+        session_.reset();
+        EXPECT_TRUE(dir.Delete());
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(ClientSessionLifecycleTest, SupportsCheckpointConcurrentWithStopIsSafe) {
+  Pause checkpoint;
+  Pause quiescing;
+  EXPECT_CALL(*core_, SupportsCheckpoint()).WillOnce([&] {
+    checkpoint.Block();
+    return true;
+  });
+  EXPECT_CALL(*core_, OnQuiescing()).WillOnce([&] { quiescing.Block(); });
+  EXPECT_CALL(*core_, Stop(false)).WillOnce(Return(Status::OK()));
+
+  Event called;
+  std::future<Status> stop;
+  auto query = std::async(std::launch::async,
+                          [&] { return session_->SupportsCheckpoint(); });
+  auto release = MakeScopedCleanup([&] {
+    checkpoint.Release();
+    quiescing.Release();
+  });
+  ASSERT_TRUE(checkpoint.entered.Wait());
+  stop = std::async(std::launch::async, [&] {
+    called.Signal();
+    return session_->Stop();
+  });
+  ASSERT_TRUE(called.Wait());
+  EXPECT_FALSE(quiescing.entered.Wait(std::chrono::milliseconds(100)));
+  checkpoint.Release();
+  EXPECT_TRUE(query.get());
+  ASSERT_TRUE(quiescing.entered.Wait());
+  EXPECT_FALSE(session_->SupportsCheckpoint());
+  quiescing.Release();
+  EXPECT_TRUE(stop.get().ok());
+  EXPECT_FALSE(session_->SupportsCheckpoint());
+}
+
 TEST_F(ClientSessionLifecycleTest, TraceOutlivesCoreStop) {
   SetTraceStarted(true);
   EXPECT_CALL(*core_, Stop(false)).WillOnce(Invoke([&](bool) {
@@ -537,6 +943,14 @@ TEST_F(ClientSessionLifecycleTest, StartFailureCleansUpAndNeverOpensAdmission) {
   EXPECT_EQ(session_->Stop().ToString(), start.ToString());
   EXPECT_EQ(session_->Stop(true).ToString(), start.ToString());
   EXPECT_TRUE(session_->Start(DingofsConfig{}).IsInvalidParam());
+}
+
+TEST_F(ClientSessionLifecycleTest,
+       EarlyStartValidationFailureWithoutTraceManagerDoesNotCrash) {
+  ResetCreatedSession();
+  const auto start = session_->Start(DingofsConfig{});
+  EXPECT_TRUE(start.IsInvalidParam());
+  EXPECT_EQ(session_->Stop().ToString(), start.ToString());
 }
 
 TEST_F(ClientSessionLifecycleTest, CreatedStopPreventsAnyLaterStart) {
@@ -710,6 +1124,18 @@ TEST_F(ClientSessionLifecycleTest, MovedFromLeaseDoesNotChangeActiveOwnership) {
   destination.reset();
   EXPECT_TRUE(stop.get().ok());
   EXPECT_EQ(ActiveOperations(), active);
+}
+
+TEST_F(ClientSessionLifecycleTest, StopWakesBlockedWriterOnFullWriteMemPool) {
+  auto& resources = UseRealVFS();
+  auto& pool = resources.UseOnePageWritePool();
+  EXPECT_CALL(resources.Hub(), OnQuiescing()).WillOnce([&] { pool.Close(); });
+  EXPECT_CALL(resources.Hub(), Stop(false)).WillOnce(Return(Status::OK()));
+
+  uint64_t fh = 0;
+  bool keep_cache = false;
+  ASSERT_TRUE(session_->Open({}, 42, O_WRONLY, &fh, &keep_cache).ok());
+  CheckStopWakesBlockedWriter(pool, 42, fh);
 }
 
 TEST_F(ClientSessionLifecycleTest, StopWaitsForUnpublishedRealHandle) {

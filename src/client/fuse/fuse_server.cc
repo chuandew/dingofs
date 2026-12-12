@@ -34,6 +34,7 @@
 #include "client/fuse/upgrade/state_store.h"
 #include "common/directory.h"
 #include "common/helper.h"
+#include "common/options/client.h"
 #include "common/status.h"
 #include "fmt/format.h"
 #include "fuse_opt.h"
@@ -43,6 +44,9 @@ using ::dingofs::utils::BufToHexString;
 
 namespace dingofs {
 namespace client {
+DEFINE_bool(fuse_use_single_thread, false, "use single thread for libfuse");
+DEFINE_validator(fuse_use_single_thread, brpc::PassValidate);
+
 namespace fuse {
 
 // fuse mount options
@@ -52,9 +56,6 @@ DEFINE_string(fuse_mount_options, "default_permissions",
 DEFINE_string(fuse_subtype, "dingofs",
               "fuse subtype mount option; empty mounts as plain 'fuse' "
               "(required by xfstests, which expects fstype == FSTYP=fuse)");
-
-DEFINE_bool(fuse_use_single_thread, false, "use single thread for libfuse");
-DEFINE_validator(fuse_use_single_thread, brpc::PassValidate);
 
 DEFINE_bool(fuse_use_clone_fd, true, "use clone fd for libfuse");
 DEFINE_validator(fuse_use_clone_fd, brpc::PassValidate);
@@ -109,9 +110,7 @@ int FuseServer::Init(const std::string& program_name,
 FuseServer::~FuseServer() {
   unlink(fd_comm_file_.c_str());
 
-  // Join the accept loop before stopping the controller it can wake.
-  if (handover_server_) handover_server_->Stop();
-  if (handover_controller_) handover_controller_->Stop();
+  StopHandoverThreads();
 
   FreeFuseInitBuf();
   fuse_opt_free_args(&args_);
@@ -121,7 +120,8 @@ FuseServer::~FuseServer() {
   }
 
   auto fuse_state = UpgradeStateStore::GetInstance().GetFuseState();
-  if (fuse_state == FuseUpgradeState::kFuseUpgradeOld) {
+  if (exit_arbiter_.IsHandoverCommitted() ||
+      fuse_state == FuseUpgradeState::kFuseUpgradeOld) {
     LOG(INFO) << "transfer dingo-client session to others.";
   }
 }
@@ -285,6 +285,8 @@ int FuseServer::SessionLoop() {
     ProcessInitMsg();
   }
 
+  if (init_failed_) return 1;
+
   // process user request
   if (FLAGS_fuse_use_single_thread) {
     return fuse_session_loop(session_);
@@ -325,7 +327,8 @@ int FuseServer::Serve() {
 void FuseServer::SessionUnmount() {
   auto fuse_state = UpgradeStateStore::GetInstance().GetFuseState();
 
-  if (fuse_state == FuseUpgradeState::kFuseUpgradeOld) {
+  if (exit_arbiter_.IsHandoverCommitted() ||
+      fuse_state == FuseUpgradeState::kFuseUpgradeOld) {
     LOG(INFO)
         << "during the smooth upgrade process, the filesystem not unmounted";
     return;
@@ -343,16 +346,16 @@ void FuseServer::SessionUnmount() {
   }
 }
 
+void FuseServer::StopHandoverThreads() {
+  // The UDS accept thread can wake the controller until the server joins.
+  if (handover_server_) handover_server_->Stop();
+  if (handover_controller_) handover_controller_->Stop();
+}
+
 void FuseServer::DestroySession() {
   LOG(INFO) << "destroy dingo-client session.";
 
-  // Stop the handover threads BEFORE destroying the session. The controller
-  // drives the session (pause/resume/wait_drained/exit) and may still be mid
-  // handover -- e.g. an external SIGTERM/SIGINT exits the loop while a drain is
-  // in flight. Joining it here guarantees it never touches a freed session.
-  // Stop is idempotent, so the dtor's later Stop is a no-op.
-  if (handover_server_) handover_server_->Stop();
-  if (handover_controller_) handover_controller_->Stop();
+  StopHandoverThreads();
 
   if (session_ != nullptr) {
     fuse_remove_signal_handlers(session_);
@@ -365,6 +368,11 @@ void FuseServer::DestroySession() {
 // ===========================================================================
 
 int FuseServer::GetDevFd() const { return fuse_session_fd(session_); }
+
+void FuseServer::FailInit() {
+  init_failed_ = true;
+  Shutdown();
+}
 
 void FuseServer::Shutdown() {
   LOG(INFO) << "shutdown dingo-client";
@@ -383,6 +391,20 @@ void FuseServer::ExportMetrics(const std::string& key,
 // handover client live in their own files.
 // ===========================================================================
 
+namespace {
+class MountedHandoverSession final : public HandoverSessionImpl {
+ public:
+  explicit MountedHandoverSession(fuse_session* session)
+      : HandoverSessionImpl(session), session_(session) {}
+  bool IsExited() const override {
+    return session_ != nullptr && fuse_session_exited(session_) != 0;
+  }
+
+ private:
+  fuse_session* const session_;
+};
+}  // namespace
+
 void FuseServer::ArmHandoverController() {
   CHECK(handover_controller_ == nullptr) << "handover controller already armed";
 
@@ -390,12 +412,26 @@ void FuseServer::ArmHandoverController() {
   options.mountpoint = mount_option_->mount_point;
   options.drain_timeout_ms = FLAGS_fuse_hotupgrade_drain_timeout_ms;
   options.statfs_interval_ms = FLAGS_fuse_hotupgrade_statfs_interval_ms;
-  session_handover_ = std::make_unique<HandoverSessionImpl>(session_);
+  session_handover_ = std::make_unique<MountedHandoverSession>(session_);
   handover_controller_ = std::make_unique<HandoverController>(
       std::move(options), handover_server_.get(), session_handover_.get());
+  handover_controller_->SetExitArbiter(&exit_arbiter_);
   handover_controller_->Start();
   handover_server_->SetOnHandoverReady(
       [this]() { handover_controller_->RequestHandover(); });
+}
+
+void FuseServer::SetHandoverDrainHooks(
+    HandoverController::PreDrainFn pre_drain,
+    HandoverController::SimpleFn abort_drain,
+    HandoverController::SimpleFn cancel_drain) {
+  handover_controller_->SetDrainHooks(
+      std::move(pre_drain), std::move(abort_drain), std::move(cancel_drain));
+}
+
+void FuseServer::SetHandoverSupportsCheckpoint(
+    HandoverController::SupportsCheckpointFn fn) {
+  handover_controller_->SetSupportsCheckpoint(std::move(fn));
 }
 
 void FuseServer::SetHandoverCheckpoint(std::function<Status()> checkpoint) {

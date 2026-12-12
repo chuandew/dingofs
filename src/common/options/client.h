@@ -81,6 +81,8 @@ DECLARE_uint32(vfs_meta_inode_attr_ttl_s);
 DECLARE_uint32(vfs_meta_dentry_cache_ttl_s);
 
 // vfs read
+DECLARE_bool(vfs_fuse_async_read);
+DECLARE_bool(vfs_fuse_async_flush);
 DECLARE_bool(vfs_inline_submit);
 DECLARE_bool(vfs_inline_completion);
 DECLARE_bool(vfs_read_waiter_v2);

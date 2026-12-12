@@ -88,6 +88,11 @@ DEFINE_validator(vfs_meta_dentry_cache_ttl_s, brpc::PassValidate);
 DEFINE_int32(vfs_flush_thread, 4, "number of background flush threads");
 DEFINE_validator(vfs_flush_thread, brpc::PassValidate);
 
+DEFINE_bool(vfs_fuse_async_read, false,
+            "enable async libfuse reply for FuseOpRead");
+DEFINE_bool(
+    vfs_fuse_async_flush, false,
+    "enable async libfuse reply for FuseOpFsync/FuseOpFlush/FuseOpRelease");
 DEFINE_bool(vfs_inline_submit, false,
             "submit foreground flush/read inline on caller thread without "
             "FlushExecutor/ReadExecutor hop");

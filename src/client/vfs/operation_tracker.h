@@ -21,8 +21,10 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -31,10 +33,9 @@
 namespace dingofs {
 namespace client {
 
-// One-shot admission tracker. The lifecycle control plane serializes OpenOnce
-// against Close; only the elected Stop owner calls Close and WaitForDrain.
-// The tracker starts closed and cannot reopen after its one successful
-// OpenOnce.
+// Lifecycle control serializes OpenOnce, Pause, Resume and Close. OpenOnce
+// publishes the initialized runtime. A handover may temporarily pause
+// admission, while Close permanently prevents new leases.
 //
 // A lease must cover ALL protected runtime accesses, including their tails.
 // No operation or callback holding a lease may synchronously reenter Stop or
@@ -115,13 +116,19 @@ class OperationTracker {
     return Lease(this, slot);
   }
 
-  void Close() { epoch_.fetch_or(1, std::memory_order_seq_cst); }
+  void Pause();
+  void Resume();
+  void Close();
+  void NotifyDrainWaiters();
+  bool WaitForDrainUntil(std::chrono::steady_clock::time_point deadline,
+                         const std::function<bool()>& cancelled);
 
   // Call after Close, without the lifecycle mutex. Timeouts only diagnose;
   // they never authorize destruction of runtime still protected by a lease.
   void WaitForDrain();
 
  private:
+  friend class OperationTrackerTestPeer;
   static uint64_t AllocateThreadIndex();
 
   static unsigned ThreadSlot() {
@@ -156,6 +163,8 @@ class OperationTracker {
   std::array<Counter, kSlotCount> counts_{};
   std::mutex drain_mutex_;
   std::condition_variable drain_cv_;
+  bool paused_{false};
+  bool closed_{false};
   bool opened_{false};  // Accessed only by the serialized lifecycle owner.
 };
 

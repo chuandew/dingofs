@@ -34,6 +34,13 @@
 namespace dingofs {
 namespace client {
 
+class OperationTrackerTestPeer {
+ public:
+  static uint64_t Epoch(const OperationTracker& tracker) {
+    return tracker.epoch_.load(std::memory_order_seq_cst);
+  }
+};
+
 namespace {
 
 using Tracker = OperationTracker;
@@ -374,6 +381,83 @@ TEST(OperationTrackerTest, G11CloseRacingEntrantsDrainsAcceptedBodies) {
     for (auto& entrant : entrants) entrant.join();
     EXPECT_EQ(body_calls.load(std::memory_order_relaxed), drained_calls);
   });
+}
+
+TEST(OperationTrackerTest, PausedDrainWakesOnLastReturn) {
+  Tracker tracker;
+  tracker.OpenOnce();
+  auto lease = tracker.TryEnter();
+  ASSERT_TRUE(lease);
+  tracker.Pause();
+  EXPECT_FALSE(tracker.TryEnter());
+  Checkpoint waiting;
+  auto waiter = std::async(std::launch::async, [&] {
+    return tracker.WaitForDrainUntil(
+        std::chrono::steady_clock::now() + kCheckpointTimeout, [&] {
+          waiting.Hit();
+          return false;
+        });
+  });
+  waiting.Wait();
+  lease.reset();
+  EXPECT_TRUE(waiter.get());
+  tracker.Resume();
+  EXPECT_TRUE(tracker.TryEnter());
+}
+
+TEST(OperationTrackerTest, ResumeAdmitsNewEpochWhileOldLeaseReturns) {
+  Tracker tracker;
+  tracker.OpenOnce();
+  // Model an entrant descheduled between TryEnter's two epoch samples.
+  const auto before = OperationTrackerTestPeer::Epoch(tracker);
+  auto first = tracker.TryEnter();
+  tracker.Pause();
+  auto drain_now = [&] {
+    return tracker.WaitForDrainUntil(std::chrono::steady_clock::now(),
+                                     [] { return false; });
+  };
+  EXPECT_FALSE(drain_now());
+  tracker.Resume();
+  const auto after = OperationTrackerTestPeer::Epoch(tracker);
+  EXPECT_EQ(before & 1u, 0u);
+  EXPECT_EQ(after & 1u, 0u);
+  EXPECT_NE(before, after);
+  auto second = tracker.TryEnter();
+  ASSERT_TRUE(second);
+  tracker.Pause();
+  first.reset();
+  EXPECT_FALSE(drain_now());
+  second.reset();
+  EXPECT_TRUE(drain_now());
+  tracker.Close();
+  tracker.Close();
+  EXPECT_FALSE(tracker.TryEnter());
+  tracker.WaitForDrain();
+}
+
+TEST(OperationTrackerTest, CancellationWakesPausedDrainWithLiveLease) {
+  Tracker tracker;
+  tracker.OpenOnce();
+  auto lease = tracker.TryEnter();
+  ASSERT_TRUE(lease);
+  tracker.Pause();
+  std::atomic<bool> cancelled{false};
+  Checkpoint waiting;
+  const auto deadline = std::chrono::steady_clock::now() + kCheckpointTimeout;
+  auto drain = std::async(std::launch::async, [&] {
+    return tracker.WaitForDrainUntil(deadline, [&] {
+      waiting.Hit();
+      return cancelled.load();
+    });
+  });
+  waiting.Wait();
+  cancelled = true;
+  tracker.NotifyDrainWaiters();
+  EXPECT_FALSE(drain.get());
+  EXPECT_LT(std::chrono::steady_clock::now(), deadline);
+  lease.reset();
+  EXPECT_FALSE(
+      tracker.WaitForDrainUntil(deadline, [&] { return cancelled.load(); }));
 }
 
 }  // namespace

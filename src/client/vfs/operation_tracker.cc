@@ -35,9 +35,43 @@ uint64_t OperationTracker::AllocateThreadIndex() {
 }
 
 void OperationTracker::OpenOnce() {
-  CHECK(!opened_) << "Operation tracker cannot reopen";
+  CHECK(!opened_ && !closed_) << "Operation tracker cannot reopen";
   opened_ = true;
   epoch_.store(2, std::memory_order_seq_cst);
+}
+
+void OperationTracker::Pause() {
+  CHECK(opened_ && !closed_ && !paused_);
+  paused_ = true;
+  epoch_.fetch_add(1, std::memory_order_seq_cst);
+}
+
+void OperationTracker::Resume() {
+  CHECK(opened_ && !closed_ && paused_);
+  paused_ = false;
+  epoch_.fetch_add(1, std::memory_order_seq_cst);
+}
+
+void OperationTracker::Close() {
+  if (closed_) return;
+  closed_ = true;
+  if (opened_ && !paused_) epoch_.fetch_add(1, std::memory_order_seq_cst);
+  paused_ = false;
+  NotifyDrainWaiters();
+}
+
+void OperationTracker::NotifyDrainWaiters() {
+  std::lock_guard<std::mutex> lock(drain_mutex_);
+  drain_cv_.notify_all();
+}
+
+bool OperationTracker::WaitForDrainUntil(
+    std::chrono::steady_clock::time_point deadline,
+    const std::function<bool()>& cancelled) {
+  std::unique_lock<std::mutex> lock(drain_mutex_);
+  drain_cv_.wait_until(lock, deadline,
+                       [&] { return cancelled() || IsDrained(); });
+  return !cancelled() && IsDrained();
 }
 
 bool OperationTracker::IsDrained() const {

@@ -24,6 +24,7 @@
 
 #include "bvar/status.h"
 #include "client/fuse/fuse_common.h"
+#include "client/fuse/upgrade/handover_controller.h"
 #include "common/status.h"
 #include "fuse3/fuse.h"
 
@@ -55,9 +56,17 @@ class FuseServer {
 
   // Exit the session loop (fuse_session_exit).
   void Shutdown();
+  void FailInit();
 
   // Hot-upgrade coordination (the handover server/client/controller do the
   // actual work, in their own files).
+  ExitArbiter* GetExitArbiter() { return &exit_arbiter_; }
+  void StopHandoverThreads();
+  void SetHandoverDrainHooks(HandoverController::PreDrainFn pre_drain,
+                             HandoverController::SimpleFn abort_drain,
+                             HandoverController::SimpleFn cancel_drain);
+  void SetHandoverSupportsCheckpoint(
+      HandoverController::SupportsCheckpointFn fn);
   void ArmHandoverController();
   // Register the fail-able handover checkpoint run on the old process after the
   // session is drained and before it exits. A non-OK return rolls the handover
@@ -85,6 +94,7 @@ class FuseServer {
     0, nullptr, 0
   };
 
+  bool init_failed_{false};
   struct fuse_session* session_{nullptr};
   struct fuse_loop_config* config_{nullptr};
   struct MountOption* mount_option_{nullptr};
@@ -95,6 +105,7 @@ class FuseServer {
   // Manager smooth upgrade
   std::string fd_comm_file_;
 
+  ExitArbiter exit_arbiter_;
   std::unique_ptr<HandoverServer> handover_server_;
   std::unique_ptr<HandoverSessionImpl> session_handover_;
   std::unique_ptr<HandoverController> handover_controller_;
