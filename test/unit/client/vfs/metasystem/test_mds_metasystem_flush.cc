@@ -93,6 +93,25 @@ static mds::FsInfoEntry NewFsInfo() {
   return fs_info;
 }
 
+TEST(MDSMetaSystemFlushTest, MissingSessionReturnsBadFd) {
+  TraceManager trace_manager;
+  ::dingofs::client::vfs::test::MockCompactor compactor;
+  MDSMetaSystem metasystem(NewFsInfo(), ClientId(), RPC(butil::EndPoint()),
+                           trace_manager, compactor);
+  EXPECT_TRUE(metasystem.Flush(nullptr, 100, 200).IsBadFd());
+}
+
+TEST(MDSMetaSystemFlushTest, LocalAttrDeclinesNullContextForCachedInode) {
+  TraceManager trace_manager;
+  ::dingofs::client::vfs::test::MockCompactor compactor;
+  MDSMetaSystem metasystem(NewFsInfo(), ClientId(), RPC(butil::EndPoint()),
+                           trace_manager, compactor);
+  auto task = MDSMetaSystemTestPeer::PrepareRunningCommit(metasystem, 100, 200);
+  Attr attr;
+  EXPECT_FALSE(metasystem.TryGetAttrLocal(nullptr, 100, &attr));
+  MDSMetaSystemTestPeer::CompleteForCleanup(metasystem, 100, task);
+}
+
 TEST(MDSMetaSystemFlushTest, FailedAttemptTerminatesCurrentFlush) {
   TraceManager trace_manager;
   ::dingofs::client::vfs::test::MockCompactor compactor;

@@ -90,6 +90,10 @@ DEFINE_uint32(vfs_read_mempool_max_waiters, 4096,
 DEFINE_uint32(
     vfs_read_mempool_wait_timeout_ms, 2000,
     "absolute deadline in ms for read mempool async backpressure wait");
+DEFINE_int32(vfs_completion_lane_shards, 0,
+             "completion lane workers (0 selects 1-16 based on CPU count)");
+DEFINE_int32(vfs_blocking_lane_threads, 64,
+             "number of blocking lane threads for sync RPCs");
 
 DEFINE_int32(vfs_read_executor_thread, 16, "number of read executor threads");
 DEFINE_validator(vfs_read_executor_thread, brpc::PassValidate);

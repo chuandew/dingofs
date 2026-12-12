@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+add_library(vfs_lanes STATIC
+    common/completion_lane.cc
+    common/blocking_lane.cc
+    common/cleanup_executor.cc
+)
+target_link_libraries(vfs_lanes PUBLIC dingofs_utils)
+
 add_subdirectory(blockstore)
 add_subdirectory(data)
 add_subdirectory(handle)

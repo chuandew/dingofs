@@ -87,7 +87,7 @@ class LocalMetaSystem : public vfs::MetaSystem {
  public:
   LocalMetaSystem(const std::string& db_path, const std::string& fs_name,
                   const std::string& storage_info);
-  ~LocalMetaSystem() override = default;
+  ~LocalMetaSystem() override;
 
   LocalMetaSystem& operator=(const LocalMetaSystem&) = delete;
   LocalMetaSystem(const LocalMetaSystem&) = delete;
@@ -135,6 +135,7 @@ class LocalMetaSystem : public vfs::MetaSystem {
   Status ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                    std::vector<Slice>* slices, uint64_t& version) override;
   Status NewSliceId(ContextSPtr ctx, Ino ino, uint64_t* id) override;
+  bool IsWriteSliceBlocking() const override { return true; }
   Status WriteSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                     const std::vector<Slice>& slices) override;
   Status Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t offset,
@@ -187,10 +188,10 @@ class LocalMetaSystem : public vfs::MetaSystem {
   bool GetSummary(Json::Value&) override { return true; }
 
  private:
-  void SetFsStorageInfo(mds::FsInfoEntry& fs_info,
-                        const std::string& storage_info);
+  Status SetFsStorageInfo(mds::FsInfoEntry& fs_info,
+                          const std::string& storage_info);
 
-  mds::FsInfoEntry GenFsInfo();
+  Status GenFsInfo(mds::FsInfoEntry* fs_info);
 
   Status InitFsInfo();
   Status InitFsQuota();

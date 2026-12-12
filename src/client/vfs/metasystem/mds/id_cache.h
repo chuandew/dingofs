@@ -15,10 +15,15 @@
 #ifndef DINGOFS_SRC_CLIENT_VFS_META_MDS_ID_CACHE_H_
 #define DINGOFS_SRC_CLIENT_VFS_META_MDS_ID_CACHE_H_
 
+#include <bthread/mutex.h>
 #include <gflags/gflags_declare.h>
 
-#include "client/vfs/metasystem/mds/mds_client.h"
-#include "utils/concurrent/concurrent.h"
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+
+#include "common/status.h"
 
 namespace dingofs {
 namespace client {
@@ -27,27 +32,35 @@ namespace meta {
 
 DECLARE_uint32(vfs_id_cache_batch_size);
 
+class MDSClient;
+
 class IdCache {
  public:
-  IdCache(const std::string& name, MDSClient& mds_client,
-          uint32_t batch_size = FLAGS_vfs_id_cache_batch_size)
-      : name_(name), mds_client_(mds_client), batch_size_(batch_size) {}
+  using AllocateFn = std::function<Status(uint32_t size, uint64_t* id)>;
 
+  IdCache(const std::string& name, MDSClient& mds_client,
+          uint32_t batch_size = FLAGS_vfs_id_cache_batch_size);
+  IdCache(std::string name, AllocateFn allocate_fn,
+          uint32_t batch_size = FLAGS_vfs_id_cache_batch_size);
+
+  bool TryGenIDLocal(uint64_t& id);
   bool GenID(uint64_t& id);
   bool GenID(uint32_t num, uint64_t& id);
 
  private:
-  Status AllocateIds(uint32_t size);
+  bool TryTakeCachedIds(uint32_t num, uint64_t& id);
+  bool RefillAndTakeIds(uint32_t num, uint64_t& id);
 
   const std::string name_;
+  const AllocateFn allocate_fn_;
+  const uint32_t batch_size_;
 
-  MDSClient& mds_client_;
-
-  utils::RWLock lock_;
-
+  // Only refillers take rpc_mutex_. Local callers can use the old range
+  // while a larger allocation is in flight.
+  bthread::Mutex rpc_mutex_;
+  std::mutex cache_mutex_;
   uint64_t next_id_{0};
   uint64_t last_alloc_id_{0};
-  uint32_t batch_size_{0};
 };
 
 }  // namespace meta

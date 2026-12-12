@@ -34,4 +34,5 @@ target_link_libraries(vfs_metasystem_memory_lib
     absl::type_traits
     absl::optional
     absl::btree
+    absl::hash
 )

@@ -46,6 +46,8 @@ namespace dingofs {
 namespace client {
 namespace vfs {
 
+class BlockingLane;
+class CompletionLane;
 class WriterTable;  // forward decl; full include lives in vfs_hub.cc
 class WritePressureController;
 class MaintenanceManager;
@@ -60,6 +62,9 @@ class VFSHub {
   virtual Status Start(bool skip_mount) = 0;
 
   virtual Status Stop(bool skip_unmount) = 0;
+  virtual CompletionLane* GetCompletionLane() { return nullptr; }
+  virtual BlockingLane* GetBlockingLane() { return nullptr; }
+  virtual void OnQuiescing() {}
 
   virtual ClientId GetClientId() = 0;
 
@@ -183,6 +188,10 @@ class VFSHubImpl : public VFSHub {
   Executor* GetCleanupExecutor() override {
     CHECK_NOTNULL(cleanup_executor_);
     return cleanup_executor_.get();
+  }
+
+  CompletionLane* GetCompletionLane() override {
+    return completion_lane_.get();
   }
 
   Executor* GetCBExecutor() override {
@@ -311,6 +320,7 @@ class VFSHubImpl : public VFSHub {
   // dependencies are torn down.
   std::unique_ptr<Executor> write_background_executor_;
 
+  std::unique_ptr<CompletionLane> completion_lane_;
   std::unique_ptr<Executor> flush_executor_;
   std::unique_ptr<Executor> cb_executor_;
   std::unique_ptr<Executor> write_pressure_executor_;

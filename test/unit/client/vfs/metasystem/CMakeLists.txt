@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-file(GLOB TEST_VFS_METASYSTEM_SRCS "*.cc")
+file(GLOB TEST_VFS_METASYSTEM_SRCS CONFIGURE_DEPENDS "*.cc")
 add_library(test_vfs_metasystem ${TEST_VFS_METASYSTEM_SRCS})
 target_link_libraries(test_vfs_metasystem
   vfs_lib

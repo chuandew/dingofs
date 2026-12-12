@@ -19,12 +19,15 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
+#include <thread>
 
 #include "blockcache/api/memory.h"
 #include "client/vfs/blockstore/block_store_impl.h"
 #include "client/vfs/blockstore/fake_block_store.h"
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/compaction/compactor_impl.h"
 #include "client/vfs/components/maintenance_manager.h"
@@ -126,6 +129,8 @@ VFSHubImpl::~VFSHubImpl() {
   if (read_executor_ != nullptr) {
     read_executor_.reset();
   }
+
+  completion_lane_.reset();
 
   if (read_cleanup_executor_ != nullptr) {
     read_cleanup_executor_.reset();
@@ -312,6 +317,16 @@ Status VFSHubImpl::Start(bool skip_mount) {
     handle_manager_ = std::make_unique<HandleManager>(this);
     CHECK(handle_manager_ != nullptr) << "handle manager is nullptr.";
     DINGOFS_RETURN_NOT_OK(handle_manager_->Start());
+  }
+
+  {
+    int completion_shards = FLAGS_vfs_completion_lane_shards;
+    if (completion_shards == 0) {
+      completion_shards =
+          std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+    }
+    completion_lane_ = std::make_unique<CompletionLane>(completion_shards);
+    completion_lane_->Start();
   }
 
   // block store
@@ -624,6 +639,14 @@ Status VFSHubImpl::Stop(bool skip_unmount) {
   // block_store_->Shutdown() has joined those bthreads.
   if (block_store_ != nullptr) {
     block_store_->Shutdown();
+  }
+
+  if (block_accesser_ != nullptr) {
+    block_accesser_->Stop();
+  }
+
+  if (completion_lane_ != nullptr) {
+    completion_lane_->Stop();
   }
 
   // BlockStore::Shutdown has invoked every accepted upload callback. Drain

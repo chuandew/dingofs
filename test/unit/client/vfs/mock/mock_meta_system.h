@@ -53,9 +53,14 @@ class MockMetaSystem : public MetaSystem {
                uint32_t uid, uint32_t gid, uint32_t mode, int flags, Attr* attr,
                uint64_t fh),
               (override));
+  MOCK_METHOD(bool, TryFlushLocal,
+              (ContextSPtr ctx, Ino ino, uint64_t fh, Status* out), (override));
   MOCK_METHOD(Status, Flush, (ContextSPtr ctx, Ino ino, uint64_t fh),
               (override));
   MOCK_METHOD(Status, RollbackFile, (ContextSPtr ctx, Ino ino, uint64_t fh),
+              (override));
+  MOCK_METHOD(Status, TryAsyncClose,
+              (ContextSPtr ctx, Ino ino, uint64_t fh, bool* accepted),
               (override));
   MOCK_METHOD(Status, Close, (ContextSPtr ctx, Ino ino, uint64_t fh),
               (override));
@@ -91,6 +96,10 @@ class MockMetaSystem : public MetaSystem {
   MOCK_METHOD(Status, SetAttr,
               (ContextSPtr ctx, Ino ino, int set, const Attr& in_attr,
                Attr* out_attr),
+              (override));
+  MOCK_METHOD(Status, CopyFileRange,
+              (ContextSPtr, Ino, uint64_t, Ino, uint64_t, uint64_t, uint32_t,
+               uint64_t*),
               (override));
   MOCK_METHOD(Status, Fallocate,
               (ContextSPtr ctx, Ino ino, int mode, uint64_t offset,

@@ -64,6 +64,9 @@ class MetaSystem {
 
   virtual Status Init(bool skip_mount) = 0;
 
+  virtual void StopBackgroundTasks() {}
+  virtual bool SupportsCheckpoint() const { return true; }
+
   virtual void Stop(bool skip_unmount) = 0;
 
   virtual bool Dump(ContextSPtr ctx, Json::Value& value) = 0;
@@ -87,6 +90,9 @@ class MetaSystem {
                         uint32_t uid, uint32_t gid, uint32_t mode, int flags,
                         Attr* attr, uint64_t fh) = 0;
 
+  virtual bool TryFlushLocal(ContextSPtr, Ino, uint64_t, Status*) {
+    return false;
+  }
   virtual Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
 
   // Called when a user-visible data flush fails (ADR-0003): conditionally
@@ -99,7 +105,22 @@ class MetaSystem {
     return Status::OK();
   }
 
+  // Runs inline. If Close() can block, the implementation MUST override
+  // TryAsyncClose to dispatch without blocking or set *accepted = false
+  // so the caller can run Close() on the blocking lane.
+  virtual Status TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh,
+                               bool* accepted) {
+    *accepted = true;
+    return Close(ctx, ino, fh);
+  }
   virtual Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
+
+  virtual bool TryNewSliceIdLocal(uint64_t*) { return false; }
+  virtual bool TryReadSliceLocal(ContextSPtr, Ino, uint64_t, uint64_t,
+                                 std::vector<Slice>*, uint64_t*, Status*) {
+    return false;
+  }
+  virtual bool IsWriteSliceBlocking() const { return false; }
 
   /**
    * Read the slices of a file meta
@@ -174,6 +195,7 @@ class MetaSystem {
 
   virtual Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) = 0;
 
+  virtual bool TryGetAttrLocal(ContextSPtr, Ino, Attr*) { return false; }
   virtual Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) = 0;
 
   // True iff `ino` is fully in trash, i.e. ALL of its parents are trash

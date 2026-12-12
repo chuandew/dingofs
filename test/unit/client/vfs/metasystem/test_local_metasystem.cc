@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <absl/synchronization/barrier.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "client/vfs/metasystem/local/metasystem.h"
@@ -77,6 +79,103 @@ class LocalMetaSystemTest : public ::testing::Test {
   std::unique_ptr<LocalMetaSystem> meta_system_;
   bool initialized_{false};
 };
+
+TEST_F(LocalMetaSystemTest, DuplicateNamesNeverReplaceInodeOrSlices) {
+  auto& fs = *meta_system_;
+  const auto file = CreateFile("original");
+  const auto other = CreateFile("other");
+  WriteSlice(file.ino, 0, 42, 0, 4096);
+  Attr attr;
+  EXPECT_TRUE(fs.MkNod(nullptr, 1, "original", 0, 0, 0600, 0, &attr).IsExist());
+  EXPECT_TRUE(fs.MkDir(nullptr, 1, "original", 0, 0, 0700, &attr).IsExist());
+  EXPECT_TRUE(fs.Link(nullptr, other.ino, 1, "original", &attr).IsExist());
+  for (int flag : {0, O_EXCL, O_TRUNC}) {
+    EXPECT_TRUE(fs.Create(nullptr, 1, "original", 0, 0, 0600,
+                          O_CREAT | O_RDWR | flag, &attr, 1)
+                    .IsExist());
+  }
+  ASSERT_TRUE(fs.Lookup(nullptr, 1, "original", &attr).ok());
+  EXPECT_EQ(attr.ino, file.ino);
+  std::vector<Slice> slices;
+  uint64_t version = 0;
+  ASSERT_TRUE(fs.ReadSlice(nullptr, file.ino, 0, 1, &slices, version).ok());
+  ASSERT_EQ(slices.size(), 1u);
+  EXPECT_EQ(slices.front().id, 42u);
+  ASSERT_TRUE(fs.GetAttr(nullptr, other.ino, &attr).ok());
+  EXPECT_EQ(attr.nlink, other.nlink);
+}
+
+TEST_F(LocalMetaSystemTest, ConcurrentMkNodHasOneWinner) {
+  absl::Barrier start(2);
+  Status status[2];
+  Attr attrs[2];
+  auto create = [&](int i) {
+    start.Block();
+    status[i] =
+        meta_system_->MkNod(nullptr, 1, "same", 0, 0, 0600, 0, &attrs[i]);
+  };
+  std::thread peer(create, 1);
+  create(0);
+  peer.join();
+  int winner = status[0].ok() ? 0 : 1;
+  ASSERT_TRUE(status[winner].ok());
+  EXPECT_TRUE(status[1 - winner].IsExist());
+  Attr attr;
+  ASSERT_TRUE(meta_system_->Lookup(nullptr, 1, "same", &attr).ok());
+  EXPECT_EQ(attr.ino, attrs[winner].ino);
+}
+
+TEST_F(LocalMetaSystemTest, InvalidStorageReturnsInvalidParam) {
+  for (const char* config : {"path=/tmp", "storage=file", "storage=unknown",
+                             "storage=s3", "storage=rados"}) {
+    SCOPED_TRACE(config);
+    LocalMetaSystem fs(db_path_, "fresh", config);
+    const auto status = fs.Init(false);
+    EXPECT_TRUE(status.IsInvalidParam()) << status.ToString();
+  }
+}
+
+TEST_F(LocalMetaSystemTest, FailedInitAndDestructionReleaseDatabaseLock) {
+  LocalMetaSystem failed(db_path_, "retry", "storage=unknown");
+  ASSERT_TRUE(failed.Init(false).IsInvalidParam());
+  {
+    // The failed instance is still alive when the same DB is reopened.
+    LocalMetaSystem retry(db_path_, "retry", "");
+    ASSERT_TRUE(retry.Init(false).ok());
+  }
+  LocalMetaSystem reopened(db_path_, "retry", "");
+  ASSERT_TRUE(reopened.Init(false).ok());
+  reopened.Stop(false);
+}
+
+TEST_F(LocalMetaSystemTest, MissingAndUnlinkedOpenLeaveNoFileSession) {
+  auto& fs = *meta_system_;
+  const auto file = CreateFile("removed");
+  ASSERT_TRUE(fs.Unlink(nullptr, 1, "removed").ok());
+  EXPECT_TRUE(fs.Open(nullptr, file.ino, O_RDWR, 1, nullptr).IsNotFound());
+  EXPECT_TRUE(
+      fs.Open(nullptr, file.ino + 1, O_RDONLY, 2, nullptr).IsNotFound());
+  Json::Value state;
+  ASSERT_TRUE(fs.Dump(nullptr, state));
+  EXPECT_TRUE(state["file_map"].empty());
+}
+
+TEST_F(LocalMetaSystemTest, OpenDirectoryRejectsTruncateBeforeMutation) {
+  auto& fs = *meta_system_;
+  Attr dir, after;
+  ASSERT_TRUE(fs.MkDir(nullptr, 1, "dir", 0, 0, 0700, &dir).ok());
+  ASSERT_GT(dir.length, 0u);
+  for (int flags : {O_RDONLY, O_RDWR | O_TRUNC}) {
+    auto s = fs.Open(nullptr, dir.ino, flags, 1, nullptr);
+    EXPECT_EQ(s, Status::IsDirectory("directory"));
+    EXPECT_EQ(s.ToSysErrNo(), EISDIR);
+  }
+  ASSERT_TRUE(fs.GetAttr(nullptr, dir.ino, &after).ok());
+  EXPECT_EQ(after.length, dir.length);
+  Json::Value state;
+  ASSERT_TRUE(fs.Dump(nullptr, state));
+  EXPECT_TRUE(state["file_map"].empty());
+}
 
 TEST_F(LocalMetaSystemTest, OpenTruncZerosOldSlicesBeforeSparseRewrite) {
   constexpr int32_t kPageSize = 4096;

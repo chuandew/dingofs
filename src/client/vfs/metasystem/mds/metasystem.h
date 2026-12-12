@@ -83,6 +83,7 @@ class MDSMetaSystem : public vfs::MetaSystem {
 
   Status Init(bool skip_mount) override;
 
+  void StopBackgroundTasks() override;
   void Stop(bool skip_unmount) override;
 
   bool GetSummary(Json::Value& value) override;
@@ -115,17 +116,24 @@ class MDSMetaSystem : public vfs::MetaSystem {
   Status Open(ContextSPtr ctx, Ino ino, int flags, uint64_t fh,
               bool* keep_cache) override;
 
+  bool TryFlushLocal(ContextSPtr ctx, Ino ino, uint64_t fh,
+                     Status* out) override;
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
   Status RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
   Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
+  bool TryReadSliceLocal(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
+                         std::vector<Slice>* slices, uint64_t* version,
+                         Status* out) override;
   Status ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                    std::vector<Slice>* slices, uint64_t& version) override;
 
+  bool TryNewSliceIdLocal(uint64_t* id) override;
   Status NewSliceId(ContextSPtr ctx, Ino ino, uint64_t* id) override;
 
+  bool IsWriteSliceBlocking() const override { return true; }
   Status WriteSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                     const std::vector<Slice>& slices) override;
   Status Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t offset,
@@ -153,6 +161,7 @@ class MDSMetaSystem : public vfs::MetaSystem {
                  Attr* attr) override;
   Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) override;
 
+  bool TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) override;
   Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) override;
   bool IsInodeInTrash(ContextSPtr ctx, Ino ino) override;
   Status SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& attr,
@@ -330,6 +339,7 @@ class MDSMetaSystem : public vfs::MetaSystem {
 
   WarmupProcessor warmup_processor_;
 
+  std::atomic<bool> background_stopped_{true};
   std::atomic<bool> stopped_{false};
 };
 

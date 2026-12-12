@@ -15,15 +15,19 @@
 #ifndef DINGOFS_SRC_CLIENT_VFS_META_MEMORY_H_
 #define DINGOFS_SRC_CLIENT_VFS_META_MEMORY_H_
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "absl/hash/hash.h"
 #include "bthread/types.h"
 #include "client/vfs/metasystem/meta_system.h"
 #include "client/vfs/vfs_meta.h"
@@ -73,7 +77,7 @@ class OpenFileMemo {
 
   bool IsOpened(Ino ino);
   void Open(Ino ino);
-  void Close(Ino ino);
+  bool Close(Ino ino);  // True on last close.
 
  private:
   bthread_mutex_t mutex_;
@@ -106,26 +110,32 @@ class DataStorage {
 
 class FileChunkMap {
  public:
-  FileChunkMap();
-  ~FileChunkMap();
-
   Status NewSliceId(uint64_t* id);
 
   Status Read(Ino ino, uint64_t index, std::vector<Slice>* slices);
   Status Write(Ino ino, uint64_t index, const std::vector<Slice>& slices);
+  void Remove(Ino ino);
+  void Truncate(Ino ino, uint64_t new_length, uint64_t chunk_size);
 
  private:
+  friend class FileChunkMapTestPeer;
+
   struct Chunk {
     // chunk index -> slices
     std::map<uint64_t, std::vector<Slice>> slices;
   };
 
-  bthread_mutex_t mutex_;
+  static constexpr size_t kNumShards = 64;
+  struct alignas(64) Shard {
+    std::mutex mu;
+    std::unordered_map<Ino, Chunk> chunk_map;
+  };
+  Shard& GetShard(Ino ino) {
+    return shards_[absl::HashOf(ino) & (kNumShards - 1)];
+  }
 
+  std::array<Shard, kNumShards> shards_;
   std::atomic<uint64_t> slice_id_generator_{1000};
-
-  // ino -> chunk
-  std::map<uint64_t, Chunk> chunk_map_;
 };
 
 class MemoryMetaSystem;
@@ -136,9 +146,7 @@ using DirIteratorSPtr = std::shared_ptr<DirIterator>;
 class DirIterator {
  public:
   DirIterator(MemoryMetaSystem* system, Ino ino)
-      : dumy_system_(system), ino_(ino) {}
-
-  ~DirIterator();
+      : ino_(ino), meta_system_(system) {}
 
   static DirIteratorSPtr New(MemoryMetaSystem* system, Ino ino) {
     return std::make_shared<DirIterator>(system, ino);
@@ -146,11 +154,9 @@ class DirIterator {
 
   Status Seek();
 
-  bool Valid();
+  bool Valid(uint64_t offset) const { return offset < dir_entries_.size(); }
 
-  DirEntry GetValue(bool with_attr);
-
-  void Next();
+  DirEntry GetValueAt(uint64_t offset, bool with_attr);
 
   void SetDirEntries(std::vector<DirEntry>&& dir_entries);
 
@@ -160,10 +166,9 @@ class DirIterator {
   std::mutex mutex_;
 
   Ino ino_{0};
-  uint64_t offset_{0};
 
   std::vector<DirEntry> dir_entries_;
-  MemoryMetaSystem* dumy_system_{nullptr};
+  MemoryMetaSystem* meta_system_{nullptr};
 };
 
 class DirIteratorManager {
@@ -183,7 +188,7 @@ class DirIteratorManager {
 
 class MemoryMetaSystem : public vfs::MetaSystem {
  public:
-  MemoryMetaSystem();
+  explicit MemoryMetaSystem(std::string fs_name = "");
   ~MemoryMetaSystem() override;
 
   using PBInode = pb::mds::Inode;
@@ -200,6 +205,7 @@ class MemoryMetaSystem : public vfs::MetaSystem {
   };
 
   Status Init(bool skip_mount) override;
+  bool SupportsCheckpoint() const override { return false; }
   void Stop(bool skip_unmount) override;
 
   bool Dump(ContextSPtr ctx, Json::Value& value) override;
@@ -222,12 +228,18 @@ class MemoryMetaSystem : public vfs::MetaSystem {
                 uint32_t uid, uint32_t gid, uint32_t mode, int flags,
                 Attr* attr, uint64_t fh) override;
 
+  bool TryFlushLocal(ContextSPtr ctx, Ino ino, uint64_t fh,
+                     Status* out) override;
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
   Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
+  bool TryReadSliceLocal(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
+                         std::vector<Slice>* slices, uint64_t* version,
+                         Status* out) override;
   Status ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                    std::vector<Slice>* slices, uint64_t& version) override;
+  bool TryNewSliceIdLocal(uint64_t* id) override;
   Status NewSliceId(ContextSPtr ctx, Ino ino, uint64_t* id) override;
   Status WriteSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                     const std::vector<Slice>& slices) override;
@@ -256,6 +268,7 @@ class MemoryMetaSystem : public vfs::MetaSystem {
                  Attr* att) override;
   Status ReadLink(ContextSPtr ctx, Ino ino, std::string* link) override;
 
+  bool TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) override;
   Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) override;
   Status SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& in_attr,
                  Attr* out_attr) override;
@@ -283,45 +296,47 @@ class MemoryMetaSystem : public vfs::MetaSystem {
  private:
   friend class DirIterator;
 
+  const std::string fs_name_;
   pb::mds::FsInfo fs_info_;
 
   std::atomic<uint64_t> ino_generator_{1000};
   uint64_t GenIno() { return ino_generator_++; }
 
   void AddDentry(const Dentry& dentry);
-  void AddChildDentry(uint64_t parent_ino, const PBDentry& pb_dentry);
+  Status CreateFile(Ino parent, const std::string& name, uint32_t uid,
+                    uint32_t gid, uint32_t mode, uint64_t rdev, bool open,
+                    Attr* attr);
 
-  void DeleteDentry(uint64_t parent_ino);
-  void DeleteDentry(const std::string& name);
-  void DeleteChildDentry(uint64_t parent_ino, const std::string& name);
+  Status RemoveChild(Ino parent, const std::string& name, bool directory);
 
-  bool GetDentry(uint64_t parent_ino, Dentry& dentry);
   bool GetChildDentry(uint64_t parent_ino, const std::string& name,
                       PBDentry& dentry);
   bool GetAllChildDentry(uint64_t parent_ino,
                          std::vector<DirEntry>& dir_entries);
 
-  bool IsEmptyDentry(const Dentry& dentry);
-
   void AddInode(const PBInode& inode);
-  void DeleteInode(Ino ino);
   bool GetInode(Ino ino, PBInode& inode);
 
-  void UpdateInode(const PBInode& inode,
-                   const std::vector<std::string>& fields);
-  void IncInodeNlink(Ino ino);
-  void DecOrDeleteInodeNlink(Ino ino);
+  void DecOrDeleteInodeNlink(Ino ino, uint32_t count = 1);
   void UpdateXAttr(Ino ino, const std::string& name, const std::string& value);
   void RemoveXAttr(Ino ino, const std::string& name);
   void UpdateInodeLength(Ino ino, size_t length);
 
   bthread_mutex_t mutex_;
-  // name: ino
-  std::map<std::string, uint64_t> name_ino_map_;
   // parent_ino: dentry
   std::map<uint64_t, Dentry> dentry_map_;
-  // ino: inode
-  std::map<uint64_t, PBInode> inode_map_;
+
+  static constexpr size_t kInodeShards = 64;
+  struct alignas(64) InodeShard {
+    mutable std::shared_mutex mu;
+    std::unordered_map<Ino, PBInode> inodes;
+  };
+  InodeShard& GetInodeShard(Ino ino) {
+    return inode_shards_[absl::HashOf(ino) & (kInodeShards - 1)];
+  }
+  // Lock order: mutex_ (dentries) -> inode shard -> open memo or chunk
+  // shard. Hold the inode lock across open count and link count changes.
+  std::array<InodeShard, kInodeShards> inode_shards_;
 
   // for read dir
   ReadDirStateMemo read_dir_state_memo_;

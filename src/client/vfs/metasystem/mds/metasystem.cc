@@ -144,8 +144,11 @@ Status MDSMetaSystem::Init(bool skip_mount) {
   }
 
   if (!bg_executor_.Init()) {
+    bg_executor_.Stop();  // Join any workers started before Init failed.
     return Status::Internal("init bg_executor fail");
   }
+
+  background_stopped_.store(false);
 
   if (!warmup_processor_.Init()) {
     return Status::Internal("init warmup_processor fail");
@@ -171,6 +174,13 @@ Status MDSMetaSystem::Init(bool skip_mount) {
   return Status::OK();
 }
 
+void MDSMetaSystem::StopBackgroundTasks() {
+  if (background_stopped_.exchange(true)) return;
+  compact_processor_.Stop();
+  block_cache_cleaner_.Stop();
+  bg_executor_.Stop();
+}
+
 void MDSMetaSystem::Stop(bool skip_unmount) {
   LOG(INFO) << fmt::format("[meta.fs] stopping metasystem, skip_unmount({}).",
                            skip_unmount);
@@ -183,13 +193,9 @@ void MDSMetaSystem::Stop(bool skip_unmount) {
 
   batch_processor_.Stop();
 
-  compact_processor_.Stop();
-
-  block_cache_cleaner_.Stop();
+  StopBackgroundTasks();
 
   executor_.Stop();
-
-  bg_executor_.Stop();
 
   // Skipped when this is the old process handing off its session to the new
   // process.
@@ -836,14 +842,25 @@ Status MDSMetaSystem::Open(ContextSPtr ctx, Ino ino, int flags, uint64_t fh,
   return status;
 }
 
+bool MDSMetaSystem::TryFlushLocal(ContextSPtr, Ino ino, uint64_t fh,
+                                  Status* out) {
+  AssertStop();
+  auto session = file_session_map_.GetSession(ino);
+  if (!session || (session->GetFlags(fh) & O_ACCMODE) != O_RDONLY) return false;
+  *out = Status::OK();
+  return true;
+}
+
 Status MDSMetaSystem::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
   AssertStop();
 
   LOG_DEBUG << fmt::format("[meta.fs.{}.{}] flush.", ino, fh);
 
   auto file_session = file_session_map_.GetSession(ino);
-  CHECK(file_session != nullptr)
-      << fmt::format("file session is nullptr, ino({}) fh({}).", ino, fh);
+  if (file_session == nullptr) {
+    return Status::BadFd(
+        fmt::format("file session is nullptr, ino({}) fh({}).", ino, fh));
+  }
 
   uint32_t flags = file_session->GetFlags(fh);
   if ((flags & O_ACCMODE) == O_RDONLY) return Status::OK();
@@ -982,6 +999,29 @@ Status MDSMetaSystem::Close(ContextSPtr ctx, Ino ino, uint64_t fh) {
   return Status::OK();
 }
 
+static bool ReadCompletedChunk(const ChunkSetSPtr& chunks, uint64_t index,
+                               std::vector<Slice>* slices, uint64_t& version) {
+  auto chunk = chunks->Get(index);
+  if (!chunk || !chunk->IsCompleted()) return false;
+  *slices = chunk->GetAllSlice(version);
+  return true;
+}
+
+bool MDSMetaSystem::TryReadSliceLocal(ContextSPtr ctx, Ino ino, uint64_t index,
+                                      uint64_t fh, std::vector<Slice>* slices,
+                                      uint64_t* version, Status* out) {
+  AssertStop();
+  auto session = file_session_map_.GetSession(ino);
+  if (!session) return false;
+  if (!ReadCompletedChunk(session->GetChunkSet(), index, slices, *version) &&
+      (session->HasWriter() ||
+       !GetChunkFromReadCache(ino, index, slices, *version))) {
+    return false;
+  }
+  *out = Status::OK();
+  return true;
+}
+
 Status MDSMetaSystem::ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                                 uint64_t fh, std::vector<Slice>* slices,
                                 uint64_t& version) {
@@ -1023,10 +1063,7 @@ Status MDSMetaSystem::ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
 
   bool is_fetch = false;
   do {
-    auto chunk = chunk_set->Get(index);
-    if (chunk != nullptr && chunk->IsCompleted()) {
-      *slices = chunk->GetAllSlice(version);
-
+    if (ReadCompletedChunk(chunk_set, index, slices, version)) {
       LOG_DEBUG << fmt::format(
           "[meta.fs.{}.{}.{}] readslice from {}, version({}) slices({}).", ino,
           fh, index, is_fetch ? "remote" : "cache", version,
@@ -1082,6 +1119,11 @@ Status MDSMetaSystem::ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
   } while (true);
 
   return Status::OK();
+}
+
+bool MDSMetaSystem::TryNewSliceIdLocal(uint64_t* id) {
+  AssertStop();
+  return id_cache_.TryGenIDLocal(*id);
 }
 
 Status MDSMetaSystem::NewSliceId(ContextSPtr, Ino ino, uint64_t* id) {
@@ -1353,6 +1395,19 @@ Status MDSMetaSystem::ReadLink(ContextSPtr ctx, Ino ino, std::string* link) {
   }
 
   return Status::OK();
+}
+
+bool MDSMetaSystem::TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) {
+  AssertStop();
+  if (!ctx) return false;
+  auto inode = GetInodeFromCache(ino);
+  if (!inode || !inode->IsAttrFresh() ||
+      modify_time_memo_.ModifiedSince(ino, ctx->start_time_ns))
+    return false;
+  *attr = inode->ToAttr();
+  CorrectAttrLength(*attr, "read");
+  if (attr->nlink == 0 && !file_session_map_.HasSession(ino)) return false;
+  return true;
 }
 
 Status MDSMetaSystem::GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {

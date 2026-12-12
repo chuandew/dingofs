@@ -33,6 +33,7 @@
 #include "leveldb/options.h"
 #include "leveldb/write_batch.h"
 #include "mds/common/codec.h"
+#include "utils/scoped_cleanup.h"
 #include "utils/uuid.h"
 
 namespace dingofs {
@@ -194,6 +195,13 @@ LocalMetaSystem::LocalMetaSystem(const std::string& db_path,
       storage_info_(storage_info),
       inode_cache_(meta::InodeCache::New(kFsId)) {}  // NOLINT
 
+LocalMetaSystem::~LocalMetaSystem() {
+  if (db_) {
+    crontab_manager_.Stop();
+    CloseLevelDB();
+  }
+}
+
 Status LocalMetaSystem::Init(bool /*skip_mount*/) {
   std::string db_path = fmt::format("{}/{}", db_path_, fs_name_);
   // create db path if not exist
@@ -205,6 +213,11 @@ Status LocalMetaSystem::Init(bool /*skip_mount*/) {
   if (!OpenLevelDB(db_path)) {
     return Status::Internal("open leveldb fail.");
   }
+
+  bool initialized = false;
+  SCOPED_CLEANUP({
+    if (!initialized) CloseLevelDB();
+  });
 
   if (!InitIdGenerators()) {
     return Status::Internal("init id generators fail.");
@@ -223,6 +236,7 @@ Status LocalMetaSystem::Init(bool /*skip_mount*/) {
     return Status::Internal("init crontab fail.");
   }
 
+  initialized = true;
   return Status::OK();
 }
 
@@ -230,6 +244,7 @@ void LocalMetaSystem::Stop(bool /*skip_unmount*/) {
   crontab_manager_.Stop();
 
   CloseLevelDB();
+
 }
 
 bool LocalMetaSystem::Dump(ContextSPtr, Json::Value& value) {
@@ -316,9 +331,14 @@ Status LocalMetaSystem::MkNod(ContextSPtr, Ino parent, const std::string& name,
   {
     utils::WriteLockGuard lk(lock_);
 
+    const auto dentry_key = MetaCodec::EncodeDentryKey(fs_id, parent, name);
     std::string value;
+    auto status = Get(dentry_key, value);
+    if (status.ok()) return Status::Exist(pb::error::EEXISTED, "file exists");
+    if (!status.IsNotFound()) return status;
+
     std::string parent_inode_key = MetaCodec::EncodeInodeKey(fs_id, parent);
-    auto status = Get(parent_inode_key, value);
+    status = Get(parent_inode_key, value);
     if (!status.ok()) return status;
     CHECK(!value.empty()) << "not found parent inode.";
 
@@ -331,8 +351,7 @@ Status LocalMetaSystem::MkNod(ContextSPtr, Ino parent, const std::string& name,
     std::vector<KeyValue> kvs = {
         {KeyValue::OpType::kPut, MetaCodec::EncodeInodeKey(fs_id, ino),
          MetaCodec::EncodeInodeValue(attr_entry)},
-        {KeyValue::OpType::kPut,
-         MetaCodec::EncodeDentryKey(fs_id, parent, name),
+        {KeyValue::OpType::kPut, dentry_key,
          MetaCodec::EncodeDentryValue(dentry_entry)},
         {KeyValue::OpType::kPut, parent_inode_key,
          MetaCodec::EncodeInodeValue(parent_attr_entry)},
@@ -365,12 +384,6 @@ Status LocalMetaSystem::Open(ContextSPtr, Ino ino, int flags, uint64_t, bool*) {
   // O_NONBLOCK	        04000
   // O_SYNC	         04010000
   // O_ASYNC	         020000
-  if ((flags & O_TRUNC) && !(flags & O_WRONLY || flags & O_RDWR)) {
-    return Status::NoPermission("O_TRUNC without O_WRONLY or O_RDWR");
-  }
-
-  open_file_memo_.Open(ino);
-
   int64_t file_length = 0;
   AttrEntry attr_entry;
   {
@@ -380,11 +393,17 @@ Status LocalMetaSystem::Open(ContextSPtr, Ino ino, int flags, uint64_t, bool*) {
     std::string value;
     std::string inode_key = MetaCodec::EncodeInodeKey(fs_info_.fs_id(), ino);
     auto status = Get(inode_key, value);
+    if (!status.ok()) return status;
 
     attr_entry = MetaCodec::DecodeInodeValue(value);
+    if (attr_entry.type() == pb::mds::FileType::DIRECTORY) {
+      return Status::IsDirectory("cannot open directory as file");
+    }
     std::vector<KeyValue> kvs;
-
     if (flags & O_TRUNC) {
+      if (!(flags & (O_WRONLY | O_RDWR))) {
+        return Status::NoPermission("O_TRUNC without O_WRONLY or O_RDWR");
+      }
       file_length = attr_entry.length();
       status =
           AppendZeroSlicesToExistingChunks(fs_id, ino, 0, file_length, kvs);
@@ -405,6 +424,7 @@ Status LocalMetaSystem::Open(ContextSPtr, Ino ino, int flags, uint64_t, bool*) {
                    MetaCodec::EncodeInodeValue(attr_entry)});
     status = Put(kvs);
     if (!status.ok()) return status;
+    open_file_memo_.Open(ino);
   }
 
   PutInodeToCache(attr_entry);
@@ -642,9 +662,14 @@ Status LocalMetaSystem::MkDir(ContextSPtr, Ino parent, const std::string& name,
   {
     utils::WriteLockGuard lk(lock_);
 
+    const auto dentry_key = MetaCodec::EncodeDentryKey(fs_id, parent, name);
     std::string value;
+    auto status = Get(dentry_key, value);
+    if (status.ok()) return Status::Exist(pb::error::EEXISTED, "file exists");
+    if (!status.IsNotFound()) return status;
+
     std::string parent_inode_key = MetaCodec::EncodeInodeKey(fs_id, parent);
-    auto status = Get(parent_inode_key, value);
+    status = Get(parent_inode_key, value);
     if (!status.ok()) return status;
     CHECK(!value.empty()) << "not found parent inode.";
 
@@ -658,8 +683,7 @@ Status LocalMetaSystem::MkDir(ContextSPtr, Ino parent, const std::string& name,
     std::vector<KeyValue> kvs = {
         {KeyValue::OpType::kPut, MetaCodec::EncodeInodeKey(fs_id, ino),
          MetaCodec::EncodeInodeValue(attr_entry)},
-        {KeyValue::OpType::kPut,
-         MetaCodec::EncodeDentryKey(fs_id, parent, name),
+        {KeyValue::OpType::kPut, dentry_key,
          MetaCodec::EncodeDentryValue(dentry_entry)},
         {KeyValue::OpType::kPut, parent_inode_key,
          MetaCodec::EncodeInodeValue(parent_attr_entry)},
@@ -811,10 +835,16 @@ Status LocalMetaSystem::Link(ContextSPtr, Ino ino, Ino new_parent,
   {
     utils::WriteLockGuard lk(lock_);
 
-    // get inode
+    const auto dentry_key =
+        MetaCodec::EncodeDentryKey(fs_id, new_parent, new_name);
     std::string value;
+    auto status = Get(dentry_key, value);
+    if (status.ok()) return Status::Exist(pb::error::EEXISTED, "file exists");
+    if (!status.IsNotFound()) return status;
+
+    // get inode
     std::string inode_key = MetaCodec::EncodeInodeKey(fs_id, ino);
-    auto status = Get(inode_key, value);
+    status = Get(inode_key, value);
     if (!status.ok()) return status;
 
     attr_entry = MetaCodec::DecodeInodeValue(value);
@@ -850,8 +880,7 @@ Status LocalMetaSystem::Link(ContextSPtr, Ino ino, Ino new_parent,
     std::vector<KeyValue> kvs = {
         {KeyValue::OpType::kPut, inode_key,
          MetaCodec::EncodeInodeValue(attr_entry)},
-        {KeyValue::OpType::kPut,
-         MetaCodec::EncodeDentryKey(fs_id, new_parent, new_name),
+        {KeyValue::OpType::kPut, dentry_key,
          MetaCodec::EncodeDentryValue(dentry_entry)},
         {KeyValue::OpType::kPut, parent_inode_key,
          MetaCodec::EncodeInodeValue(parent_attr_entry)},
@@ -1723,13 +1752,13 @@ bool LocalMetaSystem::GetDescription(Json::Value& value) {
   return true;
 }
 
-void LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
-                                       const std::string& storage_info) {
+Status LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
+                                         const std::string& storage_info) {
   LOG(INFO) << "generate storage info from: " << storage_info;
 
   auto storage_info_map = ParseStorageInfo(storage_info);
 
-  if (storage_info_map.empty()) {  // use default storage path
+  if (storage_info.empty()) {  // use default storage path
     fs_info.set_fs_type(pb::mds::FsType::LOCALFILE);
     auto* file_info = fs_info.mutable_extra()->mutable_file_info();
     auto data_path = fmt::format("{}/{}", GetDefaultDir(kDataDir), fs_name_);
@@ -1737,21 +1766,20 @@ void LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
 
     file_info->set_path(data_path);
 
-    return;
+    return Status::OK();
   }
 
   auto storage_it = storage_info_map.find("storage");
   if (storage_it == storage_info_map.end()) {
-    LOG(FATAL) << "storage info missing storage type, storage_info: "
-               << storage_info_;
+    return Status::InvalidParam("storage info missing storage type");
   }
 
   if (storage_it->second == "file") {  // local storage
     for (const auto& param : kLocalParams) {
       auto it = storage_info_map.find(param);
       if (it == storage_info_map.end() || it->second.empty()) {
-        LOG(FATAL) << "Localfile storage missing required param: " << param
-                   << ", storage_info: " << storage_info;
+        return Status::InvalidParam(
+            "Localfile storage missing required param: " + param);
       }
     }
 
@@ -1764,8 +1792,8 @@ void LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
     for (const auto& param : kS3Params) {
       auto it = storage_info_map.find(param);
       if (it == storage_info_map.end() || it->second.empty()) {
-        LOG(FATAL) << "S3 storage missing required param: " << param
-                   << ", storage_info: " << storage_info;
+        return Status::InvalidParam(
+            "S3 storage missing required param: " + param);
       }
     }
 
@@ -1780,8 +1808,8 @@ void LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
     for (const auto& param : kRadosParams) {
       auto it = storage_info_map.find(param);
       if (it == storage_info_map.end() || it->second.empty()) {
-        LOG(FATAL) << "Rados storage missing required param: " << param
-                   << ", storage_info: " << storage_info;
+        return Status::InvalidParam(
+            "Rados storage missing required param: " + param);
       }
     }
 
@@ -1793,36 +1821,32 @@ void LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
     rados_info->set_pool_name(storage_info_map["pool"]);
     rados_info->set_cluster_name(storage_info_map["cluster"]);
   } else {
-    LOG(FATAL) << "unknown storage type: " << storage_it->second
-               << ", storage_info: " << storage_info;
+    return Status::InvalidParam("unknown storage type: " + storage_it->second);
   }
+  return Status::OK();
 }
 
-mds::FsInfoEntry LocalMetaSystem::GenFsInfo() {
-  mds::FsInfoEntry fs_info;
-
-  fs_info.set_fs_id(kFsId);
-  fs_info.set_fs_name(fs_name_);
-  fs_info.set_root_ino(kRootIno);
-  fs_info.set_status(pb::mds::FsStatus::NORMAL);
-  fs_info.set_block_size(kBlockSize);
-  fs_info.set_chunk_size(kChunkSize);
-  fs_info.set_enable_dir_stats(false);
+Status LocalMetaSystem::GenFsInfo(mds::FsInfoEntry* fs_info) {
+  fs_info->set_fs_id(kFsId);
+  fs_info->set_fs_name(fs_name_);
+  fs_info->set_root_ino(kRootIno);
+  fs_info->set_status(pb::mds::FsStatus::NORMAL);
+  fs_info->set_block_size(kBlockSize);
+  fs_info->set_chunk_size(kChunkSize);
+  fs_info->set_enable_dir_stats(false);
   const char* owner = std::getenv("USER");
-  fs_info.set_owner(owner == nullptr ? "" : owner);
-  fs_info.set_capacity(INT64_MAX);
-  fs_info.set_recycle_time_hour(24);
-  fs_info.set_create_time_s(utils::Timestamp());
-  fs_info.set_last_update_time_ns(utils::TimestampNs());
-  fs_info.set_uuid(utils::GenerateUUID());
+  fs_info->set_owner(owner == nullptr ? "" : owner);
+  fs_info->set_capacity(INT64_MAX);
+  fs_info->set_recycle_time_hour(24);
+  fs_info->set_create_time_s(utils::Timestamp());
+  fs_info->set_last_update_time_ns(utils::TimestampNs());
+  fs_info->set_uuid(utils::GenerateUUID());
 
-  fs_info.set_version(1);
+  fs_info->set_version(1);
 
-  fs_info.set_status(pb::mds::FsStatus::NORMAL);
+  fs_info->set_status(pb::mds::FsStatus::NORMAL);
 
-  SetFsStorageInfo(fs_info, storage_info_);
-
-  return fs_info;
+  return SetFsStorageInfo(*fs_info, storage_info_);
 }
 
 Status LocalMetaSystem::InitFsInfo() {
@@ -1838,7 +1862,8 @@ Status LocalMetaSystem::InitFsInfo() {
   }
 
   // not found, create new fs_info
-  fs_info_ = GenFsInfo();
+  status = GenFsInfo(&fs_info_);
+  if (!status.ok()) return status;
 
   // write to leveldb
   std::vector<KeyValue> kvs = {

@@ -63,6 +63,9 @@ class MetaWrapper {
     return s;
   }
 
+  void StopBackgroundTasks() { target_->StopBackgroundTasks(); }
+  bool SupportsCheckpoint() const { return target_->SupportsCheckpoint(); }
+
   // Idempotent: shields the underlying (unbounded) FlushAllFile and the batch
   // processor join from any repeated Stop().
   void Stop(bool skip_unmount) {
@@ -106,10 +109,18 @@ class MetaWrapper {
     return target_->Create(ctx, parent, name, uid, gid, mode, flags, attr, fh);
   }
 
+  bool TryFlushLocal(ContextSPtr ctx, Ino ino, uint64_t fh, Status* out) {
+    return target_->TryFlushLocal(ctx, ino, fh, out);
+  }
+
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh);
 
   Status RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
     return target_->RollbackFile(ctx, ino, fh);
+  }
+
+  Status TryAsyncClose(ContextSPtr ctx, Ino ino, uint64_t fh, bool* accepted) {
+    return target_->TryAsyncClose(ctx, ino, fh, accepted);
   }
 
   Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) {
@@ -157,6 +168,10 @@ class MetaWrapper {
     return target_->ReadLink(ctx, ino, link);
   }
 
+  bool TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) {
+    return target_->TryGetAttrLocal(ctx, ino, attr);
+  }
+
   Status GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
     return target_->GetAttr(ctx, ino, attr);
   }
@@ -198,10 +213,23 @@ class MetaWrapper {
     return target_->Rename(ctx, old_parent, old_name, new_parent, new_name);
   }
 
+  bool TryReadSliceLocal(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
+                         std::vector<Slice>* slices, uint64_t* version,
+                         Status* out) {
+    return target_->TryReadSliceLocal(ctx, ino, index, fh, slices, version,
+                                      out);
+  }
+
   Status ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                    std::vector<Slice>* slices, uint64_t& version);
 
+  bool TryNewSliceIdLocal(uint64_t* id) {
+    return target_->TryNewSliceIdLocal(id);
+  }
+
   Status NewSliceId(ContextSPtr ctx, Ino ino, uint64_t* id);
+
+  bool IsWriteSliceBlocking() const { return target_->IsWriteSliceBlocking(); }
 
   Status WriteSlice(ContextSPtr ctx, Ino ino, uint64_t index, uint64_t fh,
                     const std::vector<Slice>& slices);

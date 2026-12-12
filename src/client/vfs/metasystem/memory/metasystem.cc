@@ -16,11 +16,16 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bthread/mutex.h"
@@ -136,20 +141,16 @@ void OpenFileMemo::Open(Ino ino) {
   file_map_[ino] = state;
 }
 
-void OpenFileMemo::Close(Ino ino) {
+bool OpenFileMemo::Close(Ino ino) {
   BAIDU_SCOPED_LOCK(mutex_);
 
   auto iter = file_map_.find(ino);
-  if (iter == file_map_.end()) {
-    return;
-  }
+  if (iter == file_map_.end()) return false;
 
   CHECK_GT(iter->second.ref_count, 0);
-  iter->second.ref_count--;
-
-  if (iter->second.ref_count == 0) {
-    file_map_.erase(iter);
-  }
+  if (--iter->second.ref_count != 0) return false;
+  file_map_.erase(iter);
+  return true;
 }
 
 DataStorage::DataStorage() {
@@ -216,52 +217,70 @@ bool DataStorage::GetLength(Ino ino, size_t& length) {
   return true;
 }
 
-FileChunkMap::FileChunkMap() {
-  CHECK(bthread_mutex_init(&mutex_, nullptr) == 0) << "init mutex fail.";
-}
-
-FileChunkMap::~FileChunkMap() {
-  CHECK(bthread_mutex_destroy(&mutex_) == 0) << "destroy mutex fail.";
-}
-
 Status FileChunkMap::NewSliceId(uint64_t* id) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  *id = slice_id_generator_.fetch_add(1);
-
+  *id = slice_id_generator_.fetch_add(1, std::memory_order_relaxed);
   return Status::OK();
 }
 
 Status FileChunkMap::Read(Ino ino, uint64_t index, std::vector<Slice>* slices) {
-  BAIDU_SCOPED_LOCK(mutex_);
+  auto& shard = GetShard(ino);
+  std::lock_guard lock(shard.mu);
 
-  auto it = chunk_map_.find(ino);
-  if (it == chunk_map_.end()) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found chunk");
+  auto it = shard.chunk_map.find(ino);
+  if (it == shard.chunk_map.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found chunk");
   }
 
-  *slices = it->second.slices[index];
+  const auto slice_it = it->second.slices.find(index);
+  if (slice_it == it->second.slices.end()) {
+    slices->clear();
+    return Status::OK();
+  }
+  *slices = slice_it->second;
 
   return Status::OK();
 }
 
 Status FileChunkMap::Write(Ino ino, uint64_t index,
                            const std::vector<Slice>& slices) {
-  BAIDU_SCOPED_LOCK(mutex_);
-  auto it = chunk_map_.find(ino);
-  if (it == chunk_map_.end()) {
-    Chunk chunk;
-    chunk.slices[index] = slices;
-    chunk_map_[ino] = chunk;
-  } else {
-    auto& mut_slices = it->second.slices[index];
-    mut_slices.insert(mut_slices.end(), slices.begin(), slices.end());
-  }
+  auto& shard = GetShard(ino);
+  std::lock_guard lock(shard.mu);
+  auto& dest = shard.chunk_map[ino].slices[index];
+  dest.insert(dest.end(), slices.begin(), slices.end());
 
   return Status::OK();
 }
 
-MemoryMetaSystem::MemoryMetaSystem() {
+void FileChunkMap::Remove(Ino ino) {
+  auto& shard = GetShard(ino);
+  std::lock_guard lock(shard.mu);
+  shard.chunk_map.erase(ino);
+}
+
+void FileChunkMap::Truncate(Ino ino, uint64_t new_length, uint64_t chunk_size) {
+  auto& shard = GetShard(ino);
+  std::lock_guard lock(shard.mu);
+  auto it = shard.chunk_map.find(ino);
+  if (it == shard.chunk_map.end()) return;
+
+  auto& chunks = it->second.slices;
+  const uint64_t keep_chunk = new_length / chunk_size;
+  const uint64_t keep_pos = new_length % chunk_size;
+  chunks.erase(keep_pos ? chunks.upper_bound(keep_chunk)
+                        : chunks.lower_bound(keep_chunk),
+               chunks.end());
+  if (keep_pos == 0) return;
+  auto tail = chunks.find(keep_chunk);
+  if (tail == chunks.end()) return;
+  // Mask the discarded suffix even if a later grow covers the whole chunk.
+  Slice zero;
+  zero.pos = static_cast<int32_t>(keep_pos);
+  zero.len = static_cast<int32_t>(chunk_size - keep_pos);
+  tail->second.push_back(zero);
+}
+
+MemoryMetaSystem::MemoryMetaSystem(std::string fs_name)
+    : fs_name_(std::move(fs_name)) {
   CHECK(bthread_mutex_init(&mutex_, nullptr) == 0) << "init mutex fail.";
 }
 
@@ -269,11 +288,11 @@ MemoryMetaSystem::~MemoryMetaSystem() {
   CHECK(bthread_mutex_destroy(&mutex_) == 0) << "destroy mutex fail.";
 }
 
-static pb::mds::FsInfo GenFsInfo() {
+static pb::mds::FsInfo GenFsInfo(const std::string& fs_name) {
   pb::mds::FsInfo fs_info;
 
   fs_info.set_fs_id(kFsID);
-  fs_info.set_fs_name(FLAGS_vfs_memory_fs_name);
+  fs_info.set_fs_name(!fs_name.empty() ? fs_name : FLAGS_vfs_memory_fs_name);
   fs_info.set_block_size(kDefaultBlockSize);
   fs_info.set_chunk_size(kDefaultChunkSize);
   fs_info.set_fs_type(pb::mds::FsType::S3);
@@ -339,7 +358,7 @@ static MemoryMetaSystem::PBDentry GenDentry(uint32_t fs_id, Ino parent_ino,
 
 Status MemoryMetaSystem::Init(bool /*skip_mount*/) {
   // create fs
-  fs_info_ = GenFsInfo();
+  fs_info_ = GenFsInfo(fs_name_);
 
   // create root inode
   auto inode =
@@ -414,12 +433,12 @@ Status MemoryMetaSystem::Lookup(ContextSPtr ctx, Ino parent,
                                 const std::string& name, Attr* attr) {
   PBDentry dentry;
   if (!GetChildDentry(parent, name, dentry)) {
-    return Status::NotExist("not found dentry");
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found dentry");
   }
 
   PBInode inode;
   if (!GetInode(dentry.ino(), inode)) {
-    return Status::NotExist("not found dentry");
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found dentry");
   }
 
   *attr = ToAttr(inode);
@@ -431,11 +450,22 @@ Status MemoryMetaSystem::MkNod(ContextSPtr ctx, Ino parent,
                                const std::string& name, uint32_t uid,
                                uint32_t gid, uint32_t mode, uint64_t rdev,
                                Attr* attr) {
+  return CreateFile(parent, name, uid, gid, mode, rdev, /*open=*/false, attr);
+}
+
+Status MemoryMetaSystem::CreateFile(Ino parent, const std::string& name,
+                                    uint32_t uid, uint32_t gid, uint32_t mode,
+                                    uint64_t rdev, bool open, Attr* attr) {
   uint32_t fs_id = fs_info_.fs_id();
 
-  Dentry dentry;
-  if (!GetDentry(parent, dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found parent dentry");
+  BAIDU_SCOPED_LOCK(mutex_);
+  auto it = dentry_map_.find(parent);
+  if (it == dentry_map_.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found parent dentry");
+  }
+  auto& children = it->second.children;
+  if (children.count(name)) {
+    return Status::Exist(pb::error::EEXISTED, "file exists");
   }
 
   Ino ino = GenIno();
@@ -445,10 +475,12 @@ Status MemoryMetaSystem::MkNod(ContextSPtr ctx, Ino parent,
   inode.set_gid(gid);
   inode.set_rdev(rdev);
 
-  auto pb_dentry = GenDentry(fs_id, parent, ino, name, pb::mds::FileType::FILE);
-
-  AddChildDentry(parent, pb_dentry);
-  AddInode(inode);
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
+  shard.inodes.emplace(ino, inode);
+  if (open) open_file_memo_.Open(ino);
+  children.emplace(
+      name, GenDentry(fs_id, parent, ino, name, pb::mds::FileType::FILE));
 
   *attr = ToAttr(inode);
 
@@ -457,13 +489,29 @@ Status MemoryMetaSystem::MkNod(ContextSPtr ctx, Ino parent,
 
 Status MemoryMetaSystem::Open(ContextSPtr ctx, Ino ino, int flags, uint64_t fh,
                               bool*) {
-  if (open_file_memo_.IsOpened(ino)) {
-    open_file_memo_.Open(ino);
-    return Status::OK();
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock write_lock(shard.mu, std::defer_lock);
+  std::shared_lock read_lock(shard.mu, std::defer_lock);
+  if (flags & O_TRUNC) {
+    write_lock.lock();
+  } else {
+    read_lock.lock();
   }
-
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
+  }
+  if (it->second.type() == pb::mds::FileType::DIRECTORY) {
+    return Status::IsDirectory("cannot open directory as file");
+  }
+  if (flags & O_TRUNC) {
+    file_chunk_map_.Truncate(ino, 0, fs_info_.chunk_size());
+    const uint64_t now = CurrentTimestamp();
+    it->second.set_length(0);
+    it->second.set_mtime(now);
+    it->second.set_ctime(now);
+  }
   open_file_memo_.Open(ino);
-
   return Status::OK();
 }
 
@@ -471,9 +519,12 @@ Status MemoryMetaSystem::Create(ContextSPtr ctx, Ino parent,
                                 const std::string& name, uint32_t uid,
                                 uint32_t gid, uint32_t mode, int flags,
                                 Attr* attr, uint64_t fh) {
-  DINGOFS_RETURN_NOT_OK(MkNod(ctx, parent, name, uid, gid, mode, 0, attr));
-  bool keep_cache = true;
-  return Open(ctx, attr->ino, flags, fh, &keep_cache);
+  return CreateFile(parent, name, uid, gid, mode, 0, /*open=*/true, attr);
+}
+
+bool MemoryMetaSystem::TryFlushLocal(ContextSPtr, Ino, uint64_t, Status* out) {
+  *out = Status::OK();
+  return true;
 }
 
 Status MemoryMetaSystem::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
@@ -481,19 +532,43 @@ Status MemoryMetaSystem::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
 }
 
 Status MemoryMetaSystem::Close(ContextSPtr ctx, Ino ino, uint64_t fh) {
-  if (!open_file_memo_.IsOpened(ino)) {
-    return Status::OK();
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
+  if (!open_file_memo_.Close(ino)) return Status::OK();
+  auto it = shard.inodes.find(ino);
+  if (it != shard.inodes.end() && it->second.nlink() == 0) {
+    file_chunk_map_.Remove(ino);
+    shard.inodes.erase(it);
   }
 
-  open_file_memo_.Close(ino);
-
   return Status::OK();
+}
+
+bool MemoryMetaSystem::TryReadSliceLocal(ContextSPtr ctx, Ino ino,
+                                         uint64_t index, uint64_t fh,
+                                         std::vector<Slice>* slices,
+                                         uint64_t* version, Status* out) {
+  *out = ReadSlice(ctx, ino, index, fh, slices, *version);
+  return true;
 }
 
 Status MemoryMetaSystem::ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                                    uint64_t fh, std::vector<Slice>* slices,
                                    uint64_t& version) {
-  return file_chunk_map_.Read(ino, index, slices);
+  version = 0;
+  Status status = file_chunk_map_.Read(ino, index, slices);
+  if (!status.IsNotFound()) return status;
+
+  // A sparse file can grow without ever allocating a chunk.
+  const auto& shard = GetInodeShard(ino);
+  std::shared_lock lock(shard.mu);
+  if (!shard.inodes.count(ino)) return status;
+  slices->clear();
+  return Status::OK();
+}
+
+bool MemoryMetaSystem::TryNewSliceIdLocal(uint64_t* id) {
+  return file_chunk_map_.NewSliceId(id).ok();
 }
 
 Status MemoryMetaSystem::NewSliceId(ContextSPtr ctx, Ino ino, uint64_t* id) {
@@ -503,15 +578,6 @@ Status MemoryMetaSystem::NewSliceId(ContextSPtr ctx, Ino ino, uint64_t* id) {
 Status MemoryMetaSystem::WriteSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                                     uint64_t fh,
                                     const std::vector<Slice>& slices) {
-  PBInode inode;
-  if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
-  }
-
-  DINGOFS_RETURN_NOT_OK(file_chunk_map_.Write(ino, index, slices));
-
-  std::vector<std::string> update_fields;
-
   const uint64_t chunk_start = index * fs_info_.chunk_size();
   uint64_t new_max_length = 0;
   for (const auto& slice : slices) {
@@ -520,23 +586,41 @@ Status MemoryMetaSystem::WriteSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                  chunk_start + static_cast<uint64_t>(slice.pos) + slice.len);
   }
 
-  if (new_max_length > inode.length()) {
-    inode.set_length(new_max_length);
-    update_fields.push_back("length");
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
   }
-
-  uint64_t now_timestamp = CurrentTimestamp();
-
-  inode.set_mtime(now_timestamp);
-  inode.set_ctime(now_timestamp);
-
-  UpdateInode(inode, update_fields);
-
+  DINGOFS_RETURN_NOT_OK(file_chunk_map_.Write(ino, index, slices));
+  auto& inode = it->second;
+  const uint64_t now = CurrentTimestamp();
+  inode.set_mtime(now);
+  inode.set_ctime(now);
+  inode.set_length(std::max(inode.length(), new_max_length));
   return Status::OK();
 }
 
 Status MemoryMetaSystem::Write(ContextSPtr ctx, Ino ino, const char* buf,
                                uint64_t offset, uint64_t size, uint64_t fh) {
+  const uint64_t end = size > UINT64_MAX - offset ? UINT64_MAX : offset + size;
+  auto& shard = GetInodeShard(ino);
+  {
+    std::shared_lock lock(shard.mu);
+    auto it = shard.inodes.find(ino);
+    if (it == shard.inodes.end()) {
+      return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
+    }
+    if (end <= it->second.length()) return Status::OK();
+  }
+
+  // Publish logical EOF for the next append before WriteSlice runs.
+  std::unique_lock lock(shard.mu);
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
+  }
+  if (end > it->second.length()) it->second.set_length(end);
   return Status::OK();
 }
 
@@ -545,9 +629,14 @@ Status MemoryMetaSystem::MkDir(ContextSPtr ctx, Ino parent,
                                uint32_t gid, uint32_t mode, Attr* attr) {
   uint32_t fs_id = fs_info_.fs_id();
 
-  Dentry parent_dentry;
-  if (!GetDentry(parent, parent_dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found parent dentry");
+  BAIDU_SCOPED_LOCK(mutex_);
+  auto it = dentry_map_.find(parent);
+  if (it == dentry_map_.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found parent dentry");
+  }
+  auto& children = it->second.children;
+  if (children.count(name)) {
+    return Status::Exist(pb::error::EEXISTED, "dir exists");
   }
 
   Ino ino = GenIno();
@@ -559,12 +648,9 @@ Status MemoryMetaSystem::MkDir(ContextSPtr ctx, Ino parent,
   auto pb_dentry =
       GenDentry(fs_id, parent, ino, name, pb::mds::FileType::DIRECTORY);
 
-  Dentry dentry;
-  dentry.dentry = pb_dentry;
-
-  AddChildDentry(parent, pb_dentry);
-  AddDentry(dentry);
   AddInode(inode);
+  dentry_map_[ino].dentry = pb_dentry;
+  children.emplace(name, std::move(pb_dentry));
 
   *attr = ToAttr(inode);
 
@@ -573,32 +659,7 @@ Status MemoryMetaSystem::MkDir(ContextSPtr ctx, Ino parent,
 
 Status MemoryMetaSystem::RmDir(ContextSPtr ctx, Ino parent,
                                const std::string& name) {
-  Dentry parent_dentry;
-  if (!GetDentry(parent, parent_dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found parent dentry");
-  }
-
-  PBDentry pb_dentry;
-  if (!GetChildDentry(parent, name, pb_dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND,
-                            "not found dentry at parent");
-  }
-
-  Dentry dentry;
-  if (!GetDentry(pb_dentry.ino(), dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found dentry");
-  }
-
-  if (!IsEmptyDentry(dentry)) {
-    return Status::Internal(pb::error::ENOT_EMPTY, "not empty dentry");
-  }
-
-  DeleteDentry(name);
-  DeleteChildDentry(parent, name);
-
-  DeleteInode(pb_dentry.ino());
-
-  return Status::OK();
+  return RemoveChild(parent, name, /*directory=*/true);
 }
 
 Status MemoryMetaSystem::OpenDir(ContextSPtr ctx, Ino ino, uint64_t fh,
@@ -624,15 +685,10 @@ Status MemoryMetaSystem::ReadDir(ContextSPtr ctx, Ino, uint64_t fh,
 
   std::lock_guard<std::mutex> lock(dir_iterator->Mutex());
 
-  while (dir_iterator->Valid()) {
-    DirEntry entry = dir_iterator->GetValue(with_attr);
-
-    if (!handler(entry, offset)) {
-      break;
-    }
+  while (dir_iterator->Valid(offset)) {
+    DirEntry entry = dir_iterator->GetValueAt(offset++, with_attr);
+    if (!handler(entry, offset)) break;
     ++count;
-
-    dir_iterator->Next();
   }
 
   return Status::OK();
@@ -645,56 +701,54 @@ Status MemoryMetaSystem::ReleaseDir(ContextSPtr ctx, Ino, uint64_t fh) {
 
 Status MemoryMetaSystem::Link(ContextSPtr ctx, Ino ino, Ino new_parent,
                               const std::string& new_name, Attr* attr) {
-  PBInode inode;
-  if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
+  BAIDU_SCOPED_LOCK(mutex_);
+  auto parent_it = dentry_map_.find(new_parent);
+  if (parent_it == dentry_map_.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found parent dentry");
+  }
+  auto& children = parent_it->second.children;
+  if (children.count(new_name)) {
+    return Status::Exist(pb::error::EEXISTED, "file exists");
   }
 
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
+  }
+  auto& inode = it->second;
+  if (inode.type() == pb::mds::FileType::DIRECTORY) {
+    return Status::IsDirectory("cannot link directory");
+  }
   if (inode.type() != pb::mds::FileType::FILE) {
     return Status::Internal(pb::error::ENOT_FILE, "not file type");
   }
 
-  Dentry dentry;
-  if (!GetDentry(new_parent, dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found parent dentry");
-  }
-
-  auto pb_dentry = GenDentry(fs_info_.fs_id(), new_parent, ino, new_name,
-                             pb::mds::FileType::FILE);
-
-  AddChildDentry(new_parent, pb_dentry);
-  IncInodeNlink(inode.ino());
-
+  inode.set_nlink(inode.nlink() + 1);
   *attr = ToAttr(inode);
-
+  children.emplace(new_name, GenDentry(fs_info_.fs_id(), new_parent, ino,
+                                       new_name, inode.type()));
   return Status::OK();
 }
 
 Status MemoryMetaSystem::Unlink(ContextSPtr ctx, Ino parent,
                                 const std::string& name) {
-  Dentry dentry;
-  if (!GetDentry(parent, dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found parent dentry");
-  }
-
-  PBDentry child_dentry;
-  if (!GetChildDentry(parent, name, child_dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found child dentry");
-  }
-
-  DeleteChildDentry(parent, name);
-  DecOrDeleteInodeNlink(child_dentry.ino());
-
-  return Status::OK();
+  return RemoveChild(parent, name, /*directory=*/false);
 }
 
 Status MemoryMetaSystem::Symlink(ContextSPtr ctx, Ino parent,
                                  const std::string& name, uint32_t uid,
                                  uint32_t gid, const std::string& link,
                                  Attr* attr) {
-  Dentry dentry;
-  if (!GetDentry(parent, dentry)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found parent dentry");
+  BAIDU_SCOPED_LOCK(mutex_);
+  auto parent_it = dentry_map_.find(parent);
+  if (parent_it == dentry_map_.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found parent dentry");
+  }
+  auto& children = parent_it->second.children;
+  if (children.count(name)) {
+    return Status::Exist(pb::error::EEXISTED, "file exists");
   }
 
   auto pb_dentry = GenDentry(fs_info_.fs_id(), parent, GenIno(), name,
@@ -707,7 +761,7 @@ Status MemoryMetaSystem::Symlink(ContextSPtr ctx, Ino parent,
   inode.set_symlink(link);
 
   AddInode(inode);
-  AddChildDentry(parent, pb_dentry);
+  children.emplace(name, std::move(pb_dentry));
 
   *attr = ToAttr(inode);
 
@@ -717,7 +771,7 @@ Status MemoryMetaSystem::Symlink(ContextSPtr ctx, Ino parent,
 Status MemoryMetaSystem::ReadLink(ContextSPtr ctx, Ino ino, std::string* link) {
   PBInode inode;
   if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
   }
 
   if (inode.type() != pb::mds::FileType::SYM_LINK) {
@@ -729,87 +783,68 @@ Status MemoryMetaSystem::ReadLink(ContextSPtr ctx, Ino ino, std::string* link) {
   return Status::OK();
 }
 
+bool MemoryMetaSystem::TryGetAttrLocal(ContextSPtr ctx, Ino ino, Attr* attr) {
+  const auto& shard = GetInodeShard(ino);
+  std::shared_lock lock(shard.mu);
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) return false;
+  *attr = ToAttr(it->second);
+  return true;
+}
+
 Status MemoryMetaSystem::GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
-  PBInode inode;
-  if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
+  const auto& shard = GetInodeShard(ino);
+  std::shared_lock lock(shard.mu);
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
   }
 
-  LOG(INFO) << fmt::format("ino: {}", inode.ShortDebugString());
+  VLOG(9) << fmt::format("ino: {}", it->second.ShortDebugString());
 
-  *attr = ToAttr(inode);
+  *attr = ToAttr(it->second);
 
   return Status::OK();
 }
 
 Status MemoryMetaSystem::SetAttr(ContextSPtr ctx, Ino ino, int set,
                                  const Attr& attr, Attr* out_attr) {
-  PBInode inode;
-  if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
+  }
+  auto& inode = it->second;
+  if (set & kSetAttrMode) inode.set_mode(attr.mode);
+  if (set & kSetAttrUid) inode.set_uid(attr.uid);
+  if (set & kSetAttrGid) inode.set_gid(attr.gid);
+  if (set & (kSetAttrKillSuid | kSetAttrKillPriv)) {
+    inode.set_mode(inode.mode() & ~S_ISUID);
+  }
+  if (set & (kSetAttrKillSgid | kSetAttrKillPriv)) {
+    inode.set_mode(inode.mode() & ~S_ISGID);
   }
 
-  std::vector<std::string> update_fields;
-
-  if (set & kSetAttrMode) {
-    inode.set_mode(attr.mode);
-    update_fields.push_back("mode");
-  }
-  if (set & kSetAttrUid) {
-    inode.set_uid(attr.uid);
-    update_fields.push_back("uid");
-  }
-  if (set & kSetAttrGid) {
-    inode.set_gid(attr.gid);
-    update_fields.push_back("gid");
-  }
-  if (set & (kSetAttrKillSuid | kSetAttrKillSgid | kSetAttrKillPriv)) {
-    uint32_t mode = inode.mode();
-    if (set & (kSetAttrKillSuid | kSetAttrKillPriv)) {
-      mode &= ~S_ISUID;
-    }
-    if (set & (kSetAttrKillSgid | kSetAttrKillPriv)) {
-      mode &= ~S_ISGID;
-    }
-    inode.set_mode(mode);
-    update_fields.push_back("mode");
-  }
-
-  uint64_t now_timestamp = CurrentTimestamp();
-
+  const uint64_t now = CurrentTimestamp();
   if (set & kSetAttrAtime) {
     inode.set_atime(attr.atime);
-    update_fields.push_back("atime");
-
   } else if (set & kSetAttrAtimeNow) {
-    inode.set_atime(now_timestamp);
-    update_fields.push_back("atime");
+    inode.set_atime(now);
   }
-
   if (set & kSetAttrMtime) {
     inode.set_mtime(attr.mtime);
-    update_fields.push_back("mtime");
-
   } else if (set & kSetAttrMtimeNow) {
-    inode.set_mtime(now_timestamp);
-    update_fields.push_back("mtime");
+    inode.set_mtime(now);
   }
-
-  if (set & kSetAttrCtime) {
-    inode.set_ctime(attr.ctime);
-    update_fields.push_back("ctime");
-  } else {
-    inode.set_ctime(now_timestamp);
-    update_fields.push_back("ctime");
-  }
+  inode.set_ctime((set & kSetAttrCtime) ? attr.ctime : now);
 
   if (set & kSetAttrSize) {
-    // todo: Truncate data
+    if (attr.length < inode.length()) {
+      file_chunk_map_.Truncate(ino, attr.length, fs_info_.chunk_size());
+    }
     inode.set_length(attr.length);
   }
-
-  UpdateInode(inode, update_fields);
-
   *out_attr = ToAttr(inode);
 
   return Status::OK();
@@ -826,51 +861,49 @@ Status MemoryMetaSystem::Fallocate(ContextSPtr /*ctx*/, Ino ino, int mode,
   }
   if (length == 0) return Status::OK();
 
+  if (length > std::numeric_limits<uint64_t>::max() - offset) {
+    return Status::InvalidParam("fallocate range overflow");
+  }
+  const bool zero_range = (mode & 0x10) != 0;
   const bool punch_hole = (mode & 0x02) != 0;
   const bool keep_size = (mode & 0x01) != 0;
   if (punch_hole && !keep_size) {
     return Status::InvalidParam("PUNCH_HOLE requires KEEP_SIZE");
   }
 
-  PBInode inode;
-  if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
+  }
+  auto& inode = it->second;
+  const uint64_t end = offset + length;
+  bool modified = false;
+  if (punch_hole || zero_range) {
+    const uint64_t chunk_size = fs_info_.chunk_size();
+    const uint64_t limit = keep_size ? std::min(inode.length(), end) : end;
+    modified = offset < limit;
+    for (uint64_t cursor = offset; cursor < limit;) {
+      const uint64_t pos = cursor % chunk_size;
+      const uint64_t delta = std::min(limit - cursor, chunk_size - pos);
+      Slice zero;
+      zero.pos = static_cast<int32_t>(pos);
+      zero.len = static_cast<int32_t>(delta);
+      DINGOFS_RETURN_NOT_OK(
+          file_chunk_map_.Write(ino, cursor / chunk_size, {zero}));
+      cursor += delta;
+    }
   }
 
-  const uint64_t chunk_size = fs_info_.chunk_size();
-  const uint64_t end_offset =
-      keep_size ? std::min(inode.length(), offset + length) : (offset + length);
-
-  // Write zero slices split by chunk boundaries.
-  uint64_t cursor = offset;
-  while (cursor < end_offset) {
-    const uint64_t chunk_index = cursor / chunk_size;
-    const uint64_t chunk_pos = cursor % chunk_size;
-    const uint64_t remain = end_offset - cursor;
-    const uint64_t delta = std::min(remain, chunk_size - chunk_pos);
-
-    Slice zero_slice;
-    zero_slice.id = 0;
-    zero_slice.pos = static_cast<int32_t>(chunk_pos);
-    zero_slice.size = 0;
-    zero_slice.off = 0;
-    zero_slice.len = static_cast<int32_t>(delta);
-
-    DINGOFS_RETURN_NOT_OK(
-        file_chunk_map_.Write(ino, chunk_index, {zero_slice}));
-    cursor += delta;
+  if (!keep_size && end > inode.length()) {
+    inode.set_length(end);
+    modified = true;
   }
-
-  // Update file length if extending
-  if (!keep_size && (offset + length) > inode.length()) {
-    inode.set_length(offset + length);
-    std::vector<std::string> update_fields = {"length"};
-    uint64_t now = CurrentTimestamp();
+  if (modified) {
+    const uint64_t now = CurrentTimestamp();
     inode.set_mtime(now);
     inode.set_ctime(now);
-    update_fields.push_back("mtime");
-    update_fields.push_back("ctime");
-    UpdateInode(inode, update_fields);
   }
 
   return Status::OK();
@@ -880,7 +913,7 @@ Status MemoryMetaSystem::GetXattr(ContextSPtr ctx, Ino ino,
                                   const std::string& name, std::string* value) {
   PBInode inode;
   if (!GetInode(ino, inode)) {
-    return Status::NoData(pb::error::ENOT_FOUND, "not found inode");
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
   }
 
   const auto& xattrs = inode.xattrs();
@@ -897,7 +930,7 @@ Status MemoryMetaSystem::SetXattr(ContextSPtr ctx, Ino ino,
                                   const std::string& value, int flags) {
   PBInode inode;
   if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
   }
 
   UpdateXAttr(ino, name, value);
@@ -909,10 +942,10 @@ Status MemoryMetaSystem::RemoveXattr(ContextSPtr ctx, Ino ino,
                                      const std::string& name) {
   PBInode inode;
   if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
   }
 
-  RemoveXattr(ctx, ino, name);
+  RemoveXAttr(ino, name);
 
   return Status::OK();
 }
@@ -921,7 +954,7 @@ Status MemoryMetaSystem::ListXattr(ContextSPtr ctx, Ino ino,
                                    std::vector<std::string>* xattrs) {
   PBInode inode;
   if (!GetInode(ino, inode)) {
-    return Status::Internal(pb::error::ENOT_FOUND, "not found inode");
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found inode");
   }
 
   for (const auto& [name, value] : inode.xattrs()) {
@@ -1025,72 +1058,40 @@ Status MemoryMetaSystem::GetFsInfo(ContextSPtr, FsInfo* fs_info) {
 void MemoryMetaSystem::AddDentry(const Dentry& dentry) {
   BAIDU_SCOPED_LOCK(mutex_);
 
-  name_ino_map_[dentry.dentry.name()] = dentry.dentry.ino();
   dentry_map_[dentry.dentry.ino()] = dentry;
 }
 
-void MemoryMetaSystem::AddChildDentry(uint64_t parent_ino,
-                                      const PBDentry& pb_dentry) {
+Status MemoryMetaSystem::RemoveChild(Ino parent, const std::string& name,
+                                     bool directory) {
   BAIDU_SCOPED_LOCK(mutex_);
-
-  auto it = dentry_map_.find(parent_ino);
-  if (it == dentry_map_.end()) {
-    return;
+  auto parent_it = dentry_map_.find(parent);
+  if (parent_it == dentry_map_.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found parent dentry");
+  }
+  auto& children = parent_it->second.children;
+  auto child = children.find(name);
+  if (child == children.end()) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found child dentry");
   }
 
-  auto& dentry = it->second;
-
-  dentry.children[pb_dentry.name()] = pb_dentry;
-}
-
-void MemoryMetaSystem::DeleteDentry(uint64_t parent_ino) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  auto it = dentry_map_.find(parent_ino);
-  if (it == dentry_map_.end()) {
-    return;
+  const Ino ino = child->second.ino();
+  if (directory) {
+    auto dir = dentry_map_.find(ino);
+    if (dir == dentry_map_.end()) {
+      return Status::NotDirectory("not directory");
+    }
+    if (!dir->second.children.empty()) {
+      return Status::NotEmpty(pb::error::ENOT_EMPTY, "not empty dentry");
+    }
+    dentry_map_.erase(dir);
+  } else if (dentry_map_.count(ino)) {
+    return Status::NoPermitted("cannot unlink directory");
   }
 
-  dentry_map_.erase(it);
-}
-
-void MemoryMetaSystem::DeleteDentry(const std::string& name) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  auto it = name_ino_map_.find(name);
-  if (it == name_ino_map_.end()) {
-    return;
-  }
-
-  Ino ino = it->second;
-  dentry_map_.erase(ino);
-  name_ino_map_.erase(it);
-}
-
-void MemoryMetaSystem::DeleteChildDentry(Ino parent_ino,
-                                         const std::string& name) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  auto it = dentry_map_.find(parent_ino);
-  if (it == dentry_map_.end()) {
-    return;
-  }
-
-  auto& dentry = it->second;
-  dentry.children.erase(name);
-}
-
-bool MemoryMetaSystem::GetDentry(uint64_t parent_ino, Dentry& dentry) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  auto it = dentry_map_.find(parent_ino);
-  if (it == dentry_map_.end()) {
-    return false;
-  }
-
-  dentry = it->second;
-
-  return true;
+  children.erase(child);
+  // An empty directory loses both its parent entry and its own "." link.
+  DecOrDeleteInodeNlink(ino, directory ? 2 : 1);
+  return Status::OK();
 }
 
 bool MemoryMetaSystem::GetChildDentry(uint64_t parent_ino,
@@ -1133,29 +1134,19 @@ bool MemoryMetaSystem::GetAllChildDentry(uint64_t parent_ino,
   return true;
 }
 
-bool MemoryMetaSystem::IsEmptyDentry(const Dentry& dentry) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  return dentry.children.empty();
-}
-
 void MemoryMetaSystem::AddInode(const PBInode& inode) {
-  BAIDU_SCOPED_LOCK(mutex_);
+  auto& shard = GetInodeShard(inode.ino());
+  std::unique_lock lock(shard.mu);
 
-  inode_map_[inode.ino()] = inode;
-}
-
-void MemoryMetaSystem::DeleteInode(Ino ino) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  inode_map_.erase(ino);
+  shard.inodes[inode.ino()] = inode;
 }
 
 bool MemoryMetaSystem::GetInode(Ino ino, PBInode& inode) {
-  BAIDU_SCOPED_LOCK(mutex_);
+  const auto& shard = GetInodeShard(ino);
+  std::shared_lock lock(shard.mu);
 
-  auto it = inode_map_.find(ino);
-  if (it == inode_map_.end()) {
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
     return false;
   }
 
@@ -1164,73 +1155,31 @@ bool MemoryMetaSystem::GetInode(Ino ino, PBInode& inode) {
   return true;
 }
 
-void MemoryMetaSystem::UpdateInode(const PBInode& inode,
-                                   const std::vector<std::string>& fields) {
-  BAIDU_SCOPED_LOCK(mutex_);
+void MemoryMetaSystem::DecOrDeleteInodeNlink(Ino ino, uint32_t count) {
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
 
-  auto it = inode_map_.find(inode.ino());
-  if (it == inode_map_.end()) {
-    return;
-  }
-
-  auto& mut_inode = it->second;
-
-  for (const auto& field : fields) {
-    if (field == "mode") {
-      mut_inode.set_mode(inode.mode());
-    } else if (field == "uid") {
-      mut_inode.set_uid(inode.uid());
-    } else if (field == "gid") {
-      mut_inode.set_gid(inode.gid());
-    } else if (field == "atime") {
-      mut_inode.set_atime(inode.atime());
-    } else if (field == "mtime") {
-      mut_inode.set_mtime(inode.mtime());
-    } else if (field == "ctime") {
-      mut_inode.set_ctime(inode.ctime());
-    } else if (field == "length") {
-      mut_inode.set_length(inode.length());
-    } else {
-      LOG(ERROR) << "not support update field: " << field;
-    }
-  }
-}
-
-void MemoryMetaSystem::IncInodeNlink(Ino ino) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  auto it = inode_map_.find(ino);
-  if (it == inode_map_.end()) {
-    return;
-  }
-
-  auto& inode = it->second;
-  inode.set_nlink(inode.nlink() + 1);
-}
-
-void MemoryMetaSystem::DecOrDeleteInodeNlink(Ino ino) {
-  BAIDU_SCOPED_LOCK(mutex_);
-
-  auto it = inode_map_.find(ino);
-  if (it == inode_map_.end()) {
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
     return;
   }
 
   auto& inode = it->second;
 
-  if (inode.nlink() == 1) {
-    inode_map_.erase(it);
-  } else {
-    inode.set_nlink(inode.nlink() - 1);
+  inode.set_nlink(inode.nlink() > count ? inode.nlink() - count : 0);
+  if (inode.nlink() == 0 && !open_file_memo_.IsOpened(ino)) {
+    file_chunk_map_.Remove(ino);
+    shard.inodes.erase(it);
   }
 }
 
 void MemoryMetaSystem::UpdateXAttr(Ino ino, const std::string& name,
                                    const std::string& value) {
-  BAIDU_SCOPED_LOCK(mutex_);
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
 
-  auto it = inode_map_.find(ino);
-  if (it == inode_map_.end()) {
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
     return;
   }
 
@@ -1245,10 +1194,11 @@ void MemoryMetaSystem::UpdateXAttr(Ino ino, const std::string& name,
 }
 
 void MemoryMetaSystem::RemoveXAttr(Ino ino, const std::string& name) {
-  BAIDU_SCOPED_LOCK(mutex_);
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
 
-  auto it = inode_map_.find(ino);
-  if (it == inode_map_.end()) {
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
     return;
   }
 
@@ -1261,10 +1211,11 @@ void MemoryMetaSystem::RemoveXAttr(Ino ino, const std::string& name) {
 }
 
 void MemoryMetaSystem::UpdateInodeLength(Ino ino, size_t length) {
-  BAIDU_SCOPED_LOCK(mutex_);
+  auto& shard = GetInodeShard(ino);
+  std::unique_lock lock(shard.mu);
 
-  auto it = inode_map_.find(ino);
-  if (it == inode_map_.end()) {
+  auto it = shard.inodes.find(ino);
+  if (it == shard.inodes.end()) {
     return;
   }
 
@@ -1274,37 +1225,28 @@ void MemoryMetaSystem::UpdateInodeLength(Ino ino, size_t length) {
   }
 }
 
-DirIterator::~DirIterator() {
-  if (dumy_system_ != nullptr) {
-    dumy_system_->DecOrDeleteInodeNlink(ino_);
+Status DirIterator::Seek() {
+  std::vector<DirEntry> entries;
+  if (!meta_system_->GetAllChildDentry(ino_, entries)) {
+    return Status::NotFound(pb::error::ENOT_FOUND, "not found directory");
   }
+  SetDirEntries(std::move(entries));
+  return Status::OK();
 }
 
-Status DirIterator::Seek() { return Status::OK(); }
+DirEntry DirIterator::GetValueAt(uint64_t offset, bool with_attr) {
+  CHECK(Valid(offset)) << "offset out of range";
 
-bool DirIterator::Valid() { return offset_ < dir_entries_.size(); }
-
-DirEntry DirIterator::GetValue(bool with_attr) {
-  CHECK(offset_ < dir_entries_.size()) << "offset out of range";
-
-  auto entry = dir_entries_[offset_];
+  auto entry = dir_entries_[offset];
 
   if (with_attr) {
     MemoryMetaSystem::PBInode inode;
-    if (dumy_system_->GetInode(entry.ino, inode)) {
+    if (meta_system_->GetInode(entry.ino, inode)) {
       entry.attr = ToAttr(inode);
     }
   }
 
   return entry;
-}
-
-void DirIterator::Next() {
-  if (++offset_ < dir_entries_.size()) {
-    return;
-  }
-
-  dir_entries_.clear();
 }
 
 void DirIterator::SetDirEntries(std::vector<DirEntry>&& dir_entries) {
