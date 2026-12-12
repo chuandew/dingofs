@@ -18,8 +18,10 @@
 #define DINGOFS_SRC_METRICS_METRIC_GUARD_H_
 
 #include <bvar/bvar.h>
+#include <glog/logging.h>
 
 #include <cstdint>
+#include <initializer_list>
 
 #include "common/metrics/metric.h"
 #include "common/status.h"
@@ -64,23 +66,35 @@ struct MetricGuard {
 
 // metric guard for one or more metrics collection
 struct MetricListGuard {
-  explicit MetricListGuard(bool* rc, std::list<InterfaceMetric*> metricList,
+  explicit MetricListGuard(bool* rc,
+                           std::initializer_list<InterfaceMetric*> metrics,
                            uint64_t start)
-      : rc_(rc), metricList_(metricList), start_(start) {}
+      : rc_(rc), start_(start) {
+    CHECK_LE(metrics.size(), kMaxMetrics);
+    for (auto* metric : metrics) {
+      if (metric) metrics_[count_++] = metric;
+    }
+  }
+
   ~MetricListGuard() {
-    for (auto& metric_ : metricList_) {
-      auto duration = butil::cpuwide_time_us() - start_;
+    if (count_ == 0) return;
+    const uint64_t duration = *rc_ ? butil::cpuwide_time_us() - start_ : 0;
+    for (uint8_t i = 0; i < count_; ++i) {
+      auto* metric = metrics_[i];
       if (*rc_) {
-        metric_->qps.count << 1;
-        metric_->latency << duration;
-        metric_->latTotal << duration;
+        metric->qps.count << 1;
+        metric->latency << duration;
+        metric->latTotal << duration;
       } else {
-        metric_->eps.count << 1;
+        metric->eps.count << 1;
       }
     }
   }
+
+  static constexpr size_t kMaxMetrics = 4;
   bool* rc_;
-  std::list<InterfaceMetric*> metricList_;
+  InterfaceMetric* metrics_[kMaxMetrics]{};
+  uint8_t count_{0};
   uint64_t start_;
 };
 
@@ -90,8 +104,8 @@ struct VFSRWMetricGuard {
       : s_(s),
         metric_(metric),
         count_(count),
-        enable_(enable),
-        start_(butil::cpuwide_time_us()) {}
+        start_(enable ? butil::cpuwide_time_us() : 0),
+        enable_(enable) {}
 
   ~VFSRWMetricGuard() {
     if (!enable_) {
@@ -116,28 +130,31 @@ struct VFSRWMetricGuard {
 };
 
 struct ClientOpMetricGuard {
-  explicit ClientOpMetricGuard(std::list<metrics::OpMetric*> metric_list,
-                               bool enable = true)
-      : metric_list_(metric_list),
-        enable_(enable),
-        start_(butil::cpuwide_time_us()) {
+  explicit ClientOpMetricGuard(
+      std::initializer_list<metrics::OpMetric*> metric_list, bool enable = true)
+      : enable_(enable) {
     if (!enable_) {
       return;
     }
-    for (auto& metric : metric_list) {
+    CHECK_LE(metric_list.size(), kMaxMetrics);
+    start_ = butil::cpuwide_time_us();
+    for (auto* metric : metric_list) {
+      if (!metric) continue;
+      metrics_[count_++] = metric;
       metric->inflightOpNum << 1;
     }
   }
 
   ~ClientOpMetricGuard() {
-    if (!enable_) {
+    if (!enable_ || count_ == 0) {
       return;
     }
-    for (auto& metric : metric_list_) {
+    const uint64_t duration = op_ok_ ? butil::cpuwide_time_us() - start_ : 0;
+    for (uint8_t i = 0; i < count_; ++i) {
+      auto* metric = metrics_[i];
       metric->inflightOpNum << -1;
       if (op_ok_) {
         metric->qpsTotal << 1;
-        auto duration = butil::cpuwide_time_us() - start_;
         metric->latency << duration;
         metric->latTotal << duration;
       } else {
@@ -149,8 +166,10 @@ struct ClientOpMetricGuard {
   void FailOp() { op_ok_ = false; }
 
   bool op_ok_{true};
-  std::list<metrics::OpMetric*> metric_list_;
-  uint64_t start_;
+  static constexpr size_t kMaxMetrics = 4;
+  metrics::OpMetric* metrics_[kMaxMetrics]{};
+  uint8_t count_{0};
+  uint64_t start_{0};
   bool enable_;
 };
 

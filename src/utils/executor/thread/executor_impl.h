@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 
+#include "utils/drain_gate.h"
 #include "utils/executor/executor.h"
 #include "utils/executor/thread_pool.h"
 #include "utils/executor/timer/timer.h"
@@ -52,6 +53,9 @@ class ExecutorImpl final : public Executor {
   // Must be called while started. Concurrent submissions are supported.
   bool Execute(std::function<void()> func) override;
 
+  // Safe during shutdown. Accepted tasks drain before Stop returns.
+  bool TryExecute(std::function<void()> func) override;
+
   // May race Stop. Rejected tasks are not retained. Accepted tasks run on CPU
   // workers, no earlier than the deadline measured at entry, or are cancelled
   // by Stop. A nonpositive delay means ready asynchronously.
@@ -67,6 +71,7 @@ class ExecutorImpl final : public Executor {
   const int thread_num_;
 
   std::atomic<bool> running_{false};
+  utils::DrainGate admission_;
 
   std::unique_ptr<ThreadPool> pool_;
   std::unique_ptr<Timer> timer_;

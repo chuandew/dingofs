@@ -17,6 +17,7 @@
 #ifndef DINGOFS_COMMON_BLOCK_ACCESS_ACCESS_LOG_H_
 #define DINGOFS_COMMON_BLOCK_ACCESS_ACCESS_LOG_H_
 
+#include <butil/compiler_specific.h>
 #include <butil/time.h>
 #include <spdlog/sinks/daily_file_sink.h>
 #include <spdlog/spdlog.h>
@@ -24,6 +25,8 @@
 
 #include <cstdint>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 #include "common/options/blockaccess.h"
 
@@ -35,14 +38,14 @@ extern bool initialized;
 
 bool InitBlockAccessLog(const std::string& prefix);
 
+template <typename MessageHandler>
 struct BlockAccessLogGuard {
-  using MessageHandler = std::function<std::string()>;
-
-  explicit BlockAccessLogGuard(int64_t p_start_us, MessageHandler handler)
-      : start_us(p_start_us), handler(handler) {}
+  template <typename Handler>
+  explicit BlockAccessLogGuard(int64_t p_start_us, Handler&& handler)
+      : handler(std::forward<Handler>(handler)), start_us(p_start_us) {}
 
   ~BlockAccessLogGuard() {
-    if (initialized && FLAGS_block_access_logging) {
+    if (BAIDU_UNLIKELY(initialized && FLAGS_block_access_logging)) {
       block_access_logger->info("{0} <{1:.6f}>", handler(),
                                 (butil::cpuwide_time_us() - start_us) / 1e6);
     }
@@ -51,6 +54,10 @@ struct BlockAccessLogGuard {
   MessageHandler handler;
   int64_t start_us = 0;
 };
+
+template <typename Handler>
+BlockAccessLogGuard(int64_t, Handler&&)
+    -> BlockAccessLogGuard<std::decay_t<Handler>>;
 
 }  // namespace blockaccess
 }  // namespace dingofs

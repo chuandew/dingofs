@@ -24,6 +24,7 @@
 #define DINGOFS_CLIENT_VFS_ACCESS_LOG_H_
 
 #include <absl/strings/str_format.h>
+#include <butil/compiler_specific.h>
 #include <butil/time.h>
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/daily_file_sink.h>
@@ -31,6 +32,8 @@
 #include <unistd.h>
 
 #include <string>
+#include <type_traits>
+#include <utility>
 
 #include "common/options/client.h"
 
@@ -42,20 +45,19 @@ extern std::shared_ptr<spdlog::logger> logger;
 bool InitAccessLog(const std::string& prefix);
 void FlushAccessLog();
 
+template <typename MessageHandler>
 struct AccessLogGuard {
-  using MessageHandler = std::function<std::string()>;
-
-  explicit AccessLogGuard(MessageHandler handler, bool enable = true)
-      : enable(FLAGS_vfs_access_logging && enable), handler(handler) {
-    if (!enable) {
-      return;
+  template <typename Handler>
+  explicit AccessLogGuard(Handler&& handler, bool enable = true)
+      : enable(FLAGS_vfs_access_logging && enable),
+        handler(std::forward<Handler>(handler)) {
+    if (BAIDU_UNLIKELY(this->enable)) {
+      timer.start();
     }
-
-    timer.start();
   }
 
   ~AccessLogGuard() {
-    if (!enable) {
+    if (BAIDU_LIKELY(!enable)) {
       return;
     }
 
@@ -71,6 +73,9 @@ struct AccessLogGuard {
   MessageHandler handler;
   butil::Timer timer;
 };
+
+template <typename Handler>
+AccessLogGuard(Handler&&, bool = true) -> AccessLogGuard<std::decay_t<Handler>>;
 
 }  // namespace client
 }  // namespace dingofs

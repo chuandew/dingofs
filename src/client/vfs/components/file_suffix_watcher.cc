@@ -44,6 +44,7 @@ FileSuffixWatcher::FileSuffixWatcher(const std::string& writeback_suffix) {
 }
 
 void FileSuffixWatcher::Remeber(const Attr& attr, const std::string& filename) {
+  if (suffixs_.empty()) return;
   VLOG(9) << "Remeber file: " << filename << ", ino: " << attr.ino
           << ", type: " << FileType2Str(attr.type);
   if (attr.type != kFile) {
@@ -67,12 +68,14 @@ void FileSuffixWatcher::Remeber(const Attr& attr, const std::string& filename) {
 }
 
 void FileSuffixWatcher::Forget(Ino ino) {
+  if (suffixs_.empty()) return;
   VLOG(9) << "Forget file with ino: " << ino;
   std::unique_lock<std::shared_mutex> lg(rw_lock_);
   writeback_ino_.erase(ino);
 }
 
 bool FileSuffixWatcher::ShouldWriteback(Ino ino) {
+  if (suffixs_.empty()) return false;
   VLOG(9) << "ShouldWriteback ino: " << ino;
   std::shared_lock<std::shared_mutex> lk(rw_lock_);
   return writeback_ino_.count(ino) > 0;

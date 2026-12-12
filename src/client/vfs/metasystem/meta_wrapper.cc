@@ -35,23 +35,28 @@ MetaWrapper::MetaWrapper(MetaSystemUPtr target)
 
 Status MetaWrapper::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
   Status s;
-  MetaLogGuard log_guard([&]() {
-    return absl::StrFormat("flush (%d): %s [fh:%d]", ino, s.ToString(), fh);
-  });
+  {
+    MetaLogGuard log_guard([&]() {
+      return absl::StrFormat("flush (%d): %s [fh:%d]", ino, s.ToString(), fh);
+    });
 
-  s = target_->Flush(ctx, ino, fh);
+    s = target_->Flush(ctx, ino, fh);
+  }
   return s;
 }
 
 Status MetaWrapper::NewSliceId(ContextSPtr ctx, Ino ino, uint64_t* id) {
   Status s;
-  MetaLogGuard log_guard([&]() {
-    return absl::StrFormat("new_slice_id: (%d) %d, %s", ino, *id, s.ToString());
-  });
-  metrics::client::SliceMetricGuard guard(&s, &slice_metric_->new_sliceid,
-                                          butil::cpuwide_time_us());
+  {
+    MetaLogGuard log_guard([&]() {
+      return absl::StrFormat("new_slice_id: (%d) %d, %s", ino, *id,
+                             s.ToString());
+    });
+    metrics::client::SliceMetricGuard guard(&s, &slice_metric_->new_sliceid,
+                                            butil::cpuwide_time_us());
 
-  s = target_->NewSliceId(ctx, ino, id);
+    s = target_->NewSliceId(ctx, ino, id);
+  }
   return s;
 }
 
@@ -59,28 +64,32 @@ Status MetaWrapper::ReadSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                               uint64_t fh, std::vector<Slice>* slices,
                               uint64_t& version) {
   Status s;
-  MetaLogGuard log_guard([&]() {
-    return absl::StrFormat("read_slice (%d,%d): %s [fh:%d]  %d %lu", ino, index,
-                           s.ToString(), fh, slices->size(), version);
-  });
-  metrics::client::SliceMetricGuard guard(&s, &slice_metric_->read_slice,
-                                          butil::cpuwide_time_us());
+  {
+    MetaLogGuard log_guard([&]() {
+      return absl::StrFormat("read_slice (%d,%d): %s [fh:%d]  %d %lu", ino,
+                             index, s.ToString(), fh, slices->size(), version);
+    });
+    metrics::client::SliceMetricGuard guard(&s, &slice_metric_->read_slice,
+                                            butil::cpuwide_time_us());
 
-  s = target_->ReadSlice(ctx, ino, index, fh, slices, version);
+    s = target_->ReadSlice(ctx, ino, index, fh, slices, version);
+  }
   return s;
 }
 
 Status MetaWrapper::WriteSlice(ContextSPtr ctx, Ino ino, uint64_t index,
                                uint64_t fh, const std::vector<Slice>& slices) {
   Status s;
-  MetaLogGuard log_guard([&]() {
-    return absl::StrFormat("write_slice (%d,%d,%d): %s %d", ino, index, fh,
-                           s.ToString(), slices.size());
-  });
-  metrics::client::SliceMetricGuard guard(&s, &slice_metric_->write_slice,
-                                          butil::cpuwide_time_us());
+  {
+    MetaLogGuard log_guard([&]() {
+      return absl::StrFormat("write_slice (%d,%d,%d): %s %d", ino, index, fh,
+                             s.ToString(), slices.size());
+    });
+    metrics::client::SliceMetricGuard guard(&s, &slice_metric_->write_slice,
+                                            butil::cpuwide_time_us());
 
-  s = target_->WriteSlice(ctx, ino, index, fh, slices);
+    s = target_->WriteSlice(ctx, ino, index, fh, slices);
+  }
   return s;
 }
 

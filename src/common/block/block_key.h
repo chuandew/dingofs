@@ -43,8 +43,8 @@ struct BlockKey {
 
   // Storage path with two-level directory bucketing by slice id.
   std::string StoreKey() const {
-    return fmt::format("{}/{}/{}/{}", kStoreDir, id / 1000 / 1000, id / 1000,
-                       Filename());
+    return fmt::format("{}/{}/{}/{}_{}_{}", kStoreDir, id / 1000 / 1000,
+                       id / 1000, id, index, size);
   }
 
   uint64_t StoreSize() const { return size; }

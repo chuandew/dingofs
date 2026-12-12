@@ -20,9 +20,11 @@
 #include <chrono>
 #include <iostream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/trace/trace_manager.h"
+#include "opentelemetry/trace/provider.h"
 #include "utils/time.h"
 
 namespace dingofs {
@@ -47,6 +49,45 @@ double MeasureAvgNanoseconds(const std::string& label, int iterations,
   std::cout << "[RAW] " << std::left << std::setw(25) << label << ": " << avg
             << " ns/op" << std::endl;
   return avg;
+}
+
+TEST(TraceManagerLifecycleTest, StopBeforeInitPreservesProvider) {
+  TraceManager manager;
+  const auto provider = trace::Provider::GetTracerProvider();
+  manager.Stop();
+  EXPECT_FALSE(manager.IsStarted());
+  EXPECT_EQ(trace::Provider::GetTracerProvider().get(), provider.get());
+}
+
+TEST(TraceManagerLifecycleTest, InitAndStopAreIdempotent) {
+  TraceManager manager;
+  ASSERT_TRUE(manager.Init());
+  EXPECT_TRUE(manager.IsStarted());
+  const auto started = trace::Provider::GetTracerProvider();
+  EXPECT_TRUE(manager.Init());
+  EXPECT_EQ(trace::Provider::GetTracerProvider().get(), started.get());
+
+  manager.Stop();
+  EXPECT_FALSE(manager.IsStarted());
+  const auto stopped = trace::Provider::GetTracerProvider();
+  EXPECT_NE(stopped.get(), started.get());
+  manager.Stop();
+  EXPECT_FALSE(manager.IsStarted());
+  EXPECT_EQ(trace::Provider::GetTracerProvider().get(), stopped.get());
+}
+
+TEST(TraceManagerLifecycleTest, MoveFromUnstartedManager) {
+  TraceManager source;
+  TraceManager manager(std::move(source));
+  EXPECT_FALSE(manager.IsStarted());
+  ASSERT_TRUE(manager.Init());
+  const auto started = trace::Provider::GetTracerProvider();
+
+  manager = TraceManager();
+  EXPECT_FALSE(manager.IsStarted());
+  EXPECT_NE(trace::Provider::GetTracerProvider().get(), started.get());
+  EXPECT_TRUE(manager.Init());
+  manager.Stop();
 }
 
 class TraceManagerTest : public ::testing::Test {

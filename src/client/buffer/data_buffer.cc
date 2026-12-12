@@ -18,6 +18,8 @@
 
 #include <butil/iobuf.h>
 
+#include <algorithm>
+
 #include "common/io_buffer.h"
 
 namespace dingofs {
@@ -46,6 +48,14 @@ std::vector<IOVec> DataBuffer::GatherIOVecs() const {
   }
 
   return iovecs;
+}
+
+size_t DataBuffer::CopyTo(void* dst, size_t dst_cap) const {
+  if (io_buffer_ == nullptr || dst == nullptr || dst_cap == 0) return 0;
+  const size_t n = std::min(dst_cap, io_buffer_->Size());
+  if (n == 0) return 0;
+  io_buffer_->CopyTo(static_cast<char*>(dst), n);
+  return n;
 }
 
 std::string DataBuffer::Describe() const { return io_buffer_->Describe(); }

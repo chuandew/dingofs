@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace dingofs {
 
@@ -30,6 +31,11 @@ class Executor {
   virtual bool Stop() = 0;
 
   virtual bool Execute(std::function<void()> func) = 0;
+
+  // Reject without retaining the task when admission is closed.
+  virtual bool TryExecute(std::function<void()> func) {
+    return Execute(std::move(func));
+  }
 
   // Returns true only when the delayed task is accepted. The executor does not
   // retain a rejected task.

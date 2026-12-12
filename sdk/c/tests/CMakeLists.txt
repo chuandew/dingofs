@@ -36,8 +36,8 @@ target_include_directories(test_libdingofs PRIVATE
     ${PROJECT_SOURCE_DIR}/src         # for src/common/io_buffer.h
 )
 
-# Mock binary links against dingofs_common and client_buffer (for Status,
-# DataBuffer, etc.) but NOT dingofs_shim (which contains the real BindingClient).
-target_link_libraries(test_libdingofs PRIVATE dingofs_common client_buffer gflags)
+# The mock BindingClient still owns a (null) unique_ptr<ClientSession>, so
+# its destructor needs the ClientSession destructor from vfs_lib.
+target_link_libraries(test_libdingofs PRIVATE vfs_lib)
 
 add_test(NAME libdingofs_unit COMMAND test_libdingofs)

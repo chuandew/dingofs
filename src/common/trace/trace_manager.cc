@@ -16,7 +16,9 @@
 
 #include "common/trace/trace_manager.h"
 
-#include <memory>
+#include <glog/logging.h>
+
+#include <utility>
 
 #include "common/opentrace/tracer.h"
 #include "common/sync_point.h"
@@ -33,16 +35,40 @@ DEFINE_uint32(trace_export_thread_num, 2, "otlp export thread num");
 
 DEFINE_bool(enable_trace, false, "whether to enable trace");
 
-bool TraceManager::Init() { return tracer_.Init(); }
-
-void TraceManager::Stop() { tracer_.Stop(); };
-
 TraceManager::TraceManager()
     : tracer_(OpenTeleMetryTracer(
           FLAGS_trace_service_name, FLAGS_otlp_export_endpoint,
           FLAGS_trace_export_thread_num, dingofs::GetGitCommitHash(),
           dingofs::GetGitVersion())) {
   TEST_SYNC_POINT("TraceManager::TraceManager:after_config_capture");
+}
+
+TraceManager::TraceManager(TraceManager&& other) noexcept
+    : tracer_([&other] {
+        CHECK(!other.IsStarted())
+            << "cannot move-construct from a started TraceManager";
+        return std::move(other.tracer_);
+      }()) {}
+
+TraceManager& TraceManager::operator=(TraceManager&& other) noexcept {
+  if (this == &other) return *this;
+  CHECK(!other.IsStarted()) << "cannot move-assign from a started TraceManager";
+  Stop();
+  tracer_ = std::move(other.tracer_);
+  started_.store(false, std::memory_order_release);
+  return *this;
+}
+
+bool TraceManager::Init() {
+  if (IsStarted()) return true;
+  if (!tracer_.Init()) return false;
+  started_.store(true, std::memory_order_release);
+  return true;
+}
+
+void TraceManager::Stop() {
+  if (!started_.exchange(false, std::memory_order_acq_rel)) return;
+  tracer_.Stop();
 }
 
 }  // namespace dingofs

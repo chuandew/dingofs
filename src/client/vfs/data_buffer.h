@@ -17,6 +17,7 @@
 #ifndef DINGOFS_CLIENT_DATA_BUFFER_H_
 #define DINGOFS_CLIENT_DATA_BUFFER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -35,10 +36,7 @@ struct IOVec {
 };
 
 // DataBuffer is the zero-copy read buffer passed to DingofsClient::Read().
-// After Read() returns, use GatherIOVecs() to access the data segments.
-//
-// NOTE: RawIOBuffer() is for internal VFS use only; external callers should
-// only use GatherIOVecs() and Describe().
+// After Read() returns, use GatherIOVecs() or CopyTo() to access the data.
 class DataBuffer {
  public:
   DataBuffer();
@@ -51,6 +49,9 @@ class DataBuffer {
   // Returns scatter/gather I/O vector. DataBuffer must remain alive while
   // using the returned iovecs.
   std::vector<IOVec> GatherIOVecs() const;
+
+  // Copies up to dst_cap bytes into dst and returns the number copied.
+  size_t CopyTo(void* dst, size_t dst_cap) const;
 
   std::string Describe() const;
 

@@ -17,7 +17,7 @@
 #ifndef DINGOFS_COMMON_TRACE_TRACE_MANAGER_H_
 #define DINGOFS_COMMON_TRACE_TRACE_MANAGER_H_
 
-#include <map>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -30,14 +30,22 @@ namespace dingofs {
 class SpanScope;
 using SpanScopeSPtr = std::shared_ptr<SpanScope>;
 
+// Callers serialize lifecycle changes and drain spans before stopping.
 class TraceManager {
  public:
   TraceManager();
   ~TraceManager() = default;
 
+  TraceManager(const TraceManager&) = delete;
+  TraceManager& operator=(const TraceManager&) = delete;
+  TraceManager(TraceManager&& other) noexcept;
+  TraceManager& operator=(TraceManager&& other) noexcept;
+
   bool Init();
 
   void Stop();
+
+  bool IsStarted() const { return started_.load(std::memory_order_acquire); }
 
   OpenTeleMetryTracer& GetTracer() { return tracer_; }
 
@@ -76,8 +84,16 @@ class TraceManager {
     return scope;
   }
 
+  inline SpanScopeSPtr StartChildSpanFromContext(std::string_view name,
+                                                 const ContextSPtr& ctx) {
+    if (!FLAGS_enable_trace) return nullptr;
+    return StartChildSpan(name, ctx ? ctx->GetTraceSpan() : nullptr);
+  }
+
  private:
+  friend class TraceManagerTestPeer;
   OpenTeleMetryTracer tracer_;
+  std::atomic<bool> started_{false};
 };
 
 using TraceManagerSPtr = std::shared_ptr<TraceManager>;

@@ -20,6 +20,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "butil/status.h"
@@ -79,9 +80,9 @@ class SpanScope : public std::enable_shared_from_this<SpanScope> {
     }
   }
 
-  static void AddEvent(SpanScopeSPtr span, const std::string& name) {
+  static void AddEvent(const SpanScopeSPtr& span, std::string_view name) {
     if (span) {
-      span->AddEvent(name);
+      span->AddEvent(std::string(name));
     }
   }
 
@@ -104,18 +105,10 @@ class SpanScope : public std::enable_shared_from_this<SpanScope> {
     return nullptr;
   }
 
-  static ContextSPtr GetContext(SpanScopeSPtr& span) {
-    if (span) {
-      return span->GetContext();
-    }
-    return std::make_shared<Context>("");
-  }
-
-  static ContextSPtr GetContext(SpanScopeSPtr& span, ContextSPtr& ctx) {
-    if (span) {
-      return span->GetContext();
-    }
-    return ctx;
+  static ContextSPtr GetContext(const SpanScopeSPtr& span,
+                                const ContextSPtr& fallback = nullptr) {
+    if (span) return span->GetContext();
+    return fallback ? fallback : std::make_shared<Context>("");
   }
 
   static std::string GetSessionID(SpanScopeSPtr& span) {
