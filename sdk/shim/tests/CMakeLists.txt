@@ -20,10 +20,13 @@
 
 add_executable(test_binding_logging
     test_binding_logging.cc
+    ../../c/libdingofs.cc
 )
 
 target_link_libraries(test_binding_logging PRIVATE
     dingofs_shim   # real BindingClient (not the mock)
 )
+
+target_link_options(test_binding_logging PRIVATE LINKER:--wrap=getuid LINKER:--wrap=getgid)
 
 add_test(NAME binding_logging COMMAND test_binding_logging)

@@ -27,15 +27,40 @@
  *     Full I/O tests.  Skipped when DINGOFS_MDS_ADDRS is not set.
  */
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 #include <fcntl.h>
 #include <sys/stat.h>
 
 #include "libdingofs.h"
+#include "client/vfs/data_buffer.h"
+#include "common/io_buffer.h"
+
+void SetNextFdForTest(uintptr_t h, int fd);
+bool HasDirForTest(uintptr_t h, uint64_t dh);
+
+namespace mock_binding {
+using Handle = std::pair<uint64_t, uint64_t>;  // inode, backend handle
+Handle LastHandle();
+std::vector<std::string> History(Handle handle);
+void FailFlush(uint64_t fh);
+void FailRelease(uint64_t fh);
+void BlockIo(bool block);
+bool WaitForBlockedIo();
+}  // namespace mock_binding
 
 /* ============================================================================
  * Minimal test runner
@@ -228,6 +253,23 @@ static void test_conf_roundtrip() {
     PASS(name);
 }
 
+static void test_conf_init_glog() {
+    const char* name = "conf_init_glog";
+    uintptr_t h = dingofs_new();
+    char value[8];
+    for (const auto& c : {std::pair{"false", "false"}, {"1", "true"},
+                          {"0", "false"}, {"true", "true"}}) {
+        EXPECT_EQ(name, dingofs_conf_set(h, "init.glog", c.first), 0);
+        EXPECT_EQ(name, dingofs_conf_get(h, "init_glog", value, sizeof(value)), 0);
+        EXPECT_EQ(name, strcmp(value, c.second), 0);
+    }
+    EXPECT_EQ(name, dingofs_conf_set(h, "init_glog", "yes"), -EINVAL);
+    EXPECT_EQ(name, dingofs_conf_get(h, "init.glog", value, sizeof(value)), 0);
+    EXPECT_EQ(name, strcmp(value, "true"), 0);
+    dingofs_delete(h);
+    PASS(name);
+}
+
 /* conf_get with a too-small buffer must return -ERANGE. */
 static void test_conf_erange() {
     const char* name = "conf_erange";
@@ -290,6 +332,11 @@ static void test_invalid_fd() {
     uintptr_t h = dingofs_new();
 
     char buf[16];
+    for (int fd : {-1, 0, 1, 2}) {
+        EXPECT_EQ(name, dingofs_pread(h, fd, buf, sizeof(buf), 0), -EBADF);
+        EXPECT_EQ(name, dingofs_pwrite(h, fd, buf, sizeof(buf), 0), -EBADF);
+        EXPECT_EQ(name, dingofs_close(h, fd), -EBADF);
+    }
     EXPECT_EQ(name, dingofs_read(h, 999, buf, sizeof(buf)),   -EBADF);
     EXPECT_EQ(name, dingofs_write(h, 999, buf, sizeof(buf)),  -EBADF);
     EXPECT_EQ(name, dingofs_flush(h, 999),                    -EBADF);
@@ -302,6 +349,336 @@ static void test_invalid_fd() {
     EXPECT_LT(name, (int)dingofs_lseek(h, 999, 0, SEEK_SET),  0);
 
     dingofs_delete(h);
+    PASS(name);
+}
+
+// These tests link the in-memory BindingClient. Mount resets its filesystem.
+struct MockMount {
+    uintptr_t h = dingofs_new();
+    int rc = dingofs_mount(h, "mock", "mockfs", "/mock");
+    bool mounted = rc == 0;
+
+    int Unmount() {
+        mounted = false;
+        return dingofs_umount(h);
+    }
+    ~MockMount() {
+        if (mounted) Unmount();
+        dingofs_delete(h);
+    }
+};
+
+static void test_positioned_io_bounds() {
+    const char* name = "positioned_io_bounds";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    int fd = dingofs_open(fs.h, "/file", O_CREAT | O_RDWR, 0600);
+    EXPECT_EQ(name, fd >= 3, true);
+    char byte = 'x';
+    const size_t huge = static_cast<size_t>(SSIZE_MAX) + 1;
+    EXPECT_EQ(name, dingofs_read(fs.h, fd, &byte, huge), -EINVAL);
+    EXPECT_EQ(name, dingofs_write(fs.h, fd, &byte, huge), -EINVAL);
+    EXPECT_EQ(name, dingofs_pread(fs.h, fd, &byte, 1, -1), -EINVAL);
+    EXPECT_EQ(name, dingofs_pwrite(fs.h, fd, &byte, 1, -1), -EINVAL);
+    EXPECT_EQ(name, dingofs_pread(fs.h, fd, &byte, huge, 0), -EINVAL);
+    EXPECT_EQ(name, dingofs_pwrite(fs.h, fd, &byte, huge, 0), -EINVAL);
+
+    EXPECT_EQ(name, dingofs_write(fs.h, fd, &byte, 1), 1);
+    const off_t max_offset = std::numeric_limits<off_t>::max();
+    EXPECT_EQ(name, dingofs_lseek(fs.h, fd, max_offset, SEEK_CUR), -EOVERFLOW);
+    EXPECT_EQ(name, dingofs_lseek(fs.h, fd, max_offset, SEEK_END), -EOVERFLOW);
+    EXPECT_EQ(name, dingofs_lseek(fs.h, fd, 0, SEEK_CUR), 1);
+    EXPECT_EQ(name, dingofs_close(fs.h, fd), 0);
+    PASS(name);
+}
+
+static void test_close_error_priority() {
+    const char* name = "close_error_priority";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    for (bool fail_flush : {false, true}) {
+        int fd = dingofs_open(fs.h, "/file", O_CREAT | O_RDWR, 0600);
+        EXPECT_EQ(name, fd >= 3, true);
+        auto file = mock_binding::LastHandle();
+        mock_binding::FailRelease(file.second);
+        if (fail_flush) mock_binding::FailFlush(file.second);
+        EXPECT_EQ(name, dingofs_close(fs.h, fd), fail_flush ? -ENOSPC : -EIO);
+        const std::vector<std::string> expected{"Flush", "Release"};
+        EXPECT_EQ(name, mock_binding::History(file) == expected, true);
+    }
+    PASS(name);
+}
+
+static void test_concurrent_readdir() {
+    const char* name = "concurrent_readdir";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    EXPECT_EQ(name, dingofs_mkdir(fs.h, "/a", 0700), 0);
+    EXPECT_EQ(name, dingofs_mkdir(fs.h, "/b", 0700), 0);
+    uint64_t dh;
+    EXPECT_EQ(name, dingofs_opendir(fs.h, "/", &dh), 0);
+
+    dingofs_dirent_t entries[2]{};
+    int results[2];
+    std::atomic<int> ready{0};
+    auto read_one = [&](int i) {
+        ++ready;
+        while (ready.load() != 2) std::this_thread::yield();
+        results[i] = dingofs_readdir(fs.h, dh, &entries[i], 1);
+    };
+    std::thread first(read_one, 0);
+    std::thread second(read_one, 1);
+    first.join();
+    second.join();
+    EXPECT_EQ(name, results[0], 1);
+    EXPECT_EQ(name, results[1], 1);
+    std::string names = std::string(entries[0].d_name) + entries[1].d_name;
+    EXPECT_EQ(name, names == "ab" || names == "ba", true);
+    EXPECT_EQ(name, dingofs_readdir(fs.h, dh, entries, 1), 0);
+    EXPECT_EQ(name, dingofs_closedir(fs.h, dh), 0);
+    PASS(name);
+}
+
+static void test_closedir_waits_for_readdir() {
+    const char* name = "closedir_waits_for_readdir";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    EXPECT_EQ(name, dingofs_mkdir(fs.h, "/child", 0700), 0);
+    uint64_t dh;
+    EXPECT_EQ(name, dingofs_opendir(fs.h, "/", &dh), 0);
+    auto dir = mock_binding::LastHandle();
+    mock_binding::BlockIo(true);
+    dingofs_dirent_t entry{};
+    int nread, rc;
+    std::thread reader([&] { nread = dingofs_readdir(fs.h, dh, &entry, 1); });
+    bool entered = mock_binding::WaitForBlockedIo();
+    std::thread closer([&] { rc = dingofs_closedir(fs.h, dh); });
+    // Observe table removal without blocking on the active reader's mutex.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (HasDirForTest(fs.h, dh) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    bool removed = !HasDirForTest(fs.h, dh);
+    auto before_resume = mock_binding::History(dir);
+    mock_binding::BlockIo(false);
+    reader.join();
+    closer.join();
+
+    EXPECT_EQ(name, entered && removed, true);
+    EXPECT_EQ(name, before_resume.empty(), true);
+    EXPECT_EQ(name, nread, 1);
+    EXPECT_EQ(name, std::strcmp(entry.d_name, "child"), 0);
+    EXPECT_EQ(name, rc, 0);
+    const std::vector<std::string> expected{"ReadDir", "ReleaseDir"};
+    EXPECT_EQ(name, mock_binding::History(dir) == expected, true);
+    EXPECT_EQ(name, dingofs_readdir(fs.h, dh, &entry, 1), -EBADF);
+    EXPECT_EQ(name, dingofs_closedir(fs.h, dh), -EBADF);
+    PASS(name);
+}
+
+static void test_failed_open_unreserves_fd() {
+    const char* name = "failed_open_unreserves_fd";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    constexpr int fd = 37;
+    SetNextFdForTest(fs.h, fd);
+    EXPECT_EQ(name, dingofs_open(fs.h, "/missing", O_RDONLY, 0), -ENOENT);
+    SetNextFdForTest(fs.h, fd);
+    EXPECT_EQ(name, dingofs_open(fs.h, "/file", O_CREAT | O_RDWR, 0600), fd);
+    EXPECT_EQ(name, dingofs_close(fs.h, fd), 0);
+    PASS(name);
+}
+
+static void test_fd_wrap_skips_occupied() {
+    const char* name = "fd_wrap_skips_occupied";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    int held = dingofs_open(fs.h, "/file", O_CREAT | O_RDWR, 0600);
+    EXPECT_EQ(name, held, 3);
+    SetNextFdForTest(fs.h, INT_MAX);
+    int fd_max = dingofs_open(fs.h, "/file", O_RDONLY, 0);
+    int fd_wrapped = dingofs_open(fs.h, "/file", O_RDONLY, 0);
+    EXPECT_EQ(name, fd_max, INT_MAX);
+    EXPECT_EQ(name, fd_wrapped, 4);
+    EXPECT_EQ(name, dingofs_lseek(fs.h, held, 0, SEEK_CUR), 0);
+    EXPECT_EQ(name, dingofs_close(fs.h, fd_wrapped), 0);
+    EXPECT_EQ(name, dingofs_close(fs.h, fd_max), 0);
+    EXPECT_EQ(name, dingofs_close(fs.h, held), 0);
+    PASS(name);
+}
+
+static void test_data_buffer_copy_to() {
+    const char* name = "data_buffer_copy_to";
+    dingofs::client::DataBuffer buffer;
+    char dst[] = "#####";
+    EXPECT_EQ(name, buffer.CopyTo(dst, 5), 0);
+    buffer.RawIOBuffer()->IOBuf().append("abcd", 4);
+    EXPECT_EQ(name, buffer.CopyTo(nullptr, 4), 0);
+    EXPECT_EQ(name, buffer.CopyTo(dst, 0), 0);
+    EXPECT_EQ(name, std::strcmp(dst, "#####"), 0);
+    EXPECT_EQ(name, buffer.CopyTo(dst, 2), 2);
+    EXPECT_EQ(name, std::strcmp(dst, "ab###"), 0);
+    EXPECT_EQ(name, buffer.CopyTo(dst, 5), 4);
+    EXPECT_EQ(name, std::strcmp(dst, "abcd#"), 0);
+    PASS(name);
+}
+
+static void test_read_copy_bounds() {
+    const char* name = "read_copy_bounds";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    int fd = dingofs_open(fs.h, "/data", O_CREAT | O_RDWR, 0600);
+    EXPECT_EQ(name, fd >= 3, true);
+
+    // Larger than an IOBuf backing block, with distinct data across blocks.
+    std::string data(128 * 1024, '\0');
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<char>(i % 251);
+    }
+    EXPECT_EQ(name, dingofs_pwrite(fs.h, fd, data.data(), data.size(), 0),
+              data.size());
+
+    for (bool positional : {false, true}) {
+        auto read_at = [&](std::string& dst, off_t off) {
+            if (positional) {
+                return dingofs_pread(fs.h, fd, dst.data(), dst.size(), off);
+            }
+            return dingofs_read(fs.h, fd, dst.data(), dst.size());
+        };
+        EXPECT_EQ(name, dingofs_lseek(fs.h, fd, 0, SEEK_SET), 0);
+        std::string dst(data.size() + 32, '#');
+        EXPECT_EQ(name, read_at(dst, 0), data.size());
+        EXPECT_EQ(name, dst == data + std::string(32, '#'), true);
+
+        std::fill(dst.begin(), dst.end(), '#');
+        EXPECT_EQ(name, read_at(dst, data.size()), 0);
+        EXPECT_EQ(name, dst == std::string(dst.size(), '#'), true);
+    }
+    EXPECT_EQ(name, dingofs_close(fs.h, fd), 0);
+    PASS(name);
+}
+
+static void test_umount_retires_handles() {
+    const char* name = "umount_retires_handles";
+    const std::vector<std::string> file_calls{"Flush", "Release"};
+    for (bool fail_flush : {false, true}) {
+        MockMount fs;
+        EXPECT_EQ(name, fs.rc, 0);
+        int fd1 = dingofs_open(fs.h, "/file", O_CREAT | O_RDWR, 0600);
+        auto file1 = mock_binding::LastHandle();
+        int fd2 = dingofs_open(fs.h, "/file", O_RDONLY, 0);
+        auto file2 = mock_binding::LastHandle();
+        EXPECT_EQ(name, fd1 >= 3 && fd2 >= 3 && fd1 != fd2, true);
+        EXPECT_EQ(name, dingofs_mkdir(fs.h, "/other", 0700), 0);
+        uint64_t dh1, dh2;
+        EXPECT_EQ(name, dingofs_opendir(fs.h, "/", &dh1), 0);
+        auto dir1 = mock_binding::LastHandle();
+        EXPECT_EQ(name, dingofs_opendir(fs.h, "/other", &dh2), 0);
+        auto dir2 = mock_binding::LastHandle();
+        dingofs_dirent_t dirent;
+        EXPECT_EQ(name, dingofs_readdir(fs.h, dh1, &dirent, 1), 1);
+
+        if (fail_flush) mock_binding::FailFlush(file1.second);
+        EXPECT_EQ(name, fs.Unmount(), fail_flush ? -ENOSPC : 0);
+        for (auto file : {file1, file2}) {
+            EXPECT_EQ(name, mock_binding::History(file) == file_calls, true);
+        }
+        for (auto dir : {dir1, dir2}) {
+            EXPECT_EQ(name, mock_binding::History(dir) ==
+                                std::vector<std::string>{"ReleaseDir"}, true);
+        }
+        EXPECT_EQ(name, mock_binding::History({0, 0}) ==
+                            std::vector<std::string>{"Stop"}, true);
+        EXPECT_EQ(name, dingofs_lseek(fs.h, fd1, 0, SEEK_CUR), -EBADF);
+        EXPECT_EQ(name, dingofs_lseek(fs.h, fd2, 0, SEEK_CUR), -EBADF);
+        EXPECT_EQ(name, dingofs_readdir(fs.h, dh1, &dirent, 1), -EBADF);
+        EXPECT_EQ(name, dingofs_readdir(fs.h, dh2, &dirent, 1), -EBADF);
+    }
+    PASS(name);
+}
+
+static void test_close_during_positioned_io() {
+    const char* name = "close_during_positioned_io";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    int fd = dingofs_open(fs.h, "/shared", O_CREAT | O_RDWR, 0600);
+    EXPECT_EQ(name, fd >= 3, true);
+    EXPECT_EQ(name, dingofs_pwrite(fs.h, fd, "x", 1, 0), 1);
+
+    constexpr int kThreads = 16;
+    std::atomic<int> ready{0};
+    std::atomic<bool> closed{false};
+    std::atomic<int> errors{0};
+    std::vector<std::thread> workers;
+    for (int i = 0; i < kThreads; ++i) {
+        workers.emplace_back([&, i] {
+            char byte = 'x';
+            auto io = [&] {
+                return i % 2 == 0 ? dingofs_pread(fs.h, fd, &byte, 1, 0)
+                                  : dingofs_pwrite(fs.h, fd, &byte, 1, 0);
+            };
+            if (io() != 1) ++errors;
+            ++ready;
+            while (!closed.load()) {
+                ssize_t rc = io();
+                if (rc == -EBADF) break;
+                if (rc != 1 || byte != 'x') {
+                    ++errors;
+                    break;
+                }
+            }
+        });
+    }
+    while (ready.load() != kThreads) std::this_thread::yield();
+    int rc = dingofs_close(fs.h, fd);
+    closed.store(true);
+    for (auto& worker : workers) worker.join();
+
+    EXPECT_EQ(name, rc, 0);
+    EXPECT_EQ(name, errors.load(), 0);
+    char byte;
+    EXPECT_EQ(name, dingofs_pread(fs.h, fd, &byte, 1, 0), -EBADF);
+    EXPECT_EQ(name, dingofs_pwrite(fs.h, fd, "x", 1, 0), -EBADF);
+    PASS(name);
+}
+
+static void test_close_waits_for_blocked_read() {
+    const char* name = "close_waits_for_blocked_read";
+    MockMount fs;
+    EXPECT_EQ(name, fs.rc, 0);
+    int fd = dingofs_open(fs.h, "/file", O_CREAT | O_RDWR, 0600);
+    EXPECT_EQ(name, fd >= 3, true);
+    auto file = mock_binding::LastHandle();
+    EXPECT_EQ(name, dingofs_pwrite(fs.h, fd, "x", 1, 0), 1);
+
+    mock_binding::BlockIo(true);
+    char byte = 0;
+    ssize_t nread;
+    std::thread reader([&] { nread = dingofs_pread(fs.h, fd, &byte, 1, 0); });
+    bool entered = mock_binding::WaitForBlockedIo();
+    int rc;
+    std::thread closer([&] { rc = dingofs_close(fs.h, fd); });
+    // EBADF proves close has removed the fd while the read is still in flight.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    off_t pos;
+    while ((pos = dingofs_lseek(fs.h, fd, 0, SEEK_CUR)) != -EBADF &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    auto before_resume = mock_binding::History(file);
+    mock_binding::BlockIo(false);
+    reader.join();
+    closer.join();
+
+    EXPECT_EQ(name, entered, true);
+    EXPECT_EQ(name, pos, -EBADF);
+    EXPECT_EQ(name, before_resume.empty(), true);
+    EXPECT_EQ(name, nread, 1);
+    EXPECT_EQ(name, byte, 'x');
+    EXPECT_EQ(name, rc, 0);
+    const std::vector<std::string> expected{"Read", "Flush", "Release"};
+    EXPECT_EQ(name, mock_binding::History(file) == expected, true);
     PASS(name);
 }
 
@@ -498,10 +875,22 @@ int main(void) {
     test_null_handle();
     test_null_path();
     test_conf_roundtrip();
+    test_conf_init_glog();
     test_conf_erange();
     test_conf_invalid_log_v();
     test_multiple_instances();
     test_invalid_fd();
+    test_failed_open_unreserves_fd();
+    test_fd_wrap_skips_occupied();
+    test_data_buffer_copy_to();
+    test_read_copy_bounds();
+    test_umount_retires_handles();
+    test_close_during_positioned_io();
+    test_close_waits_for_blocked_read();
+    test_positioned_io_bounds();
+    test_close_error_priority();
+    test_concurrent_readdir();
+    test_closedir_waits_for_readdir();
     test_invalid_dh();
     test_readdir_invalid_count();
 

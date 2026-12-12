@@ -25,7 +25,10 @@
 #include <memory>
 
 #include "common/flag.h"
+#include "common/helper.h"
 #include "common/logging.h"
+#include "common/options/client.h"
+#include "common/types.h"
 
 DECLARE_string(log_dir);
 DECLARE_string(log_level);
@@ -43,16 +46,61 @@ Context BindingClient::MakeContext(uint32_t uid, uint32_t gid) {
   return {uid, gid, pid_, 0};
 }
 
-BindingClient::BindingClient() : vfs_(std::make_unique<ClientSession>()) {}
+Context BindingClient::MakeDataContext() const {
+  if (FLAGS_vfs_access_logging) {
+    return {getuid(), getgid(), pid_, 0};
+  }
+  return {uid_, gid_, pid_, 0};
+}
+
+BindingClient::BindingClient()
+    : vfs_(std::make_unique<ClientSession>()),
+      uid_(getuid()),
+      gid_(getgid()),
+      pid_(getpid()) {}
 
 BindingClient::~BindingClient() = default;
 
 Status BindingClient::Start(const BindingConfig& config) {
+  DingofsConfig c;
+  c.mount_point = config.mount_point;
+  c.fs_name = config.fs_name;
+  const size_t sep = config.mds_addrs.find("://");
+  if (sep == std::string::npos) {
+    c.mds_addrs = config.mds_addrs;
+    c.metasystem_type = "mds";
+  } else {
+    const std::string scheme = config.mds_addrs.substr(0, sep);
+    if (ParseMetaSystemType(scheme) == MetaSystemType::UNKNOWN) {
+      return Status::InvalidParam("unsupported meta url scheme: " + scheme);
+    }
+    MetaSystemType meta_type;
+    std::string url_fs_name;
+    if (!Helper::ParseMetaURL(config.mds_addrs, meta_type, c.mds_addrs,
+                              url_fs_name, c.storage_info)) {
+      return Status::InvalidParam("invalid meta url: " + config.mds_addrs);
+    }
+    c.metasystem_type = MetaSystemTypeToString(meta_type);
+    if (!url_fs_name.empty()) c.fs_name = url_fs_name;
+  }
+
+  if (c.fs_name.empty()) {
+    return Status::InvalidParam("empty filesystem name");
+  }
+  if (c.metasystem_type == "mds" && c.mds_addrs.empty()) {
+    return Status::InvalidParam("empty MDS addresses");
+  }
+
+  uid_ = getuid();
+  gid_ = getgid();
   pid_ = static_cast<int32_t>(getpid());
 
   // 1. Load conf file to populate gflags (overrides compiled-in defaults).
   if (!config.conf_file.empty()) {
     gflags::ReadFromFlagsFile(config.conf_file, "dingofs-binding", true);
+    for (const auto& [key, value] : config.explicit_options) {
+      DINGOFS_RETURN_NOT_OK(SetOption(key, value));
+    }
   }
 
   // Remember whether log_dir was set by conf_file before step 2 runs.
@@ -81,12 +129,6 @@ Status BindingClient::Start(const BindingConfig& config) {
     self_inited_glog_ = true;
   }
 
-  // 4. Build DingofsConfig and start the VFS.
-  DingofsConfig c;
-  c.mds_addrs = config.mds_addrs;
-  c.fs_name = config.fs_name;
-  c.mount_point = config.mount_point;
-  c.metasystem_type = "mds";
   return vfs_->Start(c);
 }
 
@@ -158,25 +200,25 @@ Status BindingClient::Open(Ino ino, int flags, uint64_t* fh) {
 
 Status BindingClient::Read(Ino ino, DataBuffer* data_buffer, uint64_t size,
                            uint64_t offset, uint64_t fh, uint64_t* out_rsize) {
-  return vfs_->Read(MakeContext(), ino, data_buffer, size, offset, fh,
+  return vfs_->Read(MakeDataContext(), ino, data_buffer, size, offset, fh,
                     out_rsize);
 }
 
 Status BindingClient::Write(Ino ino, const char* buf, uint64_t size,
                             uint64_t offset, uint64_t fh, uint64_t* out_wsize) {
-  return vfs_->Write(MakeContext(), ino, buf, size, offset, fh, out_wsize);
+  return vfs_->Write(MakeDataContext(), ino, buf, size, offset, fh, out_wsize);
 }
 
 Status BindingClient::Flush(Ino ino, uint64_t fh) {
-  return vfs_->Flush(MakeContext(), ino, fh);
+  return vfs_->Flush(MakeDataContext(), ino, fh);
 }
 
 Status BindingClient::Fsync(Ino ino, int datasync, uint64_t fh) {
-  return vfs_->Fsync(MakeContext(), ino, datasync, fh);
+  return vfs_->Fsync(MakeDataContext(), ino, datasync, fh);
 }
 
 Status BindingClient::Release(Ino ino, uint64_t fh) {
-  return vfs_->Release(MakeContext(), ino, fh);
+  return vfs_->Release(MakeDataContext(), ino, fh);
 }
 
 Status BindingClient::Unlink(Ino parent, const std::string& name) {

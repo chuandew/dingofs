@@ -29,6 +29,8 @@ add_executable(test_libdingofs
     mock_binding_client.cc
 )
 
+target_compile_definitions(test_libdingofs PRIVATE DINGOFS_C_API_TEST)
+
 target_include_directories(test_libdingofs PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/..    # for libdingofs.h
     ${PROJECT_SOURCE_DIR}/sdk/shim    # for binding_client.h
@@ -38,6 +40,6 @@ target_include_directories(test_libdingofs PRIVATE
 
 # The mock BindingClient still owns a (null) unique_ptr<ClientSession>, so
 # its destructor needs the ClientSession destructor from vfs_lib.
-target_link_libraries(test_libdingofs PRIVATE vfs_lib)
+target_link_libraries(test_libdingofs PRIVATE vfs_lib absl::cleanup)
 
 add_test(NAME libdingofs_unit COMMAND test_libdingofs)

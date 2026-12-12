@@ -26,6 +26,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <gflags/gflags.h>
 #include <map>
@@ -71,10 +73,22 @@ struct MockFS {
     Ino                                  next_ino = 10;
     uint64_t                             next_fh  = 100;
 
+    std::pair<Ino, uint64_t> last_handle;
+    std::map<std::pair<Ino, uint64_t>, std::vector<std::string>> history;
+    uint64_t fail_flush_fh = 0;
+    uint64_t fail_release_fh = 0;
+    std::condition_variable io_cv;
+    bool block_io = false;
+    bool io_waiting = false;
+
     MockFS() { reset(); }
 
     void reset() {
         inodes.clear();
+        history.clear();
+        last_handle = {};
+        fail_flush_fh = fail_release_fh = 0;
+        block_io = io_waiting = false;
         next_ino = 10;
         next_fh  = 100;
 
@@ -89,7 +103,19 @@ struct MockFS {
     }
 
     Ino alloc_ino() { return next_ino++; }
-    uint64_t alloc_fh() { return next_fh++; }
+    uint64_t alloc_fh(Ino ino) {
+        last_handle = {ino, next_fh++};
+        return last_handle.second;
+    }
+
+    void finish_io(std::unique_lock<std::mutex>& lock, Ino ino, uint64_t fh,
+                   const char* operation) {
+        if (!block_io) return;
+        io_waiting = true;
+        io_cv.notify_all();
+        io_cv.wait(lock, [&] { return !block_io; });
+        history[{ino, fh}].push_back(operation);
+    }
 
     Attr make_attr(Ino ino, uint32_t mode,
                    uint32_t uid = 0, uint32_t gid = 0,
@@ -109,6 +135,43 @@ static MockFS g_fs;
 
 }  // namespace
 
+namespace mock_binding {
+
+std::pair<Ino, uint64_t> LastHandle() {
+    std::lock_guard lock(g_fs.mu);
+    return g_fs.last_handle;
+}
+
+std::vector<std::string> History(std::pair<Ino, uint64_t> handle) {
+    std::lock_guard lock(g_fs.mu);
+    return g_fs.history[handle];
+}
+
+void FailFlush(uint64_t fh) {
+    std::lock_guard lock(g_fs.mu);
+    g_fs.fail_flush_fh = fh;
+}
+
+void FailRelease(uint64_t fh) {
+    std::lock_guard lock(g_fs.mu);
+    g_fs.fail_release_fh = fh;
+}
+
+void BlockIo(bool block) {
+    std::lock_guard lock(g_fs.mu);
+    g_fs.block_io = block;
+    g_fs.io_waiting = false;
+    g_fs.io_cv.notify_all();
+}
+
+bool WaitForBlockedIo() {
+    std::unique_lock lock(g_fs.mu);
+    return g_fs.io_cv.wait_for(lock, std::chrono::seconds(5),
+                               [] { return g_fs.io_waiting; });
+}
+
+}  // namespace mock_binding
+
 // ============================================================================
 // BindingClient implementation
 // ============================================================================
@@ -126,6 +189,8 @@ Status BindingClient::Start(const BindingConfig&) {
 }
 
 Status BindingClient::Stop() {
+    std::lock_guard lock(g_fs.mu);
+    g_fs.history[{0, 0}].push_back("Stop");
     return Status::OK();
 }
 
@@ -220,14 +285,15 @@ Status BindingClient::RmDir(Ino parent, const std::string& name) {
 Status BindingClient::OpenDir(Ino ino, uint64_t* fh, bool& need_cache) {
     std::lock_guard<std::mutex> lk(g_fs.mu);
     if (!g_fs.inodes.count(ino)) return Status::NotExist("not found");
-    *fh        = g_fs.alloc_fh();
+    *fh        = g_fs.alloc_fh(ino);
     need_cache = false;
     return Status::OK();
 }
 
-Status BindingClient::ReadDir(Ino ino, uint64_t /*fh*/, uint64_t offset,
+Status BindingClient::ReadDir(Ino ino, uint64_t fh, uint64_t offset,
                               bool with_attr, ReadDirHandler handler) {
-    std::lock_guard<std::mutex> lk(g_fs.mu);
+    std::unique_lock<std::mutex> lk(g_fs.mu);
+    g_fs.finish_io(lk, ino, fh, "ReadDir");
     auto it = g_fs.inodes.find(ino);
     if (it == g_fs.inodes.end()) return Status::NotExist("not found");
 
@@ -248,7 +314,11 @@ Status BindingClient::ReadDir(Ino ino, uint64_t /*fh*/, uint64_t offset,
     return Status::OK();
 }
 
-Status BindingClient::ReleaseDir(Ino, uint64_t) { return Status::OK(); }
+Status BindingClient::ReleaseDir(Ino ino, uint64_t fh) {
+    std::lock_guard lock(g_fs.mu);
+    g_fs.history[{ino, fh}].push_back("ReleaseDir");
+    return Status::OK();
+}
 
 Status BindingClient::Create(Ino parent, const std::string& name,
                              uint32_t uid, uint32_t gid, uint32_t mode,
@@ -271,7 +341,7 @@ Status BindingClient::Create(Ino parent, const std::string& name,
         pit->second.children[name] = ino;
     }
 
-    *fh   = g_fs.alloc_fh();
+    *fh   = g_fs.alloc_fh(ino);
     *attr = g_fs.inodes[ino].attr;
     return Status::OK();
 }
@@ -287,20 +357,21 @@ Status BindingClient::MkNod(Ino parent, const std::string& name,
 Status BindingClient::Open(Ino ino, int /*flags*/, uint64_t* fh) {
     std::lock_guard<std::mutex> lk(g_fs.mu);
     if (!g_fs.inodes.count(ino)) return Status::NotExist("not found");
-    *fh = g_fs.alloc_fh();
+    *fh = g_fs.alloc_fh(ino);
     return Status::OK();
 }
 
 Status BindingClient::Read(Ino ino, DataBuffer* data_buffer,
                            uint64_t size, uint64_t offset,
-                           uint64_t /*fh*/, uint64_t* out_rsize) {
-    std::lock_guard<std::mutex> lk(g_fs.mu);
+                           uint64_t fh, uint64_t* out_rsize) {
+    std::unique_lock lk(g_fs.mu);
     auto it = g_fs.inodes.find(ino);
     if (it == g_fs.inodes.end()) return Status::NotExist("not found");
 
     const std::string& data = it->second.data;
     if (offset >= data.size()) {
         *out_rsize = 0;
+        g_fs.finish_io(lk, ino, fh, "Read");
         return Status::OK();
     }
 
@@ -308,14 +379,17 @@ Status BindingClient::Read(Ino ino, DataBuffer* data_buffer,
     // Fill the DataBuffer via the internal IOBuffer.
     dingofs::IOBuffer* io_buf = data_buffer->RawIOBuffer();
     io_buf->IOBuf().append(data.data() + offset, static_cast<size_t>(to_read));
+    // Leave physical padding beyond the logical read, as a cached block can.
+    io_buf->IOBuf().append("padding", 7);
     *out_rsize = to_read;
+    g_fs.finish_io(lk, ino, fh, "Read");
     return Status::OK();
 }
 
 Status BindingClient::Write(Ino ino, const char* buf, uint64_t size,
-                            uint64_t offset, uint64_t /*fh*/,
+                            uint64_t offset, uint64_t fh,
                             uint64_t* out_wsize) {
-    std::lock_guard<std::mutex> lk(g_fs.mu);
+    std::unique_lock lk(g_fs.mu);
     auto it = g_fs.inodes.find(ino);
     if (it == g_fs.inodes.end()) return Status::NotExist("not found");
 
@@ -326,12 +400,27 @@ Status BindingClient::Write(Ino ino, const char* buf, uint64_t size,
                 static_cast<size_t>(size));
     nd.attr.length = nd.data.size();
     *out_wsize = size;
+    g_fs.finish_io(lk, ino, fh, "Write");
     return Status::OK();
 }
 
-Status BindingClient::Flush(Ino, uint64_t)           { return Status::OK(); }
+Status BindingClient::Flush(Ino ino, uint64_t fh) {
+    std::lock_guard lock(g_fs.mu);
+    g_fs.history[{ino, fh}].push_back("Flush");
+    if (fh == g_fs.fail_flush_fh) return Status::NoSpace("injected flush error");
+    return Status::OK();
+}
+
 Status BindingClient::Fsync(Ino, int, uint64_t)       { return Status::OK(); }
-Status BindingClient::Release(Ino, uint64_t)          { return Status::OK(); }
+
+Status BindingClient::Release(Ino ino, uint64_t fh) {
+    std::lock_guard lock(g_fs.mu);
+    g_fs.history[{ino, fh}].push_back("Release");
+    if (fh == g_fs.fail_release_fh) {
+        return Status::IoError("injected release error");
+    }
+    return Status::OK();
+}
 
 Status BindingClient::Unlink(Ino parent, const std::string& name) {
     std::lock_guard<std::mutex> lk(g_fs.mu);

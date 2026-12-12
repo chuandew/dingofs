@@ -40,7 +40,7 @@
  *
  * Logging
  * =======
- * dingofs_mount() initialises glog automatically and shuts it down in
+ * By default, dingofs_mount() initialises glog and shuts it down in
  * dingofs_umount().  The following keys, set via dingofs_conf_set() or a
  * dingofs_conf_load() config file, control log behaviour:
  *
@@ -221,6 +221,8 @@ void dingofs_conf_print(uintptr_t h);
  *
  *   Logging (see "Logging" section in the file header for full details;
  *   these keys are ignored when using dingofs_mount_nolog()):
+ *     "init.glog"        — manage glog on mount (default: "true"). Accepts
+ *                          true/1 or false/0. Alias: "init_glog".
  *     "log.dir"          — directory for glog log files  (default: "/tmp")
  *     "log.level"        — min severity: INFO/WARNING/ERROR/FATAL
  *                          (default: "WARNING")
@@ -268,9 +270,11 @@ int dingofs_conf_get(uintptr_t h, const char* key,
  * and before any I/O.
  *
  *   `mds_addrs`  — (required) comma-separated MDS address list,
- *                  e.g. "10.0.0.1:8801,10.0.0.2:8801"
+ *                  (e.g. "10.0.0.1:8801,10.0.0.2:8801") or a MetaURL
+ *                  (mds://host:port/fs, memory://fs, or
+ *                  local://fs?storage=file&path=/absolute/path).
  *   `fsname`     — (required) name of the filesystem to mount, as created
- *                  on the MDS.
+ *                  on the MDS. A name provided by the MetaURL takes precedence.
  *   `mountpoint` — (required) logical label recorded in server-side logs
  *                  and metrics; does NOT create an OS-level mount point.
  *

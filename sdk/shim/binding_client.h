@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "client/vfs/client_session.h"
@@ -60,6 +61,9 @@ struct BindingConfig {
   std::string log_dir;
   std::string log_level;  // INFO WARNING ERROR FATAL
   int log_v = 0;
+
+  // Replay successful flag overrides made since the last conf_load.
+  std::vector<std::pair<std::string, std::string>> explicit_options;
 };
 
 // Tunable option descriptor returned by ListOptions().
@@ -161,11 +165,18 @@ class BindingClient {
   static void PrintOptions();
 
  private:
+  friend class BindingClientTestPeer;
+
   Context MakeContext();
   Context MakeContext(uint32_t uid, uint32_t gid);
 
+  // Only already-open file I/O may use the cached credentials.
+  Context MakeDataContext() const;
+
   std::unique_ptr<ClientSession> vfs_;
   bool self_inited_glog_ = false;
+  uint32_t uid_{0};
+  uint32_t gid_{0};
   int32_t pid_;
 };
 

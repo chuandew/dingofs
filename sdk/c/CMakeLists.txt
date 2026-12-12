@@ -42,6 +42,7 @@ target_include_directories(dingofs_c
 target_link_libraries(dingofs_c
     PRIVATE
         dingofs_shim
+        absl::cleanup
 )
 
 # GNU ld >= 2.38 errors when a versioned symbol (@@VERSION) from a static
