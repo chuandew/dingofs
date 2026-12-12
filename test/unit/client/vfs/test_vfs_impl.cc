@@ -21,14 +21,18 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/components/uid_gid_mapper.h"
 #include "client/vfs/data/write_pressure_controller.h"
 #include "client/vfs/data/writer/file_writer.h"
@@ -36,9 +40,11 @@
 #include "client/vfs/data_buffer.h"
 #include "client/vfs/hub/vfs_hub.h"
 #include "client/vfs/metasystem/mds/rpc.h"
+#include "client/vfs/metasystem/memory/metasystem.h"
 #include "client/vfs/vfs_impl.h"
 #include "common/blockaccess/accesser_common.h"
 #include "common/const.h"
+#include "common/options/blockaccess.h"
 #include "common/options/client.h"
 #include "common/status.h"
 #include "common/trace/trace_manager.h"
@@ -93,6 +99,151 @@ class FakePasswdSource : public PasswdSource {
 };
 
 }  // namespace
+
+TEST(VFSHubImplTest, ResolveCleanupExecutorThreadsCountAndValidation) {
+  constexpr char kCleanup[] = "vfs_cleanup_executor_thread";
+  gflags::FlagSaver flags;
+  int threads = 0;
+  for (int n : {1, 3, 8}) {
+    ASSERT_FALSE(
+        gflags::SetCommandLineOption(kCleanup, std::to_string(n).c_str())
+            .empty());
+    ASSERT_TRUE(VFSHubImpl::ResolveCleanupExecutorThreads(&threads).ok());
+    EXPECT_EQ(threads, n);
+  }
+  for (int n : {0, -1}) {
+    FLAGS_vfs_cleanup_executor_thread = n;
+    EXPECT_TRUE(
+        VFSHubImpl::ResolveCleanupExecutorThreads(&threads).IsInvalidParam());
+  }
+}
+
+TEST(VFSHubImplTest, VFSHubStartInvalidCleanupThreadsFailsFast) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_cleanup_executor_thread = 0;
+  VFSConfig config;
+  // Reaching metadata construction would return a different startup error.
+  config.metasystem_type = MetaSystemType::UNKNOWN;
+  TraceManager trace;
+  VFSHubImpl hub(config, ClientId(), trace);
+  Status status = hub.Start(/*skip_mount=*/false);
+  EXPECT_TRUE(status.IsInvalidParam()) << status.ToString();
+  EXPECT_NE(status.ToString().find("vfs_cleanup_executor_thread"),
+            std::string::npos);
+  EXPECT_EQ(hub.GetBlockingLane(), nullptr);
+  EXPECT_EQ(hub.GetCompletionLane(), nullptr);
+  EXPECT_EQ(hub.GetCleanupExecutor(), nullptr);
+  EXPECT_TRUE(hub.Stop(/*skip_unmount=*/false).ok());
+}
+
+class VFSHubCleanupTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    config_.metasystem_type = MetaSystemType::MEMORY;
+    FLAGS_vfs_use_fake_block_store = true;
+    blockaccess::FLAGS_use_fake_block_access = true;
+    FLAGS_vfs_write_buffer_total_mb = 64;
+    FLAGS_vfs_read_buffer_total_mb = 64;
+    FLAGS_vfs_compact_buffer_total_mb = 64;
+    FLAGS_vfs_blocking_lane_threads = 2;
+    FLAGS_vfs_completion_lane_shards = 1;
+  }
+
+  gflags::FlagSaver flags_;
+  VFSConfig config_;
+  TraceManager trace_;
+};
+
+TEST_F(VFSHubCleanupTest, PartialStartFailureStopsSharedCleanupWorkers) {
+  FLAGS_vfs_read_buffer_total_mb = 0;
+  VFSHubImpl hub(config_, ClientId(), trace_);
+  Status status = hub.Start(/*skip_mount=*/true);
+  ASSERT_TRUE(status.IsInternal()) << status.ToString();
+  EXPECT_NE(status.ToString().find("vfs_read_buffer_total_mb"),
+            std::string::npos);
+  auto* cleanup = hub.GetCleanupExecutor();
+  ASSERT_NE(cleanup, nullptr);
+  ASSERT_TRUE(cleanup->PostIoTask([] {}));
+  EXPECT_TRUE(hub.Stop(/*skip_unmount=*/false).ok());
+  EXPECT_FALSE(cleanup->PostIoTask([] {}));
+  EXPECT_FALSE(cleanup->PostMemoryCleanup([] {}));
+}
+
+TEST_F(VFSHubCleanupTest, DirectStopDrainsReadWaitersBeforeStoppingLanes) {
+  VFSHubImpl hub(config_, ClientId(), trace_);
+  ASSERT_TRUE(hub.Start(false).ok());
+  auto* pool = hub.GetReadMemPool();
+  auto slot = pool->Allocate(4096);
+  ASSERT_TRUE(slot);
+  bool aborted = false;
+  auto ticket = std::make_shared<WaiterTicket>();
+  ticket->wake_cb = [&](Status s) {
+    EXPECT_FALSE(hub.GetCompletionLane()->IsStopping());
+    aborted = s.IsAbort();
+  };
+  ASSERT_EQ(pool->TryEnqueueWaiter(0, ticket, 1), WaitResult::kEnqueued);
+  EXPECT_TRUE(hub.Stop(false).ok());
+  EXPECT_TRUE(aborted);
+  EXPECT_EQ(pool->AsyncWaiterCount(), 0u);
+}
+
+TEST_F(VFSHubCleanupTest, HandoverIgnoresCompletedWriterFailure) {
+  FLAGS_vfs_cleanup_executor_thread = 1;
+  VFSHubImpl hub(config_, ClientId(), trace_);
+  ASSERT_TRUE(hub.Start(/*skip_mount=*/false).ok());
+  auto* writer = hub.GetWriterTable()->AcquireWriter(42);
+  ASSERT_NE(writer, nullptr);
+  writer->SetStatusIfBroken(Status::IoError("reported on release"));
+  hub.GetWriterTable()->ReleaseWriter(writer);
+  std::promise<void> completed;
+  auto* cleanup = hub.GetCleanupExecutor();
+  ASSERT_TRUE(cleanup->PostIoTask([&] { completed.set_value(); }));
+  completed.get_future().wait();
+  ASSERT_EQ(cleanup->HistoricalErrorCount(), 1u);
+  EXPECT_TRUE(hub.Stop(/*skip_unmount=*/true).ok());
+}
+
+TEST_F(VFSHubCleanupTest, HandoverDrainsQueuedReportedWriterFailure) {
+  FLAGS_vfs_cleanup_executor_thread = 1;
+  VFSHubImpl hub(config_, ClientId(), trace_);
+  ASSERT_TRUE(hub.Start(false).ok());
+  auto* writer = hub.GetWriterTable()->AcquireWriter(42);
+  ASSERT_NE(writer, nullptr);
+  writer->SetStatusIfBroken(Status::IoError("reported on release"));
+
+  auto* cleanup = hub.GetCleanupExecutor();
+  std::promise<void> resume;
+  auto gate = resume.get_future();
+  ASSERT_TRUE(cleanup->PostIoTask([&] { gate.wait(); }));
+  hub.GetWriterTable()->ReleaseWriter(writer);
+  cleanup->BeginShutdownCapture();
+  resume.set_value();
+  EXPECT_TRUE(cleanup->DrainAndStopIoPhase().ok());
+  EXPECT_EQ(cleanup->HistoricalErrorCount(), 1u);
+  EXPECT_TRUE(hub.Stop(/*skip_unmount=*/true).ok());
+}
+
+TEST_F(VFSHubCleanupTest, NormalStopReturnsPostCloseError) {
+  VFSHubImpl hub(config_, ClientId(), trace_);
+  Status status = hub.Start(/*skip_mount=*/false);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  auto* handles = hub.GetHandleManager();
+  ASSERT_NE(handles->NewHandle(1, 42, O_RDONLY), nullptr);
+  // Admission closes inside HandleManager::Stop, after capture must begin.
+  ASSERT_TRUE(hub.GetCleanupExecutor()->PostClose([handles] {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (handles->FindHandlerGuard(1)) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        return Status::Timeout("handle admission still open");
+      std::this_thread::yield();
+    }
+    return Status::IoError("last close failed");
+  }));
+  status = hub.Stop(/*skip_unmount=*/false);
+  EXPECT_TRUE(status.IsIoError()) << status.ToString();
+  EXPECT_NE(status.ToString().find("last close failed"), std::string::npos);
+}
 
 TEST(VFSHubImplTest, StartRejectsMisalignedWritePageSize) {
   constexpr uint32_t kMisalignedPageSize = 8 * 1024 * 1024;
@@ -192,12 +343,26 @@ class VFSImplTest : public test::VFSTestBase {
     // table; restore the fixture-owned table after those locals are gone.
     ON_CALL(*mock_hub_, GetWriterTable())
         .WillByDefault(Return(writer_table_.get()));
+    ON_CALL(*mock_hub_, GetCleanupExecutor())
+        .WillByDefault(Return(cleanup_executor_.get()));
     handle_manager_->Stop();
+    writer_table_->Stop();
+    cleanup_executor_->DrainAndStopIoPhase();
     vfs_.reset();
   }
 
   TraceManager trace_manager_;
   std::unique_ptr<VFSImpl> vfs_;
+
+  void UseMemoryMeta(MetaSystemUPtr system) {
+    mock_meta_system_ = nullptr;
+    meta_wrapper_.reset();
+    meta_wrapper_ = std::make_unique<MetaWrapper>(std::move(system));
+    ASSERT_TRUE(meta_wrapper_->Init(true).ok());
+    ON_CALL(*mock_hub_, GetMetaSystem())
+        .WillByDefault(Return(meta_wrapper_.get()));
+    vfs_->meta_system_ = meta_wrapper_.get();
+  }
 
   // Helper accessible from TEST_F-derived subclasses (which are not friends
   // of VFSImpl themselves but inherit from this friend class).
@@ -205,6 +370,8 @@ class VFSImplTest : public test::VFSTestBase {
     vfs_->mount_root_path_ = path;
     vfs_->mount_root_ino_ = ino;
   }
+
+  void Rollback(Ino ino, uint64_t fh) { vfs_->RollbackFile(ctx_, ino, fh); }
 
   Status StartBrpcServer() { return vfs_->StartBrpcServer(); }
 
@@ -304,6 +471,268 @@ TEST_F(VFSImplTest, FallocateCollapseRejectsCombinedFlagsBeforeMetaCall) {
 
   EXPECT_TRUE(s.IsInvalidParam()) << s.ToString();
   EXPECT_EQ(s.ToSysErrNo(), EINVAL);
+}
+
+TEST_F(VFSImplTest, CreateTruncateDrainsDirtyPutAndInvalidatesSiblingCache) {
+  using namespace std::chrono_literals;
+  UseMemoryMeta(std::make_unique<memory::MemoryMetaSystem>());
+  const int flags = O_RDWR | O_CREAT;
+  Attr attr;
+  uint64_t first, second, n;
+  ASSERT_TRUE(
+      vfs_->Create(ctx_, 1, "file", 0, 0, 0600, flags, &first, &attr).ok());
+  const Ino ino = attr.ino;
+  std::promise<StatusCallback> pending;
+  std::map<std::string, std::string> blocks;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .Times(3)
+      .WillRepeatedly([&](auto, PutReq req, StatusCallback cb) {
+        auto& bytes = blocks[req.handle.Filename()];
+        bytes.resize(req.data.Size());
+        req.data.CopyTo(bytes.data(), bytes.size());
+        if (bytes == "dirty") return pending.set_value(std::move(cb));
+        cb(Status::OK());
+      });
+  EXPECT_CALL(*mock_block_store_, RangeAsync)
+      .WillRepeatedly([&](auto, RangeReq req, StatusCallback cb) {
+        const auto& data = blocks.at(req.handle.Filename());
+        std::memcpy(req.dst.data(), data.data() + req.offset, req.length);
+        cb(Status::OK());
+      });
+  auto read = [&](size_t size) {
+    DataBuffer buf;
+    EXPECT_TRUE(vfs_->Read(ctx_, ino, &buf, size, 0, first, &n).ok());
+    std::string result(n, 0);
+    if (n) EXPECT_EQ(buf.CopyTo(result.data(), n), n);
+    return result;
+  };
+  ASSERT_TRUE(vfs_->Write(ctx_, ino, "old", 3, 0, first, &n).ok());
+  EXPECT_EQ(read(3), "old");
+  // Dirty a disjoint range so the cached prefix survives until O_TRUNC.
+  ASSERT_TRUE(vfs_->Write(ctx_, ino, "dirty", 5, 4096, first, &n).ok());
+  ASSERT_TRUE(writer_table_->HasDirtyWriter(ino));
+  auto trunc = std::async(std::launch::async, [&] {
+    return vfs_->Create(std::make_shared<Context>("truncate"), 1, "file", 0, 0,
+                        0600, flags | O_TRUNC, &second, &attr);
+  });
+  auto put = pending.get_future();
+  ASSERT_EQ(put.wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(trunc.wait_for(0s), std::future_status::timeout);
+  put.get()(Status::OK());
+  ASSERT_TRUE(trunc.get().ok());
+  EXPECT_EQ(attr.ino, ino);
+  EXPECT_EQ(attr.length, 0u);
+  EXPECT_FALSE(writer_table_->HasDirtyWriter(ino));
+  EXPECT_EQ(read(8193), "");
+  ASSERT_TRUE(vfs_->Write(ctx_, ino, "z", 1, 8192, second, &n).ok());
+  EXPECT_EQ(read(3), std::string(3, 0));
+  EXPECT_EQ(read(8193), std::string(8192, 0) + "z");
+  EXPECT_TRUE(vfs_->Release(ctx_, ino, second).ok());
+  EXPECT_TRUE(vfs_->Release(ctx_, ino, first).ok());
+}
+
+TEST_F(VFSImplTest, DoubleReleasePreservesUnlinkedSibling) {
+  class PausedClose : public memory::MemoryMetaSystem {
+   public:
+    Status Close(ContextSPtr ctx, Ino ino, uint64_t fh) override {
+      if (++calls == 1) {
+        entered.set_value();
+        resume.get_future().wait();
+      }
+      return MemoryMetaSystem::Close(ctx, ino, fh);
+    }
+    std::atomic<int> calls{0};
+    std::promise<void> entered, resume;
+  };
+  auto system = std::make_unique<PausedClose>();
+  auto* meta = system.get();
+  UseMemoryMeta(std::move(system));
+  Attr attr;
+  uint64_t first, second, n;
+  ASSERT_TRUE(
+      vfs_->Create(ctx_, 1, "file", 0, 0, 0600, O_CREAT | O_RDWR, &first, &attr)
+          .ok());
+  const auto ino = attr.ino;
+  ASSERT_TRUE(vfs_->Open(ctx_, ino, O_RDWR, &second, nullptr).ok());
+  ASSERT_TRUE(vfs_->Unlink(ctx_, 1, "file").ok());
+  auto close = std::async(std::launch::async,
+                          [&] { return vfs_->Release(ctx_, ino, first); });
+  meta->entered.get_future().wait();
+  std::promise<Status> duplicate;
+  vfs_->ReleaseAsync(std::make_shared<Context>("duplicate"), ino, first,
+                     [&](Status s) { duplicate.set_value(s); });
+  auto result = duplicate.get_future();
+  EXPECT_EQ(result.wait_for(std::chrono::seconds(1)),
+            std::future_status::ready);
+  meta->resume.set_value();
+  EXPECT_TRUE(close.get().ok());
+  EXPECT_TRUE(result.get().ok());
+  EXPECT_EQ(meta->calls.load(), 1);
+  EXPECT_TRUE(vfs_->Write(ctx_, ino, "x", 1, 0, second, &n).ok());
+  EXPECT_EQ(n, 1u);
+  char stored = 0;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](auto, PutReq req, StatusCallback cb) {
+        req.data.CopyTo(&stored, 1);
+        cb(Status::OK());
+      });
+  EXPECT_CALL(*mock_block_store_, RangeAsync)
+      .WillOnce([&](auto, RangeReq req, StatusCallback cb) {
+        *req.dst.data() = stored;
+        cb(Status::OK());
+      });
+  DataBuffer out;
+  EXPECT_TRUE(vfs_->Read(ctx_, ino, &out, 1, 0, second, &n).ok());
+  char byte = 0;
+  EXPECT_EQ(out.CopyTo(&byte, 1), 1u);
+  EXPECT_EQ(byte, 'x');
+  EXPECT_TRUE(vfs_->Release(ctx_, ino, second).ok());
+  EXPECT_EQ(meta->calls.load(), 2);
+  EXPECT_TRUE(meta->GetAttr(ctx_, ino, &attr).IsNotFound());
+}
+
+TEST_F(VFSImplTest, CreateTruncateRejectsExistingDirectory) {
+  UseMemoryMeta(std::make_unique<memory::MemoryMetaSystem>());
+  Attr dir, attr;
+  ASSERT_TRUE(vfs_->MkDir(ctx_, 1, "dir", 0, 0, 0700, &dir).ok());
+  ASSERT_GT(dir.length, 0u);
+  uint64_t fh = 0;
+  auto s = vfs_->Create(ctx_, 1, "dir", 0, 0, 0644, O_CREAT | O_RDWR | O_TRUNC,
+                        &fh, &attr);
+  EXPECT_EQ(s, Status::IsDirectory("directory"));
+  EXPECT_EQ(s.ToSysErrNo(), EISDIR);
+  EXPECT_EQ(fh, 0u);
+  ASSERT_TRUE(vfs_->Lookup(ctx_, 1, "dir", &attr).ok());
+  EXPECT_EQ(attr.ino, dir.ino);
+  EXPECT_EQ(attr.type, FileType::kDirectory);
+  EXPECT_EQ(attr.length, dir.length);
+}
+
+TEST_F(VFSImplTest, CreateRetriesWhenUnlinkedBetweenLookupAndOpen) {
+  Attr old{};
+  old.ino = 55;
+  old.type = FileType::kFile;
+  old.length = 4096;
+  EXPECT_CALL(*mock_meta_system_, Create)
+      .WillOnce(Return(Status::Exist("exists")))
+      .WillOnce([](auto, auto, auto, auto, auto, auto, auto, Attr* attr, auto) {
+        EXPECT_EQ(attr->ino, Attr{}.ino);
+        EXPECT_EQ(attr->length, 0u);
+        attr->ino = 56;
+        attr->type = FileType::kFile;
+        return Status::OK();
+      });
+  EXPECT_CALL(*mock_meta_system_, Lookup)
+      .WillOnce(DoAll(SetArgPointee<3>(old), Return(Status::OK())));
+  EXPECT_CALL(*mock_meta_system_, Open(_, old.ino, O_RDWR, _, _))
+      .WillOnce(Return(Status::NotFound("unlinked")));
+  Attr attr;
+  uint64_t fh;
+  ASSERT_TRUE(
+      vfs_->Create(ctx_, 1, "file", 0, 0, 0600, O_CREAT | O_RDWR, &fh, &attr)
+          .ok());
+  EXPECT_EQ(attr.ino, 56u);
+  EXPECT_TRUE(vfs_->Release(ctx_, attr.ino, fh).ok());
+}
+
+TEST_F(VFSImplTest, CreateRetriesWhenExistingNameDisappears) {
+  Attr created;
+  created.ino = 56;
+  EXPECT_CALL(*mock_meta_system_, Create)
+      .WillOnce(Return(Status::Exist("exists")))
+      .WillOnce(testing::DoAll(testing::SetArgPointee<7>(created),
+                               Return(Status::OK())));
+  EXPECT_CALL(*mock_meta_system_, Lookup)
+      .WillOnce(Return(Status::NotFound("unlinked")));
+  Attr attr;
+  uint64_t fh;
+  ASSERT_TRUE(
+      vfs_->Create(ctx_, 1, "file", 0, 0, 0600, O_CREAT | O_RDWR, &fh, &attr)
+          .ok());
+  EXPECT_EQ(attr.ino, 56u);
+  EXPECT_TRUE(vfs_->Release(ctx_, attr.ino, fh).ok());
+}
+
+TEST_F(VFSImplTest, FailedSlicesAreCountedBeforeStatusReturn) {
+  const auto error = Status::IoError("slice failed");
+  EXPECT_CALL(*mock_meta_system_, NewSliceId).WillOnce(Return(error));
+  EXPECT_CALL(*mock_meta_system_, WriteSlice).WillOnce(Return(error));
+  EXPECT_CALL(*mock_meta_system_, Flush).WillOnce(Return(error));
+  uint64_t id = 0;
+  EXPECT_TRUE(meta_wrapper_->NewSliceId(ctx_, 56, &id).IsIoError());
+  EXPECT_TRUE(meta_wrapper_->WriteSlice(ctx_, 56, 0, 1, {}).IsIoError());
+  EXPECT_TRUE(meta_wrapper_->Flush(ctx_, 56, 1).IsIoError());
+  EXPECT_EQ(
+      bvar::Variable::describe_exposed("dingofs_vfs_new_sliceid_error_num"),
+      "1");
+  EXPECT_EQ(
+      bvar::Variable::describe_exposed("dingofs_vfs_write_slice_error_num"),
+      "1");
+  EXPECT_CALL(*mock_meta_system_, ReadSlice)
+      .WillOnce(Return(Status::IoError("read failed")));
+  std::vector<Slice> slices;
+  uint64_t version = 0;
+  EXPECT_TRUE(
+      meta_wrapper_->ReadSlice(ctx_, 56, 0, 1, &slices, version).IsIoError());
+  EXPECT_EQ(
+      bvar::Variable::describe_exposed("dingofs_vfs_read_slice_error_num"),
+      "1");
+  EXPECT_EQ(bvar::Variable::describe_exposed(
+                "dingofs_vfs_read_slice_qps_total_count"),
+            "0");
+}
+
+TEST_F(VFSImplTest, RollbackTimeoutInvalidatesOtherReaders) {
+  ASSERT_NE(handle_manager_->NewHandle(1, 56, O_RDONLY), nullptr);
+  Attr attr;
+  attr.ino = 56;
+  attr.length = 4096;
+  EXPECT_CALL(*mock_meta_system_, GetAttr(_, 56, _))
+      .WillRepeatedly(DoAll(SetArgPointee<2>(attr), Return(Status::OK())));
+  EXPECT_CALL(*mock_meta_system_, ReadSlice(_, 56, _, _, _, _)).Times(2);
+  EXPECT_CALL(*mock_meta_system_, RollbackFile(_, 56, 2))
+      .WillOnce(Return(Status::Timeout("lost reply")));
+  auto read = [&] {
+    DataBuffer data;
+    uint64_t bytes = 0;
+    EXPECT_TRUE(vfs_->Read(ctx_, 56, &data, 4096, 0, 1, &bytes).ok());
+    EXPECT_EQ(bytes, 4096u);
+  };
+  read();
+  read();
+  Rollback(56, 2);
+  read();
+}
+
+TEST_F(VFSImplTest, CopyFileRangeNetErrorInvalidatesDestination) {
+  ASSERT_NE(handle_manager_->NewHandle(1, 56, O_RDONLY), nullptr);
+  Attr attr;
+  attr.ino = 56;
+  attr.length = 4096;
+  EXPECT_CALL(*mock_meta_system_, GetAttr(_, 56, _))
+      .WillRepeatedly(DoAll(SetArgPointee<2>(attr), Return(Status::OK())));
+  EXPECT_CALL(*mock_meta_system_, ReadSlice(_, 56, _, _, _, _)).Times(3);
+  EXPECT_CALL(*mock_meta_system_, CopyFileRange(_, 55, 0, 56, 0, 4096, 0, _))
+      .WillOnce(Return(Status::NetError("lost reply")))
+      .WillOnce(Return(Status::Timeout("lost reply")));
+
+  auto read = [&] {
+    DataBuffer data;
+    uint64_t bytes = 0;
+    EXPECT_TRUE(vfs_->Read(ctx_, 56, &data, 4096, 0, 1, &bytes).ok());
+    EXPECT_EQ(bytes, 4096u);
+  };
+  read();
+  read();  // Cache hit.
+  uint64_t copied = 0;
+  EXPECT_TRUE(vfs_->CopyFileRange(ctx_, 55, 0, 0, 56, 0, 1, 4096, 0, &copied)
+                  .IsNetError());
+  EXPECT_EQ(copied, 0u);
+  read();  // Must fetch fresh slices despite the missing byte count.
+  EXPECT_TRUE(vfs_->CopyFileRange(ctx_, 55, 0, 0, 56, 0, 1, 4096, 0, &copied)
+                  .IsTimeout());
+  EXPECT_EQ(copied, 0u);
+  read();
 }
 
 TEST_F(VFSImplTest, CopyFileRange_RejectsDestinationAboveLimit) {
@@ -562,7 +991,13 @@ TEST_F(VFSImplTest, Write_PressureFlushFails_CrossChunkWriteReturnsShortWrite) {
   tiny_pool.SetPressureObserver(nullptr);
   controller.StopAndDrain();
   ASSERT_TRUE(pressure_executor.Stop());
-  cleanup_executor.DrainAndStopIoPhase();
+  // A FIFO marker on this single worker follows the last-holder close.
+  std::promise<void> completed;
+  ASSERT_TRUE(cleanup_executor.PostIoTask([&] { completed.set_value(); }));
+  completed.get_future().wait();
+  EXPECT_GE(cleanup_executor.HistoricalErrorCount(), 1u);
+  cleanup_executor.BeginShutdownCapture();
+  EXPECT_TRUE(cleanup_executor.DrainAndStopIoPhase().ok());
   cleanup_executor.Stop();
 }
 

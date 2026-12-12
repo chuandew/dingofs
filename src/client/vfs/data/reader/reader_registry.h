@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "absl/container/inlined_vector.h"
 #include "client/vfs/vfs_meta.h"
 
 namespace dingofs {
@@ -46,7 +47,7 @@ class alignas(64) ReaderRegistryShard {
   void Unregister(FileReader* reader);
   // Every returned reader owns one pin. Invalidate and ReleaseRef happen
   // after this function releases the lock, including after removal.
-  std::vector<FileReader*> Snapshot(Ino ino);
+  absl::InlinedVector<FileReader*, 8> Snapshot(Ino ino);
   // Background single-shard snapshot across all inodes of this shard: every
   // returned reader owns one reference pin taken under the shard lock. The
   // caller releases refs outside any registry lock. Closed readers may

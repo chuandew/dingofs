@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -27,6 +28,7 @@
 #include <utility>
 
 #include "client/vfs/blockstore/block_store.h"
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/data/common/data_utils.h"
 #include "client/vfs/hub/vfs_hub.h"
 
@@ -36,11 +38,49 @@ namespace vfs {
 
 namespace {
 
-bvar::Adder<uint64_t> vfs_block_rreq_inflighting("vfs_block_rreq_inflighting");
+static std::atomic<uint64_t> inflight_block_reads{0};
+bvar::PassiveStatus<uint64_t> vfs_block_rreq_inflighting(
+    "vfs_block_rreq_inflighting",
+    [](void*) { return inflight_block_reads.load(std::memory_order_relaxed); },
+    nullptr);
+
+Status BlockReadStatus(Status status) {
+  if (status.ok()) return status;
+  const auto message =
+      fmt::format("data block read failed: {}", status.ToString());
+  LOG(ERROR) << message;
+  return Status::IoError(message);
+}
 
 Chunk MakeChunk(VFSHub* hub, const ChunkReq& req) {
   return Chunk(hub->GetFsId(), req.ino, req.index, hub->GetChunkSize(),
                hub->GetBlockSize());
+}
+
+void ReadSingleBlock(ContextSPtr ctx, VFSHub* hub, const ChunkReq& req,
+                     RangeReq range_req, StatusCallback callback) {
+  inflight_block_reads.fetch_add(1, std::memory_order_relaxed);
+  hub->GetBlockStore()->RangeAsync(
+      std::move(ctx), std::move(range_req),
+      [hub, ino = req.ino, req_id = req.req_id,
+       cb = std::move(callback)](Status s) mutable {
+        CHECK(cb) << "duplicate block read callback";
+        auto local_cb = std::move(cb);
+        cb = nullptr;
+        inflight_block_reads.fetch_sub(1, std::memory_order_relaxed);
+        auto finish = [cb = std::move(local_cb),
+                       status = std::move(s)]() mutable {
+          cb(BlockReadStatus(std::move(status)));
+        };
+        if (hub->GetBlockStore()->GetCallbackDomain() ==
+            blockaccess::CallbackDomain::kPollerSensitive) {
+          std::function<void()> run = std::move(finish);
+          auto* lane = hub->GetCompletionLane();
+          if (lane && lane->PostAny(ino, req_id, run)) return;
+          return run();
+        }
+        finish();
+      });
 }
 
 }  // namespace
@@ -65,7 +105,8 @@ ChunkReadOp::BlockCacheReadReq::BlockCacheReadReq(
       ino(other.ino),
       block_req(other.block_req),
       dst(other.dst),
-      completed(other.completed.load(std::memory_order_relaxed)) {}
+      completed(other.completed.load(std::memory_order_relaxed)),
+      status(std::move(other.status)) {}
 
 std::string ChunkReadOp::BlockCacheReadReq::UUID() const {
   return fmt::format("rreq-{}-breq-{}", req_id, req_index);
@@ -151,13 +192,14 @@ void ChunkReadOp::Prepare(const std::vector<Slice>& slices, ReadBufView dst) {
   }
 
   CHECK_EQ(slot_off, dst.len);
-  remaining_.store(requests_.size(), std::memory_order_release);
+  remaining_.store(requests_.size() + 1, std::memory_order_release);
 }
 
 void ChunkReadOp::DispatchAll(ContextSPtr ctx) {
   for (size_t i = 0; i < requests_.size(); ++i) {
     DispatchOne(ctx, i);  // each request gets its own ContextSPtr reference
   }
+  Arrive();  // Release the dispatch sentinel after every RangeAsync returns.
 }
 
 void ChunkReadOp::DispatchOne(ContextSPtr ctx, size_t index) {
@@ -171,7 +213,7 @@ void ChunkReadOp::DispatchOne(ContextSPtr ctx, size_t index) {
     return;
   }
 
-  vfs_block_rreq_inflighting << 1;
+  inflight_block_reads.fetch_add(1, std::memory_order_relaxed);
 
   RangeReq range_req;
   range_req.handle =
@@ -184,7 +226,6 @@ void ChunkReadOp::DispatchOne(ContextSPtr ctx, size_t index) {
   hub_->GetBlockStore()->RangeAsync(
       std::move(ctx), std::move(range_req),
       [self = std::move(self), index](Status status) mutable {
-        vfs_block_rreq_inflighting << -1;
         self->OnBlockDone(index, std::move(status));
       });
 }
@@ -195,53 +236,40 @@ void ChunkReadOp::OnBlockDone(size_t index, Status status) {
   CHECK(!read_req.completed.exchange(true, std::memory_order_relaxed))
       << UUID() << " duplicate block read callback: " << read_req.ToString();
 
-  if (status.ok()) {
-    VLOG(6) << fmt::format("{} Success read block_req: {}", UUID(),
-                           read_req.ToString());
-  } else {
-    LOG(WARNING) << fmt::format("{} Fail read block_req: {}, status: {}",
-                                UUID(), read_req.ToString(), status.ToString());
+  if (!read_req.block_req.IsHole()) {
+    inflight_block_reads.fetch_sub(1, std::memory_order_relaxed);
+  }
+  read_req.status = std::move(status);
+  Arrive();
+}
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (status_.ok()) {
-      status_ = std::move(status);
-    } else if (status_.IsNotFound() && !status.IsNotFound()) {
-      status_ = std::move(status);
+void ChunkReadOp::Arrive() {
+  const uint64_t prev = remaining_.fetch_sub(1, std::memory_order_acq_rel);
+  CHECK_GT(prev, 0);
+  if (prev != 1) return;
+  if (hub_->GetBlockStore()->GetCallbackDomain() ==
+      blockaccess::CallbackDomain::kPollerSensitive) {
+    auto* lane = hub_->GetCompletionLane();
+    if (lane &&
+        lane->PostAny(chunk_.ino, req_.req_id,
+                      [self = shared_from_this()] { self->Finish(); })) {
+      return;
     }
   }
-
-  // Publishing completion is the last normal access for a non-final callback.
-  const uint64_t previous = remaining_.fetch_sub(1, std::memory_order_acq_rel);
-  CHECK_GT(previous, 0) << UUID() << " completion counter underflow";
-
-  if (previous == 1) {
-    Finish();
-  }
+  Finish();
 }
 
 void ChunkReadOp::Finish() {
   Status final_status;
-  StatusCallback callback;
-
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    final_status = std::move(status_);
-    if (!final_status.ok()) {
-      const std::string original_status = final_status.ToString();
-      LOG(ERROR) << fmt::format(
-          "{} Data block read failed, convert status to IoError, "
-          "original_status: {}, req: {}",
-          UUID(), original_status, req_.ToString());
-      final_status = Status::IoError(
-          fmt::format("data block read failed: {}", original_status));
+  for (auto& request : requests_) {
+    if (request.status.ok()) continue;
+    if (final_status.ok() || !request.status.IsNotFound()) {
+      final_status = std::move(request.status);
+      if (!final_status.IsNotFound()) break;
     }
-
-    callback = std::move(callback_);
   }
-
-  VLOG(4) << fmt::format("{} ChunkReadOp finished", UUID());
-  callback(std::move(final_status));
-  // Do not access operation members after invoking the final callback.
+  auto callback = std::move(callback_);
+  callback(BlockReadStatus(std::move(final_status)));
 }
 
 }  // namespace detail
@@ -249,6 +277,45 @@ void ChunkReadOp::Finish() {
 void StartChunkRead(ContextSPtr ctx, VFSHub* hub, const ChunkReq& req,
                     const std::vector<Slice>& slices, ReadBufView dst,
                     StatusCallback callback) {
+  const int64_t chunk_size = hub->GetChunkSize();
+  const int64_t chunk_start = req.index * chunk_size;
+  CHECK_GE(chunk_start + chunk_size, req.frange.End());
+  CHECK_GT(req.frange.len, 0);
+  CHECK_EQ(dst.len, static_cast<size_t>(req.frange.len));
+  CHECK_NOTNULL(dst.base);
+
+  // A newer partial overlap shadows the older slices only in part. Let the
+  // general planner split that case, even if an older slice covers everything.
+  auto it = std::find_if(slices.rbegin(), slices.rend(), [&](const Slice& s) {
+    return FileRange{chunk_start + s.pos, s.len}.Overlaps(req.frange);
+  });
+  const FileRange mapping = it == slices.rend()
+                                ? req.frange
+                                : FileRange{chunk_start + it->pos, it->len};
+  if (mapping.offset <= req.frange.offset &&
+      req.frange.End() <= mapping.End()) {
+    if (it == slices.rend() || it->id == 0) {
+      std::memset(dst.data(), 0, dst.len);
+      return callback(Status::OK());
+    }
+    const Slice& slice = *it;
+    const int64_t block_size = hub->GetBlockSize();
+    const int64_t physical_offset =
+        slice.off + (req.frange.offset - mapping.offset);
+    const int64_t block_index = physical_offset / block_size;
+    const int64_t block_end =
+        std::min<int64_t>((block_index + 1) * block_size, slice.size);
+    const int64_t file_block_end =
+        std::min(mapping.offset + (block_end - slice.off), mapping.End());
+    if (req.frange.End() <= file_block_end) {
+      BlockKey key(slice.id, block_index, block_end - block_index * block_size);
+      RangeReq range_req{BlockHandle(hub->GetFsId(), key),
+                         physical_offset % block_size, req.frange.len, dst};
+      return ReadSingleBlock(std::move(ctx), hub, req, std::move(range_req),
+                             std::move(callback));
+    }
+  }
+
   auto op =
       std::make_shared<detail::ChunkReadOp>(hub, req, std::move(callback));
   op->Run(std::move(ctx), slices, dst);

@@ -23,6 +23,7 @@
 #include <memory>
 
 #include "client/vfs/common/client_id.h"
+#include "client/vfs/common/inode_write_barrier.h"
 #include "client/vfs/data_buffer.h"
 #include "client/vfs/handle/handle_manager.h"
 #include "client/vfs/hub/vfs_hub.h"
@@ -47,6 +48,18 @@ class VFSImpl : public VFS {
 
   Status Start(bool skip_mount) override;
 
+  void OnQuiescing() override;
+  bool SupportsCheckpoint() const override;
+  void ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                 uint64_t size, uint64_t offset, uint64_t fh,
+                 std::atomic<bool>* cancelled, ReadCallback cb) override {
+    ReadAsync(ctx, ino, data_buffer, size, offset, fh, cancelled, std::move(cb),
+              {});
+  }
+  void ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                 uint64_t size, uint64_t offset, uint64_t fh,
+                 std::atomic<bool>* cancelled, ReadCallback cb,
+                 RegisterReadInterrupt on_wait) override;
   Status Stop(bool skip_unmount) override;
 
   bool Dump(ContextSPtr ctx, Json::Value& value) override;
@@ -101,13 +114,19 @@ class VFSImpl : public VFS {
                uint64_t offset, uint64_t fh, uint64_t* out_wsize) override;
 
   Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) override;
+  void FlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                  StatusCallback cb) override;
 
   // best-effort length rollback on data-flush failure (ADR-0003)
   void RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh);
 
   Status Release(ContextSPtr ctx, Ino ino, uint64_t fh) override;
+  void ReleaseAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                    StatusCallback cb) override;
 
   Status Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) override;
+  void FsyncAsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh,
+                  StatusCallback cb) override;
 
   Status SetXattr(ContextSPtr ctx, Ino ino, const std::string& name,
                   const std::string& value, int flags) override;
@@ -144,12 +163,34 @@ class VFSImpl : public VFS {
   Status GetInfo(std::string* info) override;
 
  private:
+  friend class VFSAsyncFlushTest;
   friend class VFSImplTest;
   friend class ::dingofs::client::ClientSessionLifecycleTest;
 
   // Test-only constructor: inject a pre-built VFSHub.
   VFSImpl(std::unique_ptr<VFSHub> hub, TraceManager& trace_manager);
 
+  enum class FlushMode { kFlush, kFsync, kDataSync };
+  void FlushFileAsync(ContextSPtr ctx, Ino ino, uint64_t fh, FlushMode mode,
+                      StatusCallback cb);
+  Status FlushMetaChecked(ContextSPtr ctx, Ino ino, uint64_t fh,
+                          Handle* handle);
+  Status CloseMetaChecked(ContextSPtr ctx, Ino ino, uint64_t fh, Handle* handle,
+                          Status* flush_status);
+  void RunMetaFlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh, Handle* handle,
+                         StatusCallback cb);
+  struct GatedCompletion;
+  void PostRollback(ContextSPtr ctx, Ino ino, uint64_t fh, Status error,
+                    std::shared_ptr<GatedCompletion> state);
+  Status AbortDrainAndRollbackLocked(ContextSPtr ctx, Ino ino, uint64_t fh,
+                                     FileWriter* writer, Status error);
+  void AbortDrainAndRollbackAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                                  FileWriter* writer, Status error,
+                                  std::shared_ptr<GatedCompletion> state);
+  Status FlushWriterWithRollback(ContextSPtr ctx, const Handle* handle,
+                                 bool datasync);
+  void FlushWriterWithRollbackAsync(ContextSPtr ctx, const Handle* handle,
+                                    bool datasync, StatusCallback cb);
   Status StartBrpcServer();
 
   void StopBrpcServer();
@@ -206,6 +247,9 @@ class VFSImpl : public VFS {
   // the mount-time fs_info; runtime `updatefs --trash_days` requires remount.
   bool IsTrashVisible() const { return vfs_hub_->GetFsInfo().trash_days > 0; }
 
+  // Lock order: structural barrier, FileWriter gate, ChunkSet flush guard,
+  // ChunkSet lock, inode epoch stripe, leaf cache locks.
+  InodeWriteBarrier write_barrier_;
   TraceManager& trace_manager_;
   const ClientId client_id_;
 

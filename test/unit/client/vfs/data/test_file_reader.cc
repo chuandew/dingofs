@@ -96,17 +96,30 @@ class FileReaderTest : public test::VFSTestBase {
   std::unique_ptr<TraceManager> trace_manager_;
 };
 
-// Read-only white-box synchronization for concurrency tests. Production
-// behavior is still driven exclusively through FileReader's public API; the
-// peer only lets a test wait for a precise state instead of guessing executor
-// progress with sleep_for().
 class FileReaderTestPeer {
  public:
+  static ReadRequestSptr AddRequest(FileReader* reader, int64_t offset,
+                                    const std::string& data,
+                                    ReadRequestState state = kReady) {
+    std::lock_guard<std::mutex> lock(reader->mutex_);
+    auto req = reader->NewReadRequest(offset, offset + data.size());
+    std::memcpy(req->dst.data(), data.data(), data.size());
+    req->state = state;
+    req->access_sec = 0;
+    return req;
+  }
+
+  static bool AppendReady(FileReader* reader, FileRange range,
+                          IOBuffer* output) {
+    std::lock_guard<std::mutex> lock(reader->mutex_);
+    return reader->AppendReady(range, output);
+  }
+
   static int64_t RefCount(FileReader* reader) {
     return reader->refs_.load(std::memory_order_acquire);
   }
 
-  static bool WaitForRequest(
+  static ReadRequestSptr WaitForRequest(
       FileReader* reader, int64_t offset, ReadRequestState state,
       int32_t min_readers,
       std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
@@ -118,15 +131,90 @@ class FileReaderTestPeer {
           std::lock_guard<std::mutex> req_lock(req->mutex);
           if (req->req.frange.offset == offset && req->state == state &&
               req->readers >= min_readers) {
-            return true;
+            return req;
           }
         }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
-    return false;
+    return nullptr;
+  }
+
+  static void ShrinkProtected(FileReader* reader, const ReadRequestSptr& req) {
+    reader->policy_->level = 1;
+    reader->policy_->last_offset = 4096;
+    ASSERT_TRUE(reader->IsProtectedReq(req));
+    reader->ShrinkMem();
+  }
+
+  static bool Contains(FileReader* reader, const ReadRequestSptr& req) {
+    std::lock_guard<std::mutex> lock(reader->mutex_);
+    return reader->requests_.count(req->ReqId()) != 0;
   }
 };
+
+TEST_F(FileReaderTest, PressureShortensProtectedRequestLifetime) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_read_mempool_readahead_watermark = 0.8;
+  auto* reader = MakeOpenReader();
+  SCOPED_CLEANUP({ CloseAndRelease(reader); });
+  auto req = FileReaderTestPeer::AddRequest(reader, 0, "abc");
+  std::vector<ReadBuf> pressure;
+  for (int i = 0; i < 57; ++i)
+    pressure.push_back(read_mem_pool_->Allocate(1 << 20));
+  pressure.push_back(read_mem_pool_->Allocate(512 << 10));
+  ASSERT_NEAR(read_mem_pool_->UsageRatio(), 0.9, 0.01);
+  req->access_sec = butil::monotonic_time_s() - 15;
+  FileReaderTestPeer::ShrinkProtected(reader, req);
+  EXPECT_FALSE(FileReaderTestPeer::Contains(reader, req));
+}
+
+TEST_F(FileReaderTest, AppendReadySingleCoveringRequest) {
+  auto* reader = MakeOpenReader();
+  auto partial = FileReaderTestPeer::AddRequest(reader, 2, "xx");
+  auto full = FileReaderTestPeer::AddRequest(reader, 1, "abcdef");
+  IOBuffer output("p", 1);
+  EXPECT_TRUE(FileReaderTestPeer::AppendReady(reader, {2, 4}, &output));
+  EXPECT_EQ(output.IOBuf().to_string(), "pbcde");
+  EXPECT_GT(full->access_sec, 0);
+  EXPECT_EQ(partial->access_sec, 0);
+  CloseAndRelease(reader);
+}
+
+TEST_F(FileReaderTest, AppendReadyStitchesUnorderedFragments) {
+  auto* reader = MakeOpenReader();
+  std::string expected;
+  for (int i = 0; i < 64; ++i) expected.push_back('a' + i % 26);
+  for (int i = 63; i >= 0; --i) {
+    FileReaderTestPeer::AddRequest(reader, i, expected.substr(i, 1));
+  }
+  IOBuffer output;
+  EXPECT_TRUE(FileReaderTestPeer::AppendReady(reader, {0, 64}, &output));
+  EXPECT_EQ(output.IOBuf().to_string(), expected);
+  CloseAndRelease(reader);
+}
+
+TEST_F(FileReaderTest, AppendReadySkipsCoveredAndOverlappingBytes) {
+  auto* reader = MakeOpenReader();
+  FileReaderTestPeer::AddRequest(reader, 3, "defgh");
+  FileReaderTestPeer::AddRequest(reader, 0, "xx");
+  FileReaderTestPeer::AddRequest(reader, 0, "abcde");
+  IOBuffer output;
+  EXPECT_TRUE(FileReaderTestPeer::AppendReady(reader, {1, 6}, &output));
+  EXPECT_EQ(output.IOBuf().to_string(), "bcdefg");
+  CloseAndRelease(reader);
+}
+
+TEST_F(FileReaderTest, AppendReadyGapLeavesOutputUntouched) {
+  auto* reader = MakeOpenReader();
+  FileReaderTestPeer::AddRequest(reader, 0, "ab");
+  FileReaderTestPeer::AddRequest(reader, 2, "c", kNew);
+  FileReaderTestPeer::AddRequest(reader, 3, "de");
+  IOBuffer output("prefix", 6);
+  EXPECT_FALSE(FileReaderTestPeer::AppendReady(reader, {0, 5}, &output));
+  EXPECT_EQ(output.IOBuf().to_string(), "prefix");
+  CloseAndRelease(reader);
+}
 
 // 1. Read() of a zero-length range returns 0 bytes.
 TEST_F(FileReaderTest, Read_ZeroSize_ReturnsZero) {
@@ -657,6 +745,12 @@ TEST_F(FileReaderTest, RegistrySnapshotPinsReaderAcrossUnregisterAndClose) {
     SyncPoint::GetInstance()->DisableProcessing();
     SyncPoint::GetInstance()->ClearAllCallBacks();
   });
+  // An EOF read marks this reader active without creating background requests
+  // that could also pin it during unregister.
+  DataBuffer out;
+  uint64_t bytes = 0;
+  ASSERT_TRUE(reader->Read(ctx_, &out, 1, file_length_, &bytes).ok());
+  ASSERT_EQ(bytes, 0u);
   SyncPoint::GetInstance()->SetCallBack(
       "ReaderRegistry::InvalidateByIno:after_snapshot", [&](void* arg) {
         if (arg == reader_registry_.get()) gate->EnterAndWait();
@@ -709,6 +803,50 @@ TEST_F(FileReaderTest, Read_RepeatedInlineError_NoCleanupRace) {
     ASSERT_FALSE(s.ok()) << "iter=" << i;
   }
   CloseAndRelease(r);
+}
+
+TEST_F(FileReaderTest, SyncRead_InlineAndAsyncCompletionRaceStress) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_inline_submit = false;
+  constexpr int kThreads = 4;
+  constexpr int kIterations = 125;
+  constexpr int kSize = 64;
+  InstallFullSlice(mock_meta_system_);
+  ON_CALL(*mock_meta_system_, GetAttr(_, kIno, _))
+      .WillByDefault(
+          DoAll(SetArgPointee<2>(MakeAttr(kIno, kSize)), Return(Status::OK())));
+  std::atomic<int> fetches{0};
+  ON_CALL(*mock_block_store_, RangeAsync)
+      .WillByDefault([&fetches](ContextSPtr, RangeReq req, StatusCallback cb) {
+        ++fetches;
+        std::memset(req.dst.data(), 'x', req.length);
+        cb(Status::OK());
+      });
+
+  std::array<std::thread, kThreads> workers;
+  for (int i = 0; i < kThreads; ++i) {
+    workers[i] = std::thread([&, i] {
+      auto* reader = MakeOpenReader(kIno, kFh + i);
+      auto cleanup = MakeScopedCleanup([&] { CloseAndRelease(reader); });
+      for (int j = 0; j < kIterations; ++j) {
+        reader->Invalidate(0, kSize);
+        // Cold reads fetch on the read executor. Cache hits complete inline.
+        // Reading the entire file excludes readahead.
+        for (int pass = 0; pass < 2; ++pass) {
+          DataBuffer buf;
+          uint64_t rsize = 0;
+          Status s = reader->Read(ctx_, &buf, kSize, 0, &rsize);
+          ASSERT_TRUE(s.ok()) << s.ToString();
+          ASSERT_EQ(rsize, kSize);
+          std::string bytes(kSize, '\0');
+          buf.RawIOBuffer()->CopyTo(bytes.data(), bytes.size());
+          ASSERT_EQ(bytes, std::string(kSize, 'x'));
+        }
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  EXPECT_EQ(fetches.load(), kThreads * kIterations);
 }
 
 // 16. Invalidate() on a kBusy request must trigger a re-read (kRefresh ->
@@ -873,9 +1011,8 @@ TEST_F(FileReaderTest, Close_WhileWaiting_ReturnsAbort) {
   r->ReleaseRef();
 }
 
-// 19. Invalidate() on a kReady request that is still owned by a foreground
-// read must retain the request, move it back to kNew, and refill it before the
-// foreground read is allowed to consume that range.
+// 19. A multi-block read keeps its detached snapshot until all blocks settle,
+// then retries the invalidated range into a fresh slot.
 TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
   InstallFullSlice(mock_meta_system_);
   ON_CALL(*mock_hub_, GetFsInfo())
@@ -889,13 +1026,14 @@ TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
       .WillByDefault([first_gate, second_block_calls](ContextSPtr, RangeReq req,
                                                       StatusCallback cb) {
         const std::string key = req.handle.Filename();
+        int generation = 0;
         if (key.rfind("1_0_", 0) == 0) {
           first_gate->EnterAndWait();
         } else if (key.rfind("1_1_", 0) == 0) {
-          second_block_calls->fetch_add(1);
+          generation = second_block_calls->fetch_add(1) + 1;
         }
         if (req.dst.base != nullptr && req.length > 0) {
-          std::memset(req.dst.data(), 0, req.length);
+          std::memset(req.dst.data(), generation, req.length);
         }
         cb(Status::OK());
       });
@@ -915,8 +1053,9 @@ TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
   }
   // The foreground Read waits on block 0 while block 1 has already completed,
   // leaving block 1 in kReady with its reader reference still registered.
-  if (!FileReaderTestPeer::WaitForRequest(
-          r, /*offset=*/4096, ReadRequestState::kReady, /*min_readers=*/1)) {
+  auto original = FileReaderTestPeer::WaitForRequest(
+      r, /*offset=*/4096, ReadRequestState::kReady, /*min_readers=*/1);
+  if (!original) {
     first_gate->Release();
     reader.join();
     CloseAndRelease(r);
@@ -924,12 +1063,12 @@ TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
   }
 
   r->Invalidate(/*offset=*/4096, /*size=*/4096);
-  if (!FileReaderTestPeer::WaitForRequest(
-          r, /*offset=*/4096, ReadRequestState::kReady, /*min_readers=*/1)) {
-    first_gate->Release();
-    reader.join();
-    CloseAndRelease(r);
-    FAIL() << "invalidated second block did not become ready again";
+  EXPECT_FALSE(FileReaderTestPeer::Contains(r, original));
+  {
+    std::lock_guard<std::mutex> lock(original->mutex);
+    EXPECT_TRUE(original->detached);
+    EXPECT_EQ(original->state, kReady);
+    EXPECT_EQ(original->readers, 1);
   }
   first_gate->Release();
 
@@ -937,8 +1076,79 @@ TEST_F(FileReaderTest, Invalidate_ReadyRequestWithReader_Rereads) {
   EXPECT_TRUE(read_status.ok()) << read_status.ToString();
   EXPECT_EQ(rsize, 8192u);
   EXPECT_EQ(second_block_calls->load(), 2);
+  char old_byte = 0;
+  char new_byte = 0;
+  original->buffer.CopyTo(&old_byte, 1);
+  buf.RawIOBuffer()->CopyTo(&new_byte, 1, 4096);
+  EXPECT_EQ(old_byte, 1);
+  EXPECT_EQ(new_byte, 2);
 
   CloseAndRelease(r);
+}
+
+TEST_F(FileReaderTest,
+       Invalidate_MultipleAdjacentReaderHeldRequests_AllDetachedAndReread) {
+  constexpr int kBlock = 4096;
+  constexpr int kHeld = 3;
+  constexpr int kSize = (kHeld + 1) * kBlock;
+  InstallFullSlice(mock_meta_system_);
+  ON_CALL(*mock_hub_, GetFsInfo())
+      .WillByDefault(Return(test::MakeTestFsInfo(4 * 1024 * 1024, kBlock)));
+  ON_CALL(*mock_meta_system_, GetAttr(_, kIno, _))
+      .WillByDefault(
+          DoAll(SetArgPointee<2>(MakeAttr(kIno, kSize)), Return(Status::OK())));
+  const auto last_block = BlockKey(1, kHeld, kBlock).Filename();
+  auto gate = std::make_shared<RangeGate>();
+  std::atomic<char> payload{'a'};
+  ON_CALL(*mock_block_store_, RangeAsync)
+      .WillByDefault([gate, last_block, &payload](ContextSPtr, RangeReq req,
+                                                  StatusCallback cb) {
+        if (req.handle.Filename() == last_block) gate->EnterAndWait();
+        std::memset(req.dst.data(), payload.load(), req.length);
+        cb(Status::OK());
+      });
+
+  auto* reader = MakeOpenReader();
+  auto cleanup = MakeScopedCleanup([&] { CloseAndRelease(reader); });
+  DataBuffer original_read;
+  uint64_t rsize = 0;
+  auto pending = std::async(std::launch::async, [&] {
+    return reader->Read(ctx_, &original_read, kSize, 0, &rsize);
+  });
+  auto release = MakeScopedCleanup([&] { gate->Release(); });
+  ASSERT_TRUE(gate->WaitEntered());
+
+  // The last block holds the multi-block read open while all three adjacent
+  // blocks are ready and still owned by that read.
+  std::array<ReadRequestSptr, kHeld> held;
+  for (int i = 0; i < kHeld; ++i) {
+    held[i] = FileReaderTestPeer::WaitForRequest(reader, i * kBlock, kReady, 1);
+    ASSERT_NE(held[i], nullptr) << i;
+  }
+  payload.store('b');
+  reader->Invalidate(0, kHeld * kBlock);
+  for (const auto& req : held) {
+    EXPECT_FALSE(FileReaderTestPeer::Contains(reader, req));
+    std::lock_guard<std::mutex> lock(req->mutex);
+    EXPECT_TRUE(req->detached);
+    EXPECT_EQ(req->state, kReady);
+    EXPECT_EQ(req->readers, 1);
+  }
+
+  DataBuffer fresh;
+  uint64_t fresh_size = 0;
+  ASSERT_TRUE(reader->Read(ctx_, &fresh, kHeld * kBlock, 0, &fresh_size).ok());
+  ASSERT_EQ(fresh_size, kHeld * kBlock);
+  std::string bytes(fresh_size, '\0');
+  fresh.RawIOBuffer()->CopyTo(bytes.data(), bytes.size());
+  EXPECT_EQ(bytes, std::string(fresh_size, 'b'));
+
+  gate->Release();
+  ASSERT_TRUE(pending.get().ok());
+  ASSERT_EQ(rsize, kSize);
+  bytes.resize(rsize);
+  original_read.RawIOBuffer()->CopyTo(bytes.data(), bytes.size());
+  EXPECT_EQ(bytes, std::string(rsize, 'b'));
 }
 
 // 20. Bounded chaos test for the public concurrency surface. Multiple readers

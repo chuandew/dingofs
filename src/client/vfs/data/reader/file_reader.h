@@ -21,13 +21,14 @@
 
 #include <atomic>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <mutex>
 
+#include "absl/container/btree_map.h"
 #include "client/vfs/data/reader/read_request.h"
 #include "client/vfs/data/reader/readahead_policy.h"
 #include "client/vfs/data_buffer.h"
+#include "client/vfs/vfs.h"
 #include "common/status.h"
 #include "common/trace/context.h"
 
@@ -45,6 +46,10 @@ class FileReader {
   ~FileReader();
 
   void Close();
+
+  void ReadAsync(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
+                 int64_t offset, std::atomic<bool>* cancelled, ReadCallback cb,
+                 RegisterReadInterrupt on_wait = {});
 
   Status Read(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
               int64_t offset, uint64_t* out_rsize);
@@ -65,9 +70,20 @@ class FileReader {
   // caller should ensure ReleaseRef called outside of lock
   void ReleaseRef();
 
+  bool HasEverRead() const {
+    return ever_read_.load(std::memory_order_seq_cst);
+  }
+
   Ino GetIno() const { return ino_; }
 
+  static constexpr uint8_t kMaxRefreshCount = 16;
+
  private:
+  static constexpr size_t kMaxReadRequests = 64;
+  struct AsyncRead;
+  friend class VFSAsyncFlushTest;
+  friend class FileReaderAsyncTest;
+  friend class ReaderRegistryTest;
   friend class FileReaderTestPeer;
   friend class ReaderRegistryTaskTestPeer;
 
@@ -90,12 +106,12 @@ class FileReader {
   int64_t UsedMem() const;
   double UsedRatio() const;
 
+  void DoReadRequstInline(ContextSPtr ctx, ReadRequestSptr req);
   // Posts DoReadRequst to the read executor; takes no locks itself.
-  void RunReadRequest(ReadRequestSptr req);
-  // Run on executor threads WITHOUT mutex_; they only take req->mutex. This is
-  // why cleanup eligibility must be re-established under mutex_ before erase.
-  void OnReadRequestComplete(ReadRequestSptr req, Status s);
-  void DoReadRequst(ReadRequestSptr req);
+  void RunReadRequest(ContextSPtr ctx, ReadRequestSptr req);
+  // Both submission paths enter these without mutex_ held.
+  void OnReadRequestComplete(ContextSPtr ctx, ReadRequestSptr req, Status s);
+  void DoReadRequst(ContextSPtr ctx, ReadRequestSptr req, ExecHint hint);
 
   // Caller must hold mutex_.
   ReadRequestSptr NewReadRequest(int64_t s, int64_t e);
@@ -105,25 +121,33 @@ class FileReader {
   void ScheduleReadRequestCleanup(ReadRequestSptr req);
 
   // Caller must hold mutex_.
-  void CheckReadahead(ContextSPtr ctx, const FileRange& frange, int64_t flen);
+  void CheckReadahead(ContextSPtr ctx, const FileRange& frange, int64_t flen,
+                      std::vector<ReadRequestSptr>& submit);
   // Caller must hold mutex_.
-  void MakeReadahead(ContextSPtr ctx, const FileRange& frange);
+  void MakeReadahead(ContextSPtr ctx, const FileRange& frange,
+                     std::vector<ReadRequestSptr>& submit);
 
+  // Caller must hold mutex_.
   ReadRequestSptr FindCoveringRequest(const FileRange& frange);
   // Caller must hold mutex_.
   std::vector<int64_t> SplitRange(ContextSPtr ctx, const FileRange& frange);
   // Caller must hold mutex_.
   std::vector<PartialReadRequest> PrepareRequests(
-      ContextSPtr ctx, const std::vector<int64_t>& ranges);
+      ContextSPtr ctx, const std::vector<int64_t>& ranges,
+      std::vector<ReadRequestSptr>& submit);
 
   // Caller must hold mutex_.
   bool IsProtectedReq(const ReadRequestSptr& req) const;
   // Caller must hold mutex_.
-  void CleanUpRequest(ContextSPtr ctx, const FileRange& frange);
+  void CleanUpRequest(ContextSPtr ctx, const FileRange& frange,
+                      std::vector<ReadRequestSptr>& retired);
 
-  Status WaitAllReadRequest(ContextSPtr ctx,
-                            std::vector<PartialReadRequest> reqs,
-                            uint64_t* out_rsize);
+  // Caller holds mutex_ and releases retired references after unlocking.
+  void ReclaimIdleLocked(const FileRange& keep,
+                         std::vector<ReadRequestSptr>& retired);
+
+  void ReleasePartialRequests(const std::vector<PartialReadRequest>& reqs);
+  bool AppendReady(const FileRange& range, IOBuffer* buffer);
   VFSHub* vfs_hub_;
   const uint64_t fh_;
   const uint64_t ino_;
@@ -132,6 +156,7 @@ class FileReader {
   const int32_t block_size_{0};
 
   std::atomic<int64_t> refs_{0};
+  std::atomic<bool> ever_read_{false};
 
   // Guards the two warmup watermarks below: CheckPrefetch runs before Read
   // takes mutex_, and check-plus-advance must be atomic across readers.
@@ -141,12 +166,24 @@ class FileReader {
 
   std::atomic<bool> closing_{false};
 
+  // Track active multi-slot snapshots. Each records the most recent
+  // overlapping invalidation, so unrelated writes cannot evict its history.
+  std::atomic<uint64_t> invalidate_epoch_{0};
+  // Bumped on EOF-changing invalidations (truncate/collapse/O_TRUNC/rollback)
+  // so GetAttr length snapshots and single-block reads recheck EOF without
+  // retrying on unrelated range writes.
+  std::atomic<uint64_t> size_invalidate_epoch_{0};
+  struct ReadVersion {
+    FileRange range;
+    uint64_t last_invalidation;
+  };
+  std::vector<ReadVersion*> active_versions_;
   std::mutex mutex_;
   int64_t last_cleanup_sec_{0};
   std::unique_ptr<ReadaheadPoclicy> policy_;
   // TODO : use dec/inc refs
   // seq -> ReadRequestSptr
-  std::map<int64_t, ReadRequestSptr> requests_;
+  absl::btree_map<int64_t, ReadRequestSptr> requests_;
 };
 
 }  // namespace vfs

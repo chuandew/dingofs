@@ -19,6 +19,7 @@
 #include <bthread/bthread.h>
 #include <fcntl.h>
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -26,6 +27,8 @@
 #include <vector>
 
 #include "client/common/const.h"
+#include "client/vfs/common/blocking_lane.h"
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/components/uid_gid_mapper.h"
 #include "client/vfs/components/warmup_manager.h"
@@ -50,15 +53,16 @@
 #include "mds/common/trash.h"
 #include "utils/encode.h"
 #include "utils/net_common.h"
+#include "utils/scoped_cleanup.h"
 #include "vfs_meta.h"
-
-#define VFS_CHECK_HANDLE(handle, ino, fh) \
-  CHECK((handle) != nullptr)              \
-      << "handle is null, ino: " << (ino) << ", fh: " << (fh);
 
 namespace dingofs {
 namespace client {
 namespace vfs {
+
+static bool IsUncertainMutationError(const Status& s) {
+  return s.IsNetError() || s.IsTimeout() || s.IsInternal();
+}
 
 // Translate a single host-local uid/gid to the hashed id used by MDS
 // (client->mds).
@@ -165,6 +169,12 @@ Status VFSImpl::ResolveMountRoot() {
   LOG(INFO) << fmt::format("resolve mount root finish, path({}) ino({}).",
                            mount_root_path_, mount_root_ino_);
   return Status::OK();
+}
+
+void VFSImpl::OnQuiescing() { vfs_hub_->OnQuiescing(); }
+
+bool VFSImpl::SupportsCheckpoint() const {
+  return meta_system_->SupportsCheckpoint();
 }
 
 Status VFSImpl::Stop(bool skip_unmount) {
@@ -321,10 +331,12 @@ Status VFSImpl::SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& in_attr,
   // to storage first so the MDS truncate's zero-slices shadow them. Otherwise a
   // write still buffered here could land *after* the truncate and re-expose the
   // bytes the truncate was meant to drop.
+  InodeWriteBarrier::ExclusiveTicket ticket;
   if (set & kSetAttrSize) {
     if (!IsValidFileSize(in_attr.length)) {
       return Status::FileTooLarge("file size too large");
     }
+    ticket = write_barrier_.AcquireExclusive(ino);
     Status s = handle_manager_->FlushByIno(ino);
     if (!s.ok()) return s;
   }
@@ -339,7 +351,7 @@ Status VFSImpl::SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& in_attr,
   // Truncate (size change) must invalidate cached read buffers — readahead
   // buffers in FileReader::requests_ are indexed by (ino, frange) and would
   // otherwise serve stale data after the inode shrinks/grows.
-  if ((s.ok() || s.IsNetError()) && (set & kSetAttrSize)) {
+  if (set & kSetAttrSize) {
     reader_registry_->InvalidateByIno(ino, 0,
                                       std::numeric_limits<int64_t>::max());
   }
@@ -361,25 +373,27 @@ Status VFSImpl::Fallocate(ContextSPtr ctx, Ino ino, int mode, uint64_t offset,
     }
   }
 
-  if (!IsValidFileSize(offset + length)) {
+  if (length > std::numeric_limits<uint64_t>::max() - offset ||
+      !IsValidFileSize(offset + length)) {
     return Status::FileTooLarge("file size too large");
   }
 
   // Same ordering requirement as truncate: PUNCH_HOLE / ZERO_RANGE write zero
   // slices that must shadow already-written data, so flush buffered writes
   // first — otherwise a late-flushed write lands after and survives the hole.
+  auto ticket = write_barrier_.AcquireExclusive(ino);
   Status s = handle_manager_->FlushByIno(ino);
   if (!s.ok()) return s;
 
   s = meta_system_->Fallocate(ctx, TranslateIno(ino), mode, offset, length);
-  // Collapse shifts every byte after offset, so invalidate the rest of the
-  // read cache. Other fallocate modes only change the requested range.
-  if (s.ok() || s.IsNetError()) {
-    const int64_t invalidate_length = mode == FALLOC_FL_COLLAPSE_RANGE
-                                          ? std::numeric_limits<int64_t>::max()
-                                          : static_cast<int64_t>(length);
-    reader_registry_->InvalidateByIno(ino, static_cast<int64_t>(offset),
-                                      invalidate_length);
+  // Collapse shifts the suffix. Extending the file also invalidates EOF.
+  if (s.ok() || IsUncertainMutationError(s)) {
+    const auto start = static_cast<int64_t>(offset);
+    const int64_t invalidate_length =
+        mode == FALLOC_FL_COLLAPSE_RANGE || !(mode & FALLOC_FL_KEEP_SIZE)
+            ? std::numeric_limits<int64_t>::max() - start
+            : static_cast<int64_t>(length);
+    reader_registry_->InvalidateByIno(ino, start, invalidate_length);
   }
 
   return s;
@@ -402,7 +416,9 @@ Status VFSImpl::CopyFileRange(ContextSPtr ctx, Ino src_ino, uint64_t src_off,
   }
   if (len == 0) return Status::OK();
 
-  if (!IsValidFileSize(src_off + len) || !IsValidFileSize(dst_off + len)) {
+  if (len > std::numeric_limits<uint64_t>::max() - src_off ||
+      len > std::numeric_limits<uint64_t>::max() - dst_off ||
+      !IsValidFileSize(src_off + len) || !IsValidFileSize(dst_off + len)) {
     return Status::FileTooLarge("file size too large");
   }
 
@@ -417,6 +433,7 @@ Status VFSImpl::CopyFileRange(ContextSPtr ctx, Ino src_ino, uint64_t src_off,
 
   // Flush both files' buffered writes so MDS observes durable slices.
   // Use FlushByIno to cover all open handles for each inode.
+  auto tickets = write_barrier_.AcquireExclusivePair(src_ino, dst_ino);
   Status s = handle_manager_->FlushByIno(src_ino);
   if (!s.ok()) return s;
   if (dst_ino != src_ino) {
@@ -427,12 +444,11 @@ Status VFSImpl::CopyFileRange(ContextSPtr ctx, Ino src_ino, uint64_t src_off,
   s = meta_system_->CopyFileRange(ctx, TranslateIno(src_ino), src_off,
                                   TranslateIno(dst_ino), dst_off, len, flags,
                                   bytes_copied);
-  if (!s.ok()) return s;
-
-  // Invalidate any in-flight reader caches for the rewritten dst range.
-  if (*bytes_copied > 0) {
-    reader_registry_->InvalidateByIno(dst_ino, static_cast<int64_t>(dst_off),
-                                      static_cast<int64_t>(*bytes_copied));
+  // A successful or uncertain copy can move EOF. Keep the prefix cached.
+  if (IsUncertainMutationError(s) || (s.ok() && *bytes_copied > 0)) {
+    const auto start = static_cast<int64_t>(dst_off);
+    reader_registry_->InvalidateByIno(
+        dst_ino, start, std::numeric_limits<int64_t>::max() - start);
   }
 
   return s;
@@ -598,15 +614,16 @@ Status VFSImpl::Open(ContextSPtr ctx, Ino ino, int flags, uint64_t* fh,
     return Status::OK();
   }
 
-  // Flush the handle if O_TRUNC flag is set
+  InodeWriteBarrier::ExclusiveTicket ticket;
   if (flags & O_TRUNC) {
+    ticket = write_barrier_.AcquireExclusive(ino);
     Status s = handle_manager_->FlushByIno(ino);
     if (!s.ok()) return s;
   }
 
   utils::Duration duration;
   Status s = meta_system_->Open(ctx, TranslateIno(ino), flags, gfh, keep_cache);
-  if ((flags & O_TRUNC) && (s.ok() || s.IsNetError())) {
+  if ((flags & O_TRUNC) && (s.ok() || IsUncertainMutationError(s))) {
     reader_registry_->InvalidateByIno(ino, 0,
                                       std::numeric_limits<int64_t>::max());
   }
@@ -636,20 +653,45 @@ Status VFSImpl::Create(ContextSPtr ctx, Ino parent, const std::string& name,
   uint64_t gfh = vfs::FhGenerator::GenFh();
   uint32_t s_uid = 0, s_gid = 0;
   LocalPairToHashed(uid, gid, s_uid, s_gid);
-  Status s = meta_system_->Create(ctx, TranslateIno(parent), name, s_uid, s_gid,
-                                  mode, flags, attr, gfh);
-  if (s.ok()) {
-    TranslateAttrToLocal(attr);
-    CHECK_GT(attr->ino, 0) << "ino in attr is null";
-    Ino ino = attr->ino;
+  constexpr int kMaxAttempts = 4;
+  Status s;
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    s = meta_system_->Create(ctx, TranslateIno(parent), name, s_uid, s_gid,
+                             mode, flags, attr, gfh);
+    if (s.ok()) {
+      TranslateAttrToLocal(attr);
+      CHECK_GT(attr->ino, 0) << "ino in attr is null";
+      Ino ino = attr->ino;
 
-    auto* handle = handle_manager_->NewHandle(gfh, ino, flags);
-    if (handle == nullptr) {
-      return Status::Internal("NewHandle failed");
+      auto* handle = handle_manager_->NewHandle(gfh, ino, flags);
+      if (handle == nullptr) {
+        return Status::Internal("NewHandle failed");
+      }
+      *fh = handle->fh;
+
+      vfs_hub_->GetFileSuffixWatcher()->Remeber(*attr, name);
+      return Status::OK();
     }
-    *fh = handle->fh;
+    if (!s.IsExist() || (flags & O_EXCL)) return s;
 
-    vfs_hub_->GetFileSuffixWatcher()->Remeber(*attr, name);
+    s = Lookup(ctx, parent, name, attr);
+    if (s.IsNotFound() || s.IsNotExist()) continue;  // Concurrent unlink.
+    if (!s.ok()) return s;
+
+    if (attr->type == FileType::kDirectory) {
+      return Status::IsDirectory("cannot create over directory");
+    }
+
+    // Open serializes truncation with writes, drains PUTs and drops cached
+    // reads.
+    bool keep_cache = false;
+    s = Open(ctx, attr->ino, flags & ~O_CREAT, fh, &keep_cache);
+    if (s.IsNotFound() || s.IsNotExist()) {
+      *attr = Attr{};
+      continue;  // Unlinked between Lookup and Open.
+    }
+    if (s.ok() && (flags & O_TRUNC)) attr->length = 0;
+    return s;
   }
 
   return s;
@@ -660,24 +702,24 @@ Status VFSImpl::Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
                      uint64_t* out_rsize) {
   Status s;
   auto handle = handle_manager_->FindHandlerGuard(fh);
-  VFS_CHECK_HANDLE(handle.get(), ino, fh);
-  auto span =
-      trace_manager_.StartChildSpan("VFSImpl::Read", ctx->GetTraceSpan());
+  if (!handle || handle->ino != ino) return Status::BadFd("bad read handle");
+  auto span = trace_manager_.StartChildSpanFromContext("VFSImpl::Read", ctx);
   // read .stats file data
   if (BAIDU_UNLIKELY(ino == kStatsIno)) {
     size_t file_size = handle->file_buffer.size;
     size_t read_size =
         std::min(size, file_size > offset ? file_size - offset : 0);
     if (read_size > 0) {
-      data_buffer->RawIOBuffer()->AppendUserData(
-          handle->file_buffer.data.get() + offset, read_size, [](void*) {});
+      data_buffer->RawIOBuffer()->IOBuf().append(
+          handle->file_buffer.data.get() + offset, read_size);
     }
     *out_rsize = read_size;
 
     return Status::OK();
   }
 
-  if (!IsValidFileSize(offset + size)) {
+  if (size > std::numeric_limits<uint64_t>::max() - offset ||
+      !IsValidFileSize(offset + size)) {
     return Status::FileTooLarge("file size too large");
   }
 
@@ -702,11 +744,79 @@ Status VFSImpl::Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
     }
   }
 
-  s = handle->resources.reader->Read(SpanScope::GetContext(span), data_buffer,
-                                     size, offset, out_rsize);
+  s = handle->resources.reader->Read(SpanScope::GetContext(span, ctx),
+                                     data_buffer, size, offset, out_rsize);
   SpanScope::SetStatus(span, s);
 
   return s;
+}
+
+void VFSImpl::ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                        uint64_t size, uint64_t offset, uint64_t fh,
+                        std::atomic<bool>* cancelled, ReadCallback cb,
+                        RegisterReadInterrupt on_wait) {
+  if (ino == kStatsIno) {
+    uint64_t bytes = 0;
+    auto s = Read(ctx, ino, data_buffer, size, offset, fh, &bytes);
+    return cb(s, bytes);
+  }
+  auto handle = handle_manager_->FindHandlerGuard(fh);
+  if (!handle || handle->ino != ino) {
+    handle = HandleGuard();
+    return cb(Status::BadFd("bad read handle"), 0);
+  }
+  if (size > std::numeric_limits<uint64_t>::max() - offset ||
+      !IsValidFileSize(offset + size)) {
+    handle = HandleGuard();
+    return cb(Status::FileTooLarge("file size too large"), 0);
+  }
+  auto* reader = handle->resources.reader;
+  if (!reader) {
+    handle = HandleGuard();
+    return cb(Status::BadFd("missing reader"), 0);
+  }
+
+  auto span =
+      trace_manager_.StartChildSpanFromContext("VFSImpl::ReadAsync", ctx);
+  ctx = SpanScope::GetContext(span, ctx);
+  struct ReadAsyncState {
+    explicit ReadAsyncState(HandleGuard handle) : guard(std::move(handle)) {}
+    HandleGuard guard;
+    std::atomic<bool> flush_async{false};
+  };
+  auto state = std::make_shared<ReadAsyncState>(std::move(handle));
+  auto done = [span, state, cb = std::move(cb)](Status s,
+                                                uint64_t bytes) mutable {
+    SpanScope::SetStatus(span, s);
+    SpanScope::End(span);
+    state->guard = HandleGuard();
+    cb(std::move(s), bytes);
+  };
+  handle_manager_->FlushByInoAsync(
+      ino,
+      [=, done = std::move(done)](Status s) mutable {
+        if (!s.ok()) return done(s, 0);
+        if (state->flush_async.load(std::memory_order_acquire) &&
+            vfs_hub_->GetBlockStore()->MayHoldThrottleInCallback()) {
+          // Return the PUT throttle slot before issuing a dependent GET.
+          std::function<void()> run_read = [=]() mutable {
+            reader->ReadAsync(ctx, data_buffer, size, offset, cancelled,
+                              std::move(done), std::move(on_wait));
+          };
+          auto* lane = vfs_hub_->GetCompletionLane();
+          if (lane && lane->PostContinuation(ino, run_read)) return;
+          auto* exec = vfs_hub_->GetReadExecutor();
+          if (exec && exec->TryExecute(std::move(run_read))) return;
+          if (lane || exec)
+            return done(Status::Abort("read offload stopped"), 0);
+        }
+        reader->ReadAsync(ctx, data_buffer, size, offset, cancelled,
+                          std::move(done), std::move(on_wait));
+      },
+      [&state, &on_wait] {
+        state->flush_async.store(true, std::memory_order_release);
+        if (on_wait) on_wait({});
+      });
 }
 
 Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
@@ -717,10 +827,9 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
 
   Status s;
   auto handle = handle_manager_->FindHandlerGuard(fh);
-  VFS_CHECK_HANDLE(handle.get(), ino, fh);
+  if (!handle || handle->ino != ino) return Status::BadFd("bad write handle");
 
-  auto span =
-      trace_manager_.StartChildSpan("VFSImpl::Write", ctx->GetTraceSpan());
+  auto span = trace_manager_.StartChildSpanFromContext("VFSImpl::Write", ctx);
 
   if (handle->resources.writer == nullptr) {
     LOG(ERROR) << "writer is null (read-only fh), ino: " << ino
@@ -729,17 +838,25 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
     return s;
   }
 
-  if (!IsValidFileSize(offset + size)) {
+  if (size > std::numeric_limits<uint64_t>::max() - offset ||
+      !IsValidFileSize(offset + size)) {
     return Status::FileTooLarge("file size too large");
   }
 
-  s = handle->resources.writer->Write(SpanScope::GetContext(span), buf, size,
-                                      offset, out_wsize);
+  auto write_ticket = handle->resources.writer->AcquireWriteTicket();
+  // A guard pinned before close can outlive the fh while waiting for the gate.
+  if (handle->released.load(std::memory_order_acquire)) {
+    return Status::BadFd("released write handle");
+  }
+  // Dropping the writer ticket may run a callback that truncates this inode.
+  auto barrier_ticket = write_barrier_.AcquireWrite(ino);
+  s = handle->resources.writer->Write(SpanScope::GetContext(span, ctx), buf,
+                                      size, offset, out_wsize);
   // Use *out_wsize, not size: shutdown or a sticky writer failure can stop a
   // multi-chunk write after a successful prefix. Metadata must reflect only
   // bytes accepted by the writer.
   if (s.ok() && *out_wsize > 0) {
-    s = meta_system_->Write(SpanScope::GetContext(span), ino, buf, offset,
+    s = meta_system_->Write(SpanScope::GetContext(span, ctx), ino, buf, offset,
                             *out_wsize, fh);
     // Invalidate read cache for all handles of this inode in the written range,
     // so that no other open file descriptor can serve stale cached data.
@@ -751,29 +868,391 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
   return s;
 }
 
-Status VFSImpl::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
-  if (BAIDU_UNLIKELY(IsInternalNode(ino))) {
-    return Status::OK();
+// The handle guard held by the caller keeps the writer alive through
+// completion. The clean fast path skips GetStatus(), so callers that need
+// sticky errors must recheck writer->GetStatus().
+static void FlushWriterAsync(FileWriter* writer, StatusCallback cb) {
+  if (!writer || writer->TryFastCleanCheck()) return cb(Status::OK());
+  writer->AsyncFlush(std::move(cb), FLAGS_vfs_inline_submit
+                                        ? ExecHint::kInlineSubmit
+                                        : ExecHint::kBackground);
+}
+
+// Task copies share one guard so even an inline or rejected submission
+// releases exclusivity before the callback can drop the last handle.
+struct VFSImpl::GatedCompletion {
+  GatedCompletion(FileWriter::MetaExclusiveGuard gate, StatusCallback cb)
+      : gate(std::move(gate)), cb(std::move(cb)) {}
+
+  void Finish(Status s) {
+    gate.ReleaseAndRun(
+        [cb = std::move(cb), s = std::move(s)]() mutable { cb(std::move(s)); });
   }
 
-  Status s;
+  FileWriter::MetaExclusiveGuard gate;
+  StatusCallback cb;
+};
+
+void VFSImpl::PostRollback(ContextSPtr ctx, Ino ino, uint64_t fh, Status error,
+                           std::shared_ptr<GatedCompletion> state) {
+  auto* lane = vfs_hub_->GetBlockingLane();
+  if (lane && lane->PostPostCommit([this, ctx, ino, fh, state, error] {
+        RollbackFile(ctx, ino, fh);
+        state->Finish(error);
+      })) {
+    return;
+  }
+  LOG(ERROR) << "blocking lane unavailable for rollback, ino=" << ino
+             << " fh=" << fh;
+  RollbackFile(ctx, ino, fh);
+  state->Finish(std::move(error));
+}
+
+static void LogDistinctDrainFailure(Ino ino, uint64_t fh, const Status& error,
+                                    const Status& drain_status) {
+  if (!drain_status.ok() && drain_status.ToString() != error.ToString()) {
+    LOG(WARNING) << "drain flush failed, ino=" << ino << " fh=" << fh
+                 << " error=" << error.ToString()
+                 << " drain_status=" << drain_status.ToString();
+  }
+}
+
+// Hold the exclusive gate until every sibling upload has drained. Otherwise
+// a late WriteSlice can publish abandoned data after rollback.
+Status VFSImpl::AbortDrainAndRollbackLocked(ContextSPtr ctx, Ino ino,
+                                            uint64_t fh, FileWriter* writer,
+                                            Status error) {
+  writer->AbortAllChunks(error);
+  LogDistinctDrainFailure(ino, fh, error, writer->Flush());
+  RollbackFile(ctx, ino, fh);
+  return error;
+}
+
+void VFSImpl::AbortDrainAndRollbackAsync(
+    ContextSPtr ctx, Ino ino, uint64_t fh, FileWriter* writer, Status error,
+    std::shared_ptr<GatedCompletion> state) {
+  writer->AbortAllChunks(error);
+  writer->AsyncFlush([this, ctx, ino, fh, error, state](Status drain_status) {
+    LogDistinctDrainFailure(ino, fh, error, drain_status);
+    PostRollback(ctx, ino, fh, error, state);
+  });
+}
+
+Status VFSImpl::FlushWriterWithRollback(ContextSPtr ctx, const Handle* handle,
+                                        bool datasync) {
+  auto* writer = handle->resources.writer;
+  if (!writer) return Status::OK();
+  auto s = writer->Flush();
+  if (s.ok() && datasync) s = writer->GetStatus();
+  if (s.ok()) return s;
+  auto gate = writer->AcquireMetaExclusive();
+  if (handle->released.load(std::memory_order_acquire)) {
+    return Status::BadFd("released handle");
+  }
+  return AbortDrainAndRollbackLocked(ctx, handle->ino, handle->fh, writer, s);
+}
+
+void VFSImpl::FlushWriterWithRollbackAsync(ContextSPtr ctx,
+                                           const Handle* handle, bool datasync,
+                                           StatusCallback cb) {
+  auto* writer = handle->resources.writer;
+  FlushWriterAsync(writer, [this, ctx, handle, writer, datasync,
+                            cb = std::move(cb)](Status s) mutable {
+    if (s.ok() && datasync && writer) s = writer->GetStatus();
+    if (s.ok()) return cb(std::move(s));
+    writer->AcquireMetaExclusiveAsync(
+        [this, ctx, handle, writer, s,
+         cb = std::move(cb)](FileWriter::MetaExclusiveGuard gate) mutable {
+          auto state =
+              std::make_shared<GatedCompletion>(std::move(gate), std::move(cb));
+          if (handle->released.load(std::memory_order_acquire)) {
+            return state->Finish(Status::BadFd("released handle"));
+          }
+          AbortDrainAndRollbackAsync(ctx, handle->ino, handle->fh, writer, s,
+                                     state);
+        });
+  });
+}
+
+// Another handle may have dirtied the shared writer after the first flush.
+// Drain it again under the writer gate before publishing a checkpoint.
+Status VFSImpl::FlushMetaChecked(ContextSPtr ctx, Ino ino, uint64_t fh,
+                                 Handle* handle) {
+  auto* writer = handle->resources.writer;
+  if (!writer) {
+    if (!handle->ro_meta_gate.TryEnter())
+      return Status::BadFd("released handle");
+    SCOPED_CLEANUP({ handle->ro_meta_gate.Leave(); });
+    return meta_system_->Flush(ctx, ino, fh);
+  }
+
+  auto gate = writer->AcquireMetaExclusive();
+  if (handle->released.load(std::memory_order_acquire)) {
+    return Status::BadFd("released handle");
+  }
+  auto ws = writer->GetStatus();
+  if (ws.ok() && !writer->TryFastCleanCheck()) ws = writer->Flush();
+  if (ws.ok()) ws = writer->GetStatus();
+  if (!ws.ok()) return AbortDrainAndRollbackLocked(ctx, ino, fh, writer, ws);
+  auto s = meta_system_->Flush(ctx, ino, fh);
+  if (!s.ok()) return s;
+  ws = writer->GetStatus();
+  return ws.ok() ? ws : AbortDrainAndRollbackLocked(ctx, ino, fh, writer, ws);
+}
+
+Status VFSImpl::CloseMetaChecked(ContextSPtr ctx, Ino ino, uint64_t fh,
+                                 Handle* handle, Status* flush_status) {
+  auto* writer = handle->resources.writer;
+  if (!writer) {
+    handle->ro_meta_gate.CloseAndWait();
+    auto cs = meta_system_->Close(ctx, ino, fh);
+    handle_manager_->ReleaseHandler(fh);
+    return cs;
+  }
+
+  auto gate = writer->AcquireMetaExclusive();
+  auto ws = flush_status->ok() ? writer->GetStatus() : *flush_status;
+  if (ws.ok() && !writer->TryFastCleanCheck()) {
+    ws = writer->Flush();
+    if (ws.ok()) ws = writer->GetStatus();
+  }
+  if (!ws.ok()) {
+    AbortDrainAndRollbackLocked(ctx, ino, fh, writer, ws);
+    if (flush_status->ok()) *flush_status = ws;
+  }
+  auto cs = meta_system_->Close(ctx, ino, fh);
+  if (flush_status->ok() && cs.ok()) *flush_status = writer->GetStatus();
+  // Release's HandleGuard pins the writer until after the gate opens.
+  handle_manager_->ReleaseHandler(fh);
+  return cs;
+}
+
+void VFSImpl::RunMetaFlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                                Handle* handle, StatusCallback cb) {
+  auto* writer = handle->resources.writer;
+  if (!writer) {
+    if (!handle->ro_meta_gate.TryEnter()) {
+      return cb(Status::BadFd("released handle"));
+    }
+    auto finish = [handle, cb = std::move(cb)](Status s) {
+      handle->ro_meta_gate.Leave();
+      cb(std::move(s));
+    };
+    Status s;
+    if (meta_system_->TryFlushLocal(ctx, ino, fh, &s))
+      return finish(std::move(s));
+    auto* lane = vfs_hub_->GetBlockingLane();
+    if (!lane || lane->IsOnBlockingLane())
+      return finish(meta_system_->Flush(ctx, ino, fh));
+    if (!lane->PostPostCommit([this, ctx, ino, fh, finish] {
+          finish(meta_system_->Flush(ctx, ino, fh));
+        })) {
+      finish(Status::Abort("blocking lane stopped"));
+    }
+    return;
+  }
+
+  writer->AcquireMetaExclusiveAsync(
+      [this, ctx, ino, fh, handle, writer,
+       cb = std::move(cb)](FileWriter::MetaExclusiveGuard gate) mutable {
+        auto state =
+            std::make_shared<GatedCompletion>(std::move(gate), std::move(cb));
+        if (handle->released.load(std::memory_order_acquire)) {
+          return state->Finish(Status::BadFd("released handle"));
+        }
+        auto abort_and_rollback = [this, ctx, ino, fh, writer,
+                                   state](Status err) {
+          AbortDrainAndRollbackAsync(ctx, ino, fh, writer, std::move(err),
+                                     state);
+        };
+        auto ws = writer->GetStatus();
+        if (!ws.ok()) return abort_and_rollback(std::move(ws));
+
+        auto post_meta_flush = [this, ctx, ino, fh, writer, state,
+                                abort_and_rollback](Status s) {
+          if (s.ok()) s = writer->GetStatus();
+          if (!s.ok()) return abort_and_rollback(std::move(s));
+          auto finish = [writer, state, abort_and_rollback](Status ms) {
+            if (ms.ok()) {
+              auto ws = writer->GetStatus();
+              if (!ws.ok()) return abort_and_rollback(std::move(ws));
+            }
+            state->Finish(std::move(ms));
+          };
+          Status ms;
+          if (meta_system_->TryFlushLocal(ctx, ino, fh, &ms)) {
+            return finish(std::move(ms));
+          }
+          auto run = [this, ctx, ino, fh, finish] {
+            finish(meta_system_->Flush(ctx, ino, fh));
+          };
+          auto* lane = vfs_hub_->GetBlockingLane();
+          if (!lane || lane->IsOnBlockingLane()) return run();
+          if (!lane->PostPostCommit(std::move(run))) {
+            state->Finish(Status::Abort("blocking lane stopped"));
+          }
+        };
+        if (writer->TryFastCleanCheck()) return post_meta_flush(Status::OK());
+
+        // WriteSlice may need the same lane. Never wait for it on a worker
+        // or synchronously reenter a ChunkWriter commit callback.
+        writer->AsyncFlush(std::move(post_meta_flush));
+      });
+}
+
+void VFSImpl::FlushFileAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                             FlushMode mode, StatusCallback cb) {
   auto handle = handle_manager_->FindHandlerGuard(fh);
-  VFS_CHECK_HANDLE(handle.get(), ino, fh);
+  if (!handle || handle->ino != ino ||
+      (!handle->resources.writer &&
+       handle->closing.load(std::memory_order_acquire))) {
+    handle = HandleGuard();
+    return cb(Status::BadFd("bad flush handle"));
+  }
+  if (IsInternalNode(ino) ||
+      (mode == FlushMode::kFlush && (handle->flags & O_ACCMODE) == O_RDONLY)) {
+    handle = HandleGuard();
+    return cb(Status::OK());
+  }
+  // done pins the handle through both the gate wait and any posted work.
+  auto* pinned = handle.get();
+  auto done = [guard = std::make_shared<HandleGuard>(std::move(handle)),
+               cb = std::move(cb)](Status s) {
+    *guard = HandleGuard();
+    cb(std::move(s));
+  };
+  auto after_flush = [this, ctx, ino, fh, mode, pinned,
+                      done = std::move(done)](Status s) mutable {
+    if (!s.ok() || mode == FlushMode::kDataSync) return done(std::move(s));
+    RunMetaFlushAsync(ctx, ino, fh, pinned, std::move(done));
+  };
+  FlushWriterWithRollbackAsync(ctx, pinned, mode == FlushMode::kDataSync,
+                               std::move(after_flush));
+}
+
+void VFSImpl::FsyncAsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh,
+                         StatusCallback cb) {
+  FlushFileAsync(ctx, ino, fh,
+                 datasync ? FlushMode::kDataSync : FlushMode::kFsync,
+                 std::move(cb));
+}
+
+void VFSImpl::FlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                         StatusCallback cb) {
+  FlushFileAsync(ctx, ino, fh, FlushMode::kFlush, std::move(cb));
+}
+
+void VFSImpl::ReleaseAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                           StatusCallback cb) {
+  auto handle = handle_manager_->FindHandlerForRelease(fh);
+  if (!handle) return cb(Status::OK());
+  if (handle->ino != ino) {
+    handle = HandleGuard();
+    return cb(Status::BadFd("bad release handle"));
+  }
+  if (handle->closing.exchange(true, std::memory_order_acq_rel)) {
+    handle = HandleGuard();
+    return cb(Status::OK());
+  }
+  if (IsInternalNode(ino)) {
+    handle_manager_->ReleaseHandler(fh);
+    handle = HandleGuard();
+    return cb(Status::OK());
+  }
+
+  auto* writer = handle->resources.writer;
+  auto* reader = handle->resources.reader;
+  const bool resources_detached = !reader && !writer;
+  if (reader) reader->Close();
+  auto after_flush = [this, ctx, ino, fh, writer, resources_detached,
+                      guard = std::make_shared<HandleGuard>(std::move(handle)),
+                      cb = std::move(cb)](Status flush_status) {
+    auto finish_after_unlock = [guard, cb](Status status) {
+      *guard = HandleGuard();
+      cb(std::move(status));
+    };
+    if (resources_detached || !writer) {
+      auto finish = [this, fh, finish_after_unlock](Status status) {
+        handle_manager_->ReleaseHandler(fh);
+        finish_after_unlock(std::move(status));
+      };
+      if (resources_detached) return finish(Status::OK());
+      return guard->get()->ro_meta_gate.CloseOrDefer(
+          [this, ctx, ino, fh, finish = std::move(finish)] {
+            bool accepted = false;
+            auto s = meta_system_->TryAsyncClose(ctx, ino, fh, &accepted);
+            if (accepted || !s.ok()) return finish(std::move(s));
+            auto* lane = vfs_hub_->GetBlockingLane();
+            std::function<void()> close = [this, ctx, ino, fh, finish] {
+              finish(meta_system_->Close(ctx, ino, fh));
+            };
+            if (!lane || !lane->PostPostCommit(close)) close();
+          });
+    }
+
+    writer->AcquireMetaExclusiveAsync(
+        [this, ctx, ino, fh, writer, flush_status,
+         finish_after_unlock = std::move(finish_after_unlock)](
+            FileWriter::MetaExclusiveGuard gate) mutable {
+          auto state = std::make_shared<GatedCompletion>(
+              std::move(gate), std::move(finish_after_unlock));
+          auto finish = [this, fh, state](Status s) {
+            // Unpublish the fh before waking writes. The completion keeps
+            // the handle pinned until the gate opens.
+            handle_manager_->ReleaseHandler(fh);
+            state->Finish(std::move(s));
+          };
+          auto post_close = [this, ctx, ino, fh, writer, finish](Status ws) {
+            if (ws.ok()) {
+              bool accepted = false;
+              auto cs = meta_system_->TryAsyncClose(ctx, ino, fh, &accepted);
+              if (accepted || !cs.ok()) {
+                if (cs.ok()) ws = writer->GetStatus();
+                return finish(ws.ok() ? cs : ws);
+              }
+            }
+            auto* lane = vfs_hub_->GetBlockingLane();
+            std::function<void()> run = [this, ctx, ino, fh, writer, finish,
+                                         ws]() mutable {
+              if (!ws.ok()) RollbackFile(ctx, ino, fh);
+              auto cs = meta_system_->Close(ctx, ino, fh);
+              if (ws.ok() && cs.ok()) ws = writer->GetStatus();
+              finish(ws.ok() ? cs : ws);
+            };
+            if (!lane || lane->IsOnBlockingLane() || !lane->PostPostCommit(run))
+              run();
+          };
+          auto abort_and_close = [ino, fh, writer, post_close](Status err) {
+            writer->AbortAllChunks(err);
+            // Queue a barrier behind any upload missed by the initial flush.
+            writer->AsyncFlush([ino, fh, err, post_close](Status drain_status) {
+              LogDistinctDrainFailure(ino, fh, err, drain_status);
+              post_close(err);
+            });
+          };
+          auto ws = flush_status.ok() ? writer->GetStatus() : flush_status;
+          if (!ws.ok()) return abort_and_close(std::move(ws));
+          if (writer->TryFastCleanCheck()) return post_close(Status::OK());
+          writer->AsyncFlush([writer, post_close, abort_and_close](Status s) {
+            if (s.ok()) s = writer->GetStatus();
+            if (!s.ok()) return abort_and_close(std::move(s));
+            post_close(Status::OK());
+          });
+        });
+  };
+  FlushWriterAsync(writer, std::move(after_flush));
+}
+
+Status VFSImpl::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
+  auto handle = handle_manager_->FindHandlerGuard(fh);
+  if (!handle || handle->ino != ino) return Status::BadFd("bad flush handle");
+  if (BAIDU_UNLIKELY(IsInternalNode(ino))) return Status::OK();
 
   if ((handle->flags & O_ACCMODE) == O_RDONLY) return Status::OK();
 
-  // O_RDONLY fh has no writer — nothing to flush at the data layer.
-  if (handle->resources.writer != nullptr) {
-    s = handle->resources.writer->Flush();
-    if (!s.ok()) {
-      RollbackFile(ctx, ino, fh);
-      return s;
-    }
-  }
-
-  s = meta_system_->Flush(ctx, ino, fh);
-
-  return s;
+  auto s = FlushWriterWithRollback(ctx, handle.get(), /*datasync=*/false);
+  if (!s.ok()) return s;
+  return FlushMetaChecked(ctx, ino, fh, handle.get());
 }
 
 void VFSImpl::RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
@@ -788,20 +1267,13 @@ void VFSImpl::RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
     LOG(ERROR) << fmt::format(
         "[vfs.{}] rollback write length fail, fh({}) error({}).", ino, fh,
         s.ToString());
-    if (!s.IsNetError()) return;
   }
 
-  // Abandoned bytes may have been readable through other fhs of this ino. A
-  // network error is commit-ambiguous, so invalidate in that case as well.
+  // Even a failed rollback discards local slices visible to other readers.
   reader_registry_->InvalidateByIno(ino, 0, INT64_MAX);
 }
 
 Status VFSImpl::Release(ContextSPtr ctx, Ino ino, uint64_t fh) {
-  if (BAIDU_UNLIKELY(IsInternalNode(ino))) {
-    handle_manager_->ReleaseHandler(fh);
-    return Status::OK();
-  }
-
   utils::Duration duration;
 
   auto handle = handle_manager_->FindHandlerForRelease(fh);
@@ -809,7 +1281,14 @@ Status VFSImpl::Release(ContextSPtr ctx, Ino ino, uint64_t fh) {
     VLOG(1) << "Release ignored, fh not found, ino: " << ino << ", fh: " << fh;
     return Status::OK();
   }
-  VFS_CHECK_HANDLE(handle.get(), ino, fh);
+  if (handle->ino != ino) return Status::BadFd("bad release handle");
+  if (handle->closing.exchange(true, std::memory_order_acq_rel)) {
+    return Status::OK();
+  }
+  if (BAIDU_UNLIKELY(IsInternalNode(ino))) {
+    handle_manager_->ReleaseHandler(fh);
+    return Status::OK();
+  }
 
   // If Stop() has already detached reader/writer resources, this late release
   // must only remove the fh identity. The stop/dump path owns the remaining
@@ -831,15 +1310,15 @@ Status VFSImpl::Release(ContextSPtr ctx, Ino ino, uint64_t fh) {
   Status flush_status;
   if (handle->resources.writer != nullptr) {
     flush_status = handle->resources.writer->Flush();
-    if (!flush_status.ok()) RollbackFile(ctx, ino, fh);
   }
 
-  Status close_status =
-      !resources_detached ? meta_system_->Close(ctx, ino, fh) : Status::OK();
-
+  Status close_status;
+  if (resources_detached) {
+    handle_manager_->ReleaseHandler(fh);
+  } else {
+    close_status = CloseMetaChecked(ctx, ino, fh, handle.get(), &flush_status);
+  }
   ctx->AddLatencyTrace("meta", duration.ElapsedUs(true));
-
-  handle_manager_->ReleaseHandler(fh);
 
   // Always complete Close and release the handle, even if flushing fails.
   // Prefer the data-flush error because it describes a possible writeback
@@ -850,21 +1329,16 @@ Status VFSImpl::Release(ContextSPtr ctx, Ino ino, uint64_t fh) {
 // TODO: seperate data flush with metadata flush
 Status VFSImpl::Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) {
   auto handle = handle_manager_->FindHandlerGuard(fh);
-  VFS_CHECK_HANDLE(handle.get(), ino, fh);
-
-  if (handle->resources.writer != nullptr) {
-    Status s = handle->resources.writer->Flush();
-    if (!s.ok()) {
-      RollbackFile(ctx, ino, fh);
-      return s;
-    }
+  if (!handle || handle->ino != ino ||
+      (!handle->resources.writer &&
+       handle->closing.load(std::memory_order_acquire))) {
+    return Status::BadFd("bad fsync handle");
   }
+  if (BAIDU_UNLIKELY(IsInternalNode(ino))) return Status::OK();
 
-  if (datasync == 0) {
-    return meta_system_->Flush(ctx, ino, fh);
-  }
-
-  return Status::OK();
+  auto s = FlushWriterWithRollback(ctx, handle.get(), datasync != 0);
+  if (!s.ok() || datasync != 0) return s;
+  return FlushMetaChecked(ctx, ino, fh, handle.get());
 }
 
 Status VFSImpl::SetXattr(ContextSPtr ctx, Ino ino, const std::string& name,

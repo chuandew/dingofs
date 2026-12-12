@@ -16,14 +16,11 @@
 
 #include "client/vfs/data/reader/file_reader.h"
 
-#include <absl/synchronization/blocking_counter.h>
-#include <aws/s3/model/ObjectLockRetentionMode.h>
-#include <butil/strings/string_split.h>
+#include <absl/container/inlined_vector.h>
 #include <butil/time.h>
-#include <bvar/latency_recorder.h>
+#include <bvar/reducer.h>
 #include <fmt/format.h>
 #include <glog/logging.h>
-#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -31,11 +28,12 @@
 #include <boost/intrusive_ptr.hpp>
 #include <boost/range/algorithm/find.hpp>
 #include <boost/range/algorithm/sort.hpp>
-#include <cmath>
+#include <condition_variable>
 #include <cstdint>
-#include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include "client/vfs/components/prefetch_manager.h"
 #include "client/vfs/components/warmup_manager.h"
@@ -47,8 +45,6 @@
 #include "common/status.h"
 #include "common/sync_point.h"
 #include "common/trace/context.h"
-#include "read_request.h"
-#include "utils/scoped_cleanup.h"
 
 namespace dingofs {
 namespace client {
@@ -62,27 +58,66 @@ static bvar::Adder<uint64_t> vfs_rreq_inflighting("vfs_rreq_inflighting");
 // read-path-readmempool.md §5). All auto-exposed on /vars.
 static bvar::Adder<uint64_t> vfs_read_readahead_suppressed_num(
     "vfs_read_readahead_suppressed_num");  // readahead skipped (over watermark)
-static bvar::Adder<uint64_t> vfs_read_backpressure_num(
-    "vfs_read_backpressure_num");  // foreground reads that hit backpressure
-static bvar::LatencyRecorder vfs_read_backpressure_wait(
-    "vfs_read_backpressure_wait");  // foreground wait time (us)
-static bvar::Adder<uint64_t> vfs_read_backpressure_timeout_num(
-    "vfs_read_backpressure_timeout_num");  // wait window expired still over wm
-
 static const uint64_t kReqValidityTimeoutS = 30;
-static const uint32_t kMaxReadRequests = 64;
 static const uint32_t kMaxReadaheadReqsPerRead = 4;
 
-#define METHOD_NAME() ("FileReader::" + std::string(__FUNCTION__))
-
 namespace {
+
+struct SyncReadState {
+  enum : uint8_t { kPending = 0, kDoneFast = 1, kWaiting = 2, kDoneSlow = 3 };
+
+  std::atomic<uint8_t> state{kPending};
+  std::mutex mu;
+  std::condition_variable cv;
+  Status status;
+  uint64_t rsize{0};
+
+  void Complete(Status s, uint64_t n) {
+    status = std::move(s);
+    rsize = n;
+    uint8_t expected = kPending;
+    if (state.compare_exchange_strong(expected, kDoneFast,
+                                      std::memory_order_release,
+                                      std::memory_order_relaxed)) {
+      return;  // The caller can destroy this stack object immediately.
+    }
+    DCHECK_EQ(expected, kWaiting);
+    std::lock_guard<std::mutex> lk(mu);
+    state.store(kDoneSlow, std::memory_order_release);
+    cv.notify_one();  // Keep the condition variable alive through notification.
+  }
+
+  void Wait() {
+    if (state.load(std::memory_order_acquire) == kDoneFast) return;
+    std::unique_lock<std::mutex> lk(mu);
+    uint8_t expected = kPending;
+    if (state.compare_exchange_strong(expected, kWaiting,
+                                      std::memory_order_acq_rel,
+                                      std::memory_order_acquire)) {
+      cv.wait(lk, [&] {
+        return state.load(std::memory_order_acquire) == kDoneSlow;
+      });
+    } else {
+      DCHECK_EQ(expected, kDoneFast);
+    }
+  }
+};
 
 bool CanDeleteRequest(const ReadRequestSptr& req) {
   std::unique_lock<std::mutex> req_lock(req->mutex);
   return req->readers == 0 && req->state == ReadRequestState::kInvalid;
 }
 
-};  // namespace
+bool AllocateSlot(ReadRequest& req, ReadMemPool& pool) {
+  auto len = static_cast<size_t>(req.req.frange.len);
+  auto slot = pool.Allocate(len);
+  if (!slot) return false;
+  req.dst = ReadBufView{slot.data(), 0, len};
+  req.buffer.AppendUserData(slot.Disown(), len, pool.Deleter());
+  return true;
+}
+
+}  // namespace
 
 FileReader::FileReader(VFSHub* hub, uint64_t fh, uint64_t ino)
     : vfs_hub_(hub),
@@ -161,11 +196,13 @@ void FileReader::AcquireRef() {
 }
 
 void FileReader::ReleaseRef() {
-  std::string uuid = uuid_;
-  int64_t orgin = refs_.fetch_sub(1);
-  VLOG(12) << fmt::format("{} ReleaseRef origin refs: {}", uuid, orgin);
-  CHECK_GT(orgin, 0);
-  if (orgin == 1) {
+  const auto ino = ino_;
+  const auto fh = fh_;
+  const auto previous = refs_.fetch_sub(1);
+  VLOG(12) << fmt::format("file_reader-{}-{} ReleaseRef origin refs: {}", ino,
+                          fh, previous);
+  CHECK_GT(previous, 0);
+  if (previous == 1) {
     delete this;
   }
 }
@@ -184,8 +221,10 @@ void FileReader::ShrinkMem() {
 
   int64_t now = butil::monotonic_time_s();
   int64_t idle_sec = 60;
-  if (total > 0) {
-    idle_sec /= std::max<int64_t>(1, used / total);
+  if (total > 0 && used > 0) {
+    const double ratio = static_cast<double>(used) / total;
+    idle_sec =
+        std::clamp<int64_t>(60.0 * (1.0 - std::min(ratio, 0.99)) + 1.0, 1, 60);
   }
   VLOG(9) << fmt::format(
       "{} ShrinkMem start, used: {}, total: {}, idle_sec: {}, now: {}", uuid_,
@@ -231,6 +270,7 @@ void FileReader::ShrinkMem() {
 }
 
 void FileReader::ShrinkIfOpen() {
+  if (!ever_read_.load(std::memory_order_acquire)) return;
   if (closing_.load(std::memory_order_acquire)) {
     VLOG(8) << fmt::format("{} ShrinkIfOpen skipped because closed", uuid_);
     return;
@@ -246,49 +286,63 @@ void FileReader::Invalidate(int64_t offset, int64_t size) {
 
   std::unique_lock<std::mutex> lock(mutex_);
 
-  for (auto& [req_id, req] : requests_) {
-    VLOG(9) << fmt::format("{} Invalidate check req: {}", uuid_,
-                           req->ToString());
-
-    FileRange frange{.offset = offset, .len = size};
-
-    if (!req->Overlaps(frange)) {
+  const FileRange range{offset, size};
+  const auto epoch =
+      invalidate_epoch_.fetch_add(1, std::memory_order_release) + 1;
+  const bool eof_invalidation =
+      size == std::numeric_limits<int64_t>::max() ||
+      (offset >= 0 && size >= std::numeric_limits<int64_t>::max() - offset);
+  if (eof_invalidation) {
+    size_invalidate_epoch_.fetch_add(1, std::memory_order_release);
+  }
+  for (auto* version : active_versions_) {
+    if (range.Overlaps(version->range)) version->last_invalidation = epoch;
+  }
+  for (auto it = requests_.begin(); it != requests_.end();) {
+    ReadRequestSptr req = it->second;
+    if (!req->Overlaps(range)) {
+      ++it;
       continue;
     }
-
+    bool detach = false;
     {
-      std::unique_lock<std::mutex> req_lock(req->mutex);
-      if (req->state == ReadRequestState::kBusy) {
-        req->ToStateUnLock(ReadRequestState::kRefresh,
-                           TransitionReason::kInvalidate);
-      } else if (req->state == ReadRequestState::kReady) {
+      std::lock_guard<std::mutex> req_lock(req->mutex);
+      if (req->state == kBusy) {
+        req->ToStateUnLock(kRefresh, kInvalidate);
+      } else if (req->state == kReady) {
         if (req->readers > 0) {
-          req->ToStateUnLock(ReadRequestState::kNew,
-                             TransitionReason::kInvalidate);
-          RunReadRequest(req);
+          req->detached = true;
+          detach = true;
         } else {
-          req->ToStateUnLock(ReadRequestState::kInvalid,
-                             TransitionReason::kInvalidate);
+          req->ToStateUnLock(kInvalid, kInvalidate);
           to_delete.push_back(req);
         }
       }
     }
-  }  // end for
-
+    it = detach ? requests_.erase(it) : std::next(it);
+  }
   for (const auto& req : to_delete) {
     DeleteReadRequestUnlock(req);
   }
 }
 
-void FileReader::RunReadRequest(ReadRequestSptr req) {
+void FileReader::DoReadRequstInline(ContextSPtr ctx, ReadRequestSptr req) {
+  AcquireRef();
+  vfs_rreq_inflighting << 1;
+  DoReadRequst(std::move(ctx), std::move(req), ExecHint::kInlineSubmit);
+  vfs_rreq_inflighting << -1;
+  ReleaseRef();
+}
+
+void FileReader::RunReadRequest(ContextSPtr ctx, ReadRequestSptr req) {
   AcquireRef();
   vfs_rreq_in_queue << 1;
 
-  vfs_hub_->GetReadExecutor()->Execute([this, req]() {
+  vfs_hub_->GetReadExecutor()->Execute([this, ctx = std::move(ctx), req]() {
     vfs_rreq_in_queue << -1;
 
     vfs_rreq_inflighting << 1;
-    DoReadRequst(req);
+    DoReadRequst(ctx, req, ExecHint::kBackground);
     vfs_rreq_inflighting << -1;
 
     ReleaseRef();
@@ -319,36 +373,17 @@ ReadRequestSptr FileReader::NewReadRequest(int64_t s, int64_t e) {
   req->access_sec = butil::monotonic_time_s();
   req->readers = 0;
 
+  if (!AllocateSlot(*req, *vfs_hub_->GetReadMemPool())) return nullptr;
   auto [it, inserted] = requests_.emplace(req->ReqId(), std::move(req));
   CHECK(inserted);
   ReadRequestSptr new_req = it->second;
   VLOG(9) << fmt::format("{} NewReadRequest req: {}", uuid_,
                          new_req->ToString());
 
-  // Allocate one contiguous pool slot for the whole request; lower layers fill
-  // it in place (dst base + offset). buffer holds it via AppendUserData;
-  // the slot returns to the pool when buffer's IOBuf block refcount hits zero.
-  {
-    size_t len = static_cast<size_t>(new_req->req.frange.len);
-    ReadMemPool* pool = vfs_hub_->GetReadMemPool();
-    ReadBuf rb = pool->Allocate(len);
-    if (rb) {
-      new_req->dst = ReadBufView{rb.data(), 0, len};
-      new_req->buffer.AppendUserData(rb.Disown(), len, pool->Deleter());
-    } else {
-      // exhausted even after the pool's internal reclaim; leave dst empty
-      // and let DoReadRequst fail the request with ENOMEM (Step 3 may upgrade
-      // this to a bounded cv-wait). Pool-only: never malloc-fallback.
-      LOG(ERROR) << fmt::format("{} read mempool exhausted, len={}", uuid_,
-                                len);
-    }
-  }
-
   return new_req;
 }
 
-// NOTE: caller holds req lock. Schedule cleanup outside the completion callback
-// path so request erasure runs in the reader cleanup lane.
+// Reclaim unowned failed requests on the cleanup executor.
 void FileReader::ScheduleReadRequestCleanup(ReadRequestSptr req) {
   AcquireRef();
   vfs_hub_->GetReadCleanupExecutor()->Execute([this, req]() {
@@ -386,102 +421,85 @@ void FileReader::DeleteReadRequestUnlock(ReadRequestSptr req) {
   requests_.erase(req->ReqId());
 }
 
-void FileReader::OnReadRequestComplete(ReadRequestSptr req, Status s) {
+void FileReader::OnReadRequestComplete(ContextSPtr ctx, ReadRequestSptr req,
+                                       Status s) {
   std::unique_lock<std::mutex> lock(req->mutex);
-  if (!s.ok()) {
-    LOG(WARNING) << fmt::format("{} Failed read read_req: {}, status: {}",
-                                uuid_, req->ToStringUnlock(), s.ToString());
-  }
-
-  CHECK(req->state == ReadRequestState::kBusy ||
-        req->state == ReadRequestState::kRefresh);
-
-  if (req->state == ReadRequestState::kRefresh) {
-    // if state is kRefresh, continue read even previous read failed
-    req->ToStateUnLock(ReadRequestState::kNew, TransitionReason::kReadDone);
-    req->status = Status::OK();
-  } else {
-    req->status = s;
-
-    if (req->status.ok()) {
-      // buffer is the pool slot allocated in NewReadRequest, already filled in
-      // place by the lower layers; nothing to assign here.
-      req->access_sec = butil::monotonic_time_s();
-      req->ToStateUnLock(ReadRequestState::kReady, TransitionReason::kReadDone);
+  CHECK(req->state == kBusy || req->state == kRefresh);
+  if (closing_.load(std::memory_order_acquire)) {
+    s = Status::Abort("closing");
+  } else if (req->state == kRefresh && req->readers == 0) {
+    // An unobserved readahead may complete after the read executor stops.
+    s = Status::Abort("invalidated readahead");
+  } else if (req->state == kRefresh && req->refresh_count >= kMaxRefreshCount) {
+    s = Status::IoError("read refresh retry exhausted");
+  } else if (req->state == kRefresh) {
+    ++req->refresh_count;
+    req->dst = {};
+    // Returning a slot can wake another read. Drop it outside the slot lock.
+    {
+      IOBuffer old = std::move(req->buffer);
+      lock.unlock();
+    }
+    lock.lock();
+    if (closing_.load(std::memory_order_acquire)) {
+      s = Status::Abort("closing");
+    } else if (AllocateSlot(*req, *vfs_hub_->GetReadMemPool())) {
+      req->ToStateUnLock(kQueued, kReadDone);
+      lock.unlock();
+      RunReadRequest(std::move(ctx), req);
+      return;
     } else {
-      LOG(ERROR) << fmt::format(
-          "{} Invalid read_req: {} due to read fail, status: {}", uuid_,
-          req->ToStringUnlock(), req->status.ToString());
-      req->ToStateUnLock(ReadRequestState::kInvalid,
-                         TransitionReason::kReadDone);
+      s = Status::OutOfMemory("read mempool exhausted on refresh");
     }
   }
-
-  if (closing_.load(std::memory_order_acquire)) {
-    LOG(WARNING) << fmt::format(
-        "{} ReadRequstDone mark req: {} invalid due to closing", uuid_,
-        req->ToStringUnlock());
-    req->ToStateUnLock(ReadRequestState::kInvalid, TransitionReason::kReadDone);
-  }
-
-  switch (req->state) {
-    case ReadRequestState::kNew:
-      RunReadRequest(req);
-      break;
-    case ReadRequestState::kReady:
-      req->cv.notify_all();
-      break;
-    case ReadRequestState::kInvalid:
-      if (req->readers == 0) {
-        ScheduleReadRequestCleanup(req);
-      } else {
-        // it's user's responsibility to clean up
-        req->cv.notify_all();
-      }
-      break;
-    default:
-      LOG(FATAL) << fmt::format("{} ReadRequstDone invalid state req: {}",
-                                uuid_, req->ToStringUnlock());
-  }
+  req->status = s;
+  req->access_sec = butil::monotonic_time_s();
+  req->ToStateUnLock(s.ok() ? kReady : kInvalid, kReadDone);
+  auto waiters = std::move(req->waiters);
+  bool cleanup = !s.ok() && req->readers == 0;
+  lock.unlock();
+  if (cleanup) ScheduleReadRequestCleanup(req);
+  for (auto& wake : waiters) wake();
 }
 
-void FileReader::DoReadRequst(ReadRequestSptr req) {
+void FileReader::DoReadRequst(ContextSPtr ctx, ReadRequestSptr req,
+                              ExecHint hint) {
   {
     std::unique_lock<std::mutex> req_lock(req->mutex);
     VLOG(9) << fmt::format("{} DoReadRequst start req: {}", uuid_,
                            req->ToStringUnlock());
-    CHECK(req->state == ReadRequestState::kNew);
+    CHECK(req->state == kNew || req->state == kStarting ||
+          req->state == kQueued);
     req->ToStateUnLock(ReadRequestState::kBusy, TransitionReason::kReading);
   }
 
-  // Pool slot allocation failed in NewReadRequest -> fail this request without
-  // reading. ENOMEM (not ENOSPC): the fs isn't full, we transiently lack a read
-  // buffer. Pool-only, never malloc-fallback. (Step 3 may upgrade this to a
-  // bounded wait + EAGAIN.)
-  if (req->dst.base == nullptr) {
-    OnReadRequestComplete(req, Status::OutOfMemory("read mempool exhausted"));
+  if (closing_.load(std::memory_order_acquire)) {
+    OnReadRequestComplete(ctx, req, Status::Abort("closing"));
     return;
   }
 
-  auto span =
-      vfs_hub_->GetTraceManager()->StartSpan("FileReader::DoReadRequst");
+  // Report a transient allocation failure before starting storage I/O.
+  if (req->dst.base == nullptr) {
+    OnReadRequestComplete(ctx, req,
+                          Status::OutOfMemory("read mempool exhausted"));
+    return;
+  }
 
-  // The callback owns the FileReader through the intrusive reference: it may
-  // fire on any worker long after this stack frame is gone. The stack
-  // ChunkReader carries no async state (ChunkReadOp owns its own lifetime),
-  // so it can die as soon as ReadAsync returns.
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::DoReadRequst", ctx);
+  auto span_ctx = SpanScope::GetContext(span, ctx);
   boost::intrusive_ptr<FileReader> self(this);
   ChunkReader reader(vfs_hub_, fh_, req->req);
   const ReadBufView dst = req->dst;
-  ContextSPtr span_ctx = SpanScope::GetContext(span);
-
-  reader.ReadAsync(std::move(span_ctx), dst,
-                   [self = std::move(self), req = std::move(req),
-                    span = std::move(span)](Status status) mutable {
-                     SpanScope::AddEvent(span, "Complete ReadAsync callback");
-                     self->OnReadRequestComplete(std::move(req),
-                                                 std::move(status));
-                   });
+  reader.ReadAsync(
+      std::move(span_ctx), dst,
+      [self = std::move(self), req = std::move(req), ctx = std::move(ctx),
+       span = std::move(span)](Status status) mutable {
+        SpanScope::AddEvent(span, "Complete ReadAsync callback");
+        self->OnReadRequestComplete(std::move(ctx), std::move(req),
+                                    std::move(status));
+      },
+      hint);
 }
 
 int64_t FileReader::TotalMem() const {
@@ -529,9 +547,10 @@ bool FileReader::IsProtectedReq(const ReadRequestSptr& req) const {
   return false;
 };
 
-void FileReader::MakeReadahead(ContextSPtr ctx, const FileRange& frange) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::MakeReadahead", ctx->GetTraceSpan());
+void FileReader::MakeReadahead(ContextSPtr ctx, const FileRange& frange,
+                               std::vector<ReadRequestSptr>& submit) {
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::MakeReadahead", ctx);
   VLOG(9) << fmt::format("{} MakeReadahead, input frange: {}", uuid_,
                          frange.ToString());
   CHECK_GT(frange.len, 0);
@@ -549,43 +568,45 @@ void FileReader::MakeReadahead(ContextSPtr ctx, const FileRange& frange) {
   std::vector<FileRange> covered;
   covered.reserve(requests_.size());
   for (const auto& [req_id, req] : requests_) {
+    if (!frange.Overlaps(req->req.frange)) continue;
     std::unique_lock<std::mutex> req_lock(req->mutex);
-    if (req->state != ReadRequestState::kInvalid &&
-        req->req.frange.Overlaps(frange)) {
+    if (req->state != ReadRequestState::kInvalid) {
       covered.push_back(req->req.frange);
     }
   }
 
   int64_t s = frange.offset;
   const int64_t e = frange.End();
-  for (bool extended = true; extended;) {
-    extended = false;
+  while (s < e && submit.size() < kMaxReadaheadReqsPerRead) {
+    int64_t covered_end = s;
+    int64_t gap_end = e;
     for (const FileRange& r : covered) {
-      if (r.offset <= s && r.End() > s) {
-        s = r.End();
-        extended = true;
+      if (r.offset <= s) {
+        covered_end = std::max(covered_end, r.End());
+      } else {
+        gap_end = std::min(gap_end, r.offset);
       }
     }
-  }
-
-  VLOG(9) << fmt::format("{} MakeReadahead: uncovered tail [{}-{}), window: {}",
-                         uuid_, s, e, frange.ToString());
-
-  for (uint32_t n = 0; s < e && n < kMaxReadaheadReqsPerRead; ++n) {
-    VLOG(9) << fmt::format(
-        "{} MakeReadahead create new req for range [{},{}), len: {}", uuid_, s,
-        e, (e - s));
-    auto req = NewReadRequest(s, e);
-    RunReadRequest(req);
+    if (covered_end > s) {
+      // Ranges may be out of order. Advance to the end of their union
+      // before allocating the next gap.
+      s = covered_end;
+      continue;
+    }
+    auto req = NewReadRequest(s, gap_end);
+    if (!req) break;
+    req->state = kQueued;
+    submit.push_back(req);
 
     s = req->req.frange.End();
   }
 }
 
 void FileReader::CheckReadahead(ContextSPtr ctx, const FileRange& frange,
-                                int64_t flen) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::CheckReadahead", ctx->GetTraceSpan());
+                                int64_t flen,
+                                std::vector<ReadRequestSptr>& submit) {
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::CheckReadahead", ctx);
 
   VLOG(9) << fmt::format("{} CheckReadahead frange: {} policy: {}, flen: {}",
                          uuid_, frange.ToString(), policy_->ToString(), flen);
@@ -611,7 +632,7 @@ void FileReader::CheckReadahead(ContextSPtr ctx, const FileRange& frange,
         policy_->ToString());
 
     if (ahead.len > 0) {
-      MakeReadahead(SpanScope::GetContext(span, ctx), ahead);
+      MakeReadahead(SpanScope::GetContext(span, ctx), ahead, submit);
     }
   }
 
@@ -620,8 +641,8 @@ void FileReader::CheckReadahead(ContextSPtr ctx, const FileRange& frange,
 
 std::vector<int64_t> FileReader::SplitRange(ContextSPtr ctx,
                                             const FileRange& frange) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::SplitRange", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::SplitRange", ctx);
 
   std::vector<int64_t> ranges;
   ranges.push_back(frange.offset);
@@ -632,6 +653,10 @@ std::vector<int64_t> FileReader::SplitRange(ContextSPtr ctx,
   };
 
   for (const auto& [uuid, req] : requests_) {
+    if (!frange.Contains(req->req.frange.offset) &&
+        !frange.Contains(req->req.frange.End())) {
+      continue;
+    }
     // state is written by completion threads under req->mutex only; an
     // unlocked read here is a data race even though mutex_ is held.
     std::unique_lock<std::mutex> req_lock(req->mutex);
@@ -660,24 +685,26 @@ std::vector<int64_t> FileReader::SplitRange(ContextSPtr ctx,
 
 ReadRequestSptr FileReader::FindCoveringRequest(const FileRange& frange) {
   for (const auto& [req_id, req] : requests_) {
+    if (req->req.frange.offset > frange.offset ||
+        req->req.frange.End() < frange.End()) {
+      continue;
+    }
     std::unique_lock<std::mutex> req_lock(req->mutex);
     if (req->state == ReadRequestState::kInvalid) {
       continue;
     }
-    if (req->req.frange.offset <= frange.offset &&
-        req->req.frange.End() >= frange.End()) {
-      req->access_sec = butil::monotonic_time_s();
-      req->IncReaderUnlock();
-      return req;
-    }
+    req->access_sec = butil::monotonic_time_s();
+    req->IncReaderUnlock();
+    return req;
   }
   return nullptr;
 }
 
 std::vector<PartialReadRequest> FileReader::PrepareRequests(
-    ContextSPtr ctx, const std::vector<int64_t>& ranges) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::PrepareRequests", ctx->GetTraceSpan());
+    ContextSPtr ctx, const std::vector<int64_t>& ranges,
+    std::vector<ReadRequestSptr>& submit) {
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::PrepareRequests", ctx);
   std::vector<PartialReadRequest> read_reqs;
 
   int64_t edges = ranges.size();
@@ -689,6 +716,7 @@ std::vector<PartialReadRequest> FileReader::PrepareRequests(
     int64_t e = ranges[i + 1];
 
     for (const auto& [uuid, req] : requests_) {
+      if (req->req.frange.offset > s || req->req.frange.End() < e) continue;
       std::unique_lock<std::mutex> req_lock(req->mutex);
 
       VLOG(9) << fmt::format(
@@ -699,19 +727,17 @@ std::vector<PartialReadRequest> FileReader::PrepareRequests(
         continue;
       }
 
-      if (req->req.frange.offset <= s && req->req.frange.End() >= e) {
-        read_reqs.emplace_back(PartialReadRequest{
-            .req = req, .offset = s - req->req.frange.offset, .len = e - s});
-        req->access_sec = butil::monotonic_time_s();
-        req->IncReaderUnlock();
-        added = true;
+      read_reqs.emplace_back(PartialReadRequest{
+          .req = req, .offset = s - req->req.frange.offset, .len = e - s});
+      req->access_sec = butil::monotonic_time_s();
+      req->IncReaderUnlock();
+      added = true;
 
-        VLOG(9) << fmt::format(
-            "{} PrepareRequests reuse existing req: {} for range [{}-{}), "
-            "len: {}",
-            uuid_, req->UUID(), s, e, (e - s));
-        break;
-      }
+      VLOG(9) << fmt::format(
+          "{} PrepareRequests reuse existing req: {} for range [{}-{}), "
+          "len: {}",
+          uuid_, req->UUID(), s, e, (e - s));
+      break;
     }  // end for
 
     if (!added) {
@@ -720,16 +746,24 @@ std::vector<PartialReadRequest> FileReader::PrepareRequests(
             "{} PrepareRequests create new req for range [{}-{}), len: {}",
             uuid_, s, e, (e - s));
         auto req = NewReadRequest(s, e);
+        if (!req) {
+          // Only this read observes the failure. Already prepared parts
+          // still run and release their reader references normally.
+          req = std::make_shared<ReadRequest>(
+              ino_, s / chunk_size_, s % chunk_size_, FileRange{s, e - s});
+          req->detached = true;
+          req->state = kInvalid;
+          req->status = Status::OutOfMemory("read mempool exhausted");
+          req->IncReaderUnlock();
+          read_reqs.push_back({std::move(req), 0, e - s});
+          return read_reqs;
+        }
 
         read_reqs.emplace_back(PartialReadRequest{
             .req = req, .offset = 0, .len = req->req.frange.len});
         req->IncReader();
-        // Publish the foreground ownership before the request can complete.
-        // Some BlockStore implementations and test doubles invoke callbacks
-        // synchronously; starting first would let completion observe zero
-        // readers and race a cleanup task against this acquisition.
-        RunReadRequest(req);
-
+        req->state = kStarting;
+        submit.push_back(req);
         s = req->req.frange.End();
       }
     }
@@ -738,12 +772,30 @@ std::vector<PartialReadRequest> FileReader::PrepareRequests(
   return read_reqs;
 };
 
-void FileReader::CleanUpRequest(ContextSPtr ctx, const FileRange& frange) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::CleanUpRequest", ctx->GetTraceSpan());
+void FileReader::ReclaimIdleLocked(const FileRange& keep,
+                                   std::vector<ReadRequestSptr>& retired) {
+  for (const auto& [id, req] : requests_) {
+    if (keep.Overlaps(req->req.frange)) continue;
+    std::lock_guard<std::mutex> lock(req->mutex);
+    if (req->readers > 0) continue;
+    if (req->state == kReady) {
+      req->ToStateUnLock(kInvalid, TransitionReason::kCleanUp);
+    }
+    if (req->state == kInvalid) retired.push_back(req);
+  }
+  for (const auto& req : retired) DeleteReadRequestUnlock(req);
+}
 
-  const uint64_t now = butil::monotonic_time_s();
-  uint32_t req_num = requests_.size();
+void FileReader::CleanUpRequest(ContextSPtr ctx, const FileRange& frange,
+                                std::vector<ReadRequestSptr>& to_delete) {
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::CleanUpRequest", ctx);
+
+  const int64_t now = butil::monotonic_time_s();
+  const bool timeout_sweep = (now != last_cleanup_sec_);
+  if (!timeout_sweep && requests_.size() <= kMaxReadRequests) return;
+  if (timeout_sweep) last_cleanup_sec_ = now;
+  size_t req_num = requests_.size();
 
   auto can_remove = [&req_num, now, this](const ReadRequestSptr& req) -> bool {
     if (req->access_sec + kReqValidityTimeoutS < now) {
@@ -791,8 +843,6 @@ void FileReader::CleanUpRequest(ContextSPtr ctx, const FileRange& frange) {
     return false;
   };
 
-  std::vector<ReadRequestSptr> to_delete;
-
   for (auto& [req_id, req] : requests_) {
     VLOG(9) << fmt::format("{} CleanUpRequest check req: {}", uuid_,
                            req->ToString());
@@ -800,6 +850,7 @@ void FileReader::CleanUpRequest(ContextSPtr ctx, const FileRange& frange) {
       to_delete.push_back(req);
       req_num--;
     }
+    if (!timeout_sweep && req_num <= kMaxReadRequests) break;
   }
 
   for (const auto& req : to_delete) {
@@ -809,8 +860,8 @@ void FileReader::CleanUpRequest(ContextSPtr ctx, const FileRange& frange) {
 
 void FileReader::CheckPrefetch(ContextSPtr ctx, const Attr& attr,
                                const FileRange& frange) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "FileReader::CheckPrefetch", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::CheckPrefetch", ctx);
 
   uint64_t time_now = butil::monotonic_time_s();
   bool trigger_warmup = false;
@@ -847,174 +898,86 @@ void FileReader::CheckPrefetch(ContextSPtr ctx, const Attr& attr,
   }
 }
 
+void FileReader::ReleasePartialRequests(
+    const std::vector<PartialReadRequest>& parts) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto& part : parts) {
+    part.req->DecReader();
+    if (!part.req->detached && CanDeleteRequest(part.req))
+      DeleteReadRequestUnlock(part.req);
+  }
+}
+
+// mutex_ excludes invalidation across the entire snapshot. IOBuffer copies
+// own the backing slot after this lock is released.
+bool FileReader::AppendReady(const FileRange& range, IOBuffer* buffer) {
+  if (range.len == 0) return true;
+  absl::InlinedVector<ReadRequest*, 8> ready;
+  for (const auto& [id, req] : requests_) {
+    const auto& slot = req->req.frange;
+    if (slot.End() <= range.offset || slot.offset >= range.End()) continue;
+    std::lock_guard<std::mutex> lock(req->mutex);
+    if (req->state != kReady) continue;
+    if (slot.offset <= range.offset && slot.End() >= range.End()) {
+      CHECK_EQ(
+          req->buffer.AppendTo(buffer, range.len, range.offset - slot.offset),
+          range.len);
+      req->access_sec = butil::monotonic_time_s();
+      return true;
+    }
+    ready.push_back(req.get());
+  }
+
+  std::sort(ready.begin(), ready.end(), [](const auto* a, const auto* b) {
+    const auto& x = a->req.frange;
+    const auto& y = b->req.frange;
+    return x.offset == y.offset ? x.End() > y.End() : x.offset < y.offset;
+  });
+  IOBuffer snapshot;
+  auto offset = range.offset;
+  for (auto* req : ready) {
+    const auto& slot = req->req.frange;
+    if (slot.offset > offset) return false;
+    if (slot.End() <= offset) continue;
+    std::lock_guard<std::mutex> lock(req->mutex);
+    const auto len = std::min(slot.End(), range.End()) - offset;
+    CHECK_EQ(req->buffer.AppendTo(&snapshot, len, offset - slot.offset), len);
+    req->access_sec = butil::monotonic_time_s();
+    offset += len;
+    if (offset == range.End()) break;
+  }
+  if (offset != range.End()) return false;
+  buffer->Append(&snapshot);
+  return true;
+}
+
 Status FileReader::Read(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
                         int64_t offset, uint64_t* out_rsize) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("FileReader::Read",
-                                                          ctx->GetTraceSpan());
-
-  Attr attr;
-  DINGOFS_RETURN_NOT_OK(GetAttr(SpanScope::GetContext(span, ctx), &attr));
-
-  if (offset >= attr.length || size == 0) {
-    *out_rsize = 0;
-    return Status::OK();
-  }
-
-  FileRange frange{.offset = offset, .len = size};
-
-  if (frange.End() > attr.length) {
-    frange.len = attr.length - frange.offset;
-  }
-
-  VLOG(6) << fmt::format("{} FileReader::Read frange: {} ", uuid_,
-                         frange.ToString());
-
-  CheckPrefetch(SpanScope::GetContext(span, ctx), attr, frange);
-
-  // Foreground backpressure: above the backpressure watermark, wait a bounded
-  // window for in-flight reads to release their slots (and for the periodic
-  // ShrinkIfOpen maintenance to reclaim idle readahead) before proceeding.
-  // Reclaim is intentionally NOT driven from the read path -- the hub-level
-  // registered ReaderRegistryTask owns it.
-  // The per-request pool Allocate still hard-fails -> ENOMEM if truly exhausted
-  // (pool-only, no malloc). Step-3 follow-up may turn this into a bounded
-  // cv-wait.
-  if (UsedRatio() > FLAGS_vfs_read_mempool_backpressure_watermark) {
-    vfs_read_backpressure_num << 1;
-    int64_t wait_start_us = butil::gettimeofday_us();
-    for (int waited_ms = 0;
-         UsedRatio() > FLAGS_vfs_read_mempool_backpressure_watermark &&
-         waited_ms < 2000 && !closing_.load(std::memory_order_acquire);
-         waited_ms += 10) {
-      usleep(10 * 1000);
-    }
-    vfs_read_backpressure_wait << (butil::gettimeofday_us() - wait_start_us);
-    if (UsedRatio() > FLAGS_vfs_read_mempool_backpressure_watermark) {
-      vfs_read_backpressure_timeout_num << 1;  // wait didn't relieve pressure
+  // Keep the bounded legacy SDK wait available during rollout.
+  if (!FLAGS_vfs_read_waiter_v2) {
+    for (int ms = 0;
+         ms < 2000 && !closing_.load() &&
+         UsedRatio() > FLAGS_vfs_read_mempool_backpressure_watermark;
+         ms += 10) {
+      usleep(10000);
     }
   }
-
-  if (closing_.load(std::memory_order_acquire)) {
-    LOG(WARNING) << fmt::format("{} Read failed due to closing", uuid_);
-    return Status::Abort("Read aborted due to closing");
-  }
-
-  std::vector<PartialReadRequest> reqs;
-  {
-    auto release_span = vfs_hub_->GetTraceManager()->StartChildSpan(
-        "FileReader::Read::PreProcess", span);
-    std::unique_lock<std::mutex> lock(mutex_);
-
-    const int64_t now_sec = butil::monotonic_time_s();
-    if (requests_.size() > kMaxReadRequests || now_sec != last_cleanup_sec_) {
-      last_cleanup_sec_ = now_sec;
-      CleanUpRequest(SpanScope::GetContext(span, ctx), frange);
-    }
-
-    uint64_t last_bs = 32 << 10;  // 32KB
-    if (frange.End() + last_bs > attr.length) {
-      FileRange last;
-      last.offset = attr.length - last_bs;
-      last.len = last_bs;
-      if (attr.length < last_bs) {
-        last.offset = 0;
-        last.len = attr.length;
-      }
-
-      VLOG(9) << fmt::format(
-          "{} Read MakeReadahead for last bs, last: {}, attr.length: {}", uuid_,
-          last.ToString(), attr.length);
-      MakeReadahead(SpanScope::GetContext(span, ctx), last);
-    }
-
-    if (ReadRequestSptr req = FindCoveringRequest(frange)) {
-      reqs.push_back(
-          PartialReadRequest{.req = req,
-                             .offset = frange.offset - req->req.frange.offset,
-                             .len = frange.len});
-    } else {
-      std::vector<int64_t> ranges =
-          SplitRange(SpanScope::GetContext(span, ctx), frange);
-
-      reqs = PrepareRequests(SpanScope::GetContext(span, ctx), ranges);
-    }
-
-    CheckReadahead(SpanScope::GetContext(span, ctx), frange, attr.length);
-  }
-
-  SCOPED_CLEANUP({
-    auto release_span = vfs_hub_->GetTraceManager()->StartChildSpan(
-        "FileReader::Read::ReleaseRequests", span);
-
-    std::unique_lock<std::mutex> lock(mutex_);
-
-    for (auto& partial_req : reqs) {
-      partial_req.req->DecReader();
-
-      if (CanDeleteRequest(partial_req.req)) {
-        DeleteReadRequestUnlock(partial_req.req);
-      }
-    }
-  });
-
-  uint64_t read_size{0};
-  Status ret;
-
-  {
-    auto wait_span = vfs_hub_->GetTraceManager()->StartChildSpan(
-        "FileReader::Read::WaitRequests", span);
-
-    // TODO: support wait with timeout
-    for (PartialReadRequest& partial_req : reqs) {
-      VLOG(9) << fmt::format("{} Read wait req: {}", uuid_,
-                             partial_req.ToString());
-
-      std::unique_lock<std::mutex> req_lock(partial_req.req->mutex);
-
-      while (partial_req.req->state != ReadRequestState::kReady &&
-             partial_req.req->state != ReadRequestState::kInvalid) {
-        partial_req.req->cv.wait(req_lock);
-      }
-
-      if (closing_.load(std::memory_order_acquire)) {
-        LOG(WARNING) << fmt::format("{} Read aborted due to closing", uuid_);
-        ret = Status::Abort("Read aborted due to closing");
-        break;
-      }
-
-      if (partial_req.req->state == ReadRequestState::kInvalid) {
-        LOG(ERROR) << fmt::format("{} Read failed req: {}", uuid_,
-                                  partial_req.req->ToStringUnlock());
-        CHECK(!partial_req.req->status.ok());
-        ret = partial_req.req->status;
-        break;
-      }
-
-      CHECK(partial_req.req->state == ReadRequestState::kReady);
-      size_t ret = partial_req.req->buffer.AppendTo(
-          data_buffer->RawIOBuffer(), partial_req.len, partial_req.offset);
-      if (ret != partial_req.len) {
-        LOG(FATAL) << fmt::format(
-            "{} Read buffer append failed partial_req: {}, expected len: {}, "
-            "actual len: {}, original buffer:{}, rawbuffer:{}",
-            uuid_, partial_req.ToStringUnlock(), partial_req.len, ret,
-            partial_req.req->buffer.Describe(),
-            data_buffer->RawIOBuffer()->Describe());
-      }
-
-      read_size += ret;
-    }
-  }
-
-  *out_rsize = read_size;
-  return ret;
+  SyncReadState sync;
+  ReadAsync(std::move(ctx), data_buffer, size, offset, nullptr,
+            [&sync](Status s, uint64_t n) { sync.Complete(std::move(s), n); });
+  sync.Wait();
+  *out_rsize = sync.rsize;
+  return std::move(sync.status);
 }
 
 Status FileReader::GetAttr(ContextSPtr ctx, Attr* attr) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("FileWriter::GetAttr",
-                                                          ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "FileReader::GetAttr", ctx);
 
-  auto span_ctx = SpanScope::GetContext(span);
+  // GetAttr changes inner_req and may set reason. Keep those fields private
+  // to this metadata lookup while preserving the caller's request identity.
+  auto span_ctx = !span && ctx ? std::make_shared<Context>(*ctx)
+                               : SpanScope::GetContext(span, ctx);
   span_ctx->inner_req = true;
   Status s = vfs_hub_->GetMetaSystem()->GetAttr(span_ctx, ino_, attr);
   if (!s.ok()) {

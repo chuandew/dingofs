@@ -19,14 +19,17 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <functional>
 #include <sstream>
 #include <utility>
 #include <vector>
 
+#include "client/vfs/common/blocking_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/data/reader/chunk_read_op.h"
 #include "client/vfs/hub/vfs_hub.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/options/client.h"
 #include "common/status.h"
 #include "common/trace/context.h"
 #include "common/trace/trace_manager.h"
@@ -55,48 +58,74 @@ std::string SlicesToString(const std::vector<Slice>& slices) {
 ChunkReader::ChunkReader(VFSHub* hub, uint64_t fh, const ChunkReq& req)
     : hub_(hub), fh_(fh), req_(req) {}
 
-Status ChunkReader::GetSlices(ContextSPtr ctx, ChunkSlices* chunk_slices) {
-  auto span = hub_->GetTraceManager()->StartChildSpan("ChunkReader::GetSlices",
-                                                      ctx->GetTraceSpan());
-
-  std::vector<Slice> slices;
-  uint64_t chunk_version = 0;
-  DINGOFS_RETURN_NOT_OK(hub_->GetMetaSystem()->ReadSlice(
-      SpanScope::GetContext(span), req_.ino, req_.index, fh_, &slices,
-      chunk_version));
-
-  chunk_slices->version = chunk_version;
-  chunk_slices->slices = std::move(slices);
+Status ChunkReader::GetSlices(VFSHub* hub, uint64_t fh, const ChunkReq& req,
+                              ContextSPtr ctx, ChunkSlices* chunk_slices) {
+  auto span = hub->GetTraceManager()->StartChildSpanFromContext(
+      "ChunkReader::GetSlices", ctx);
+  DINGOFS_RETURN_NOT_OK(hub->GetMetaSystem()->ReadSlice(
+      SpanScope::GetContext(span, ctx), req.ino, req.index, fh,
+      &chunk_slices->slices, chunk_slices->version));
   VLOG(9) << fmt::format("{} GetSlices, version: {}, slice_num: {}, slices: {}",
-                         req_.UUID(), chunk_slices->version,
+                         req.UUID(), chunk_slices->version,
                          chunk_slices->slices.size(),
                          SlicesToString(chunk_slices->slices));
-
   return Status::OK();
 }
 
-void ChunkReader::ReadAsync(ContextSPtr ctx, ReadBufView dst,
-                            StatusCallback cb) {
-  auto span = hub_->GetTraceManager()->StartChildSpan("ChunkReader::ReadAsync",
-                                                      ctx->GetTraceSpan());
-
+void ChunkReader::ReadWithMetadata(VFSHub* hub, uint64_t fh,
+                                   const ChunkReq& req, ContextSPtr ctx,
+                                   ReadBufView dst, StatusCallback cb) {
   ChunkSlices chunk_slices;
-  Status s = GetSlices(SpanScope::GetContext(span), &chunk_slices);
+  Status s = GetSlices(hub, fh, req, ctx, &chunk_slices);
   if (!s.ok()) {
-    LOG(WARNING) << fmt::format("{} Failed GetSlices, status: {}", req_.UUID(),
+    LOG(WARNING) << fmt::format("{} Failed GetSlices, status: {}", req.UUID(),
                                 s.ToString());
-    cb(std::move(s));
-    return;
+    return cb(std::move(s));
+  }
+  StartChunkRead(std::move(ctx), hub, req, chunk_slices.slices, dst,
+                 std::move(cb));
+}
+
+void ChunkReader::ReadAsync(ContextSPtr ctx, ReadBufView dst, StatusCallback cb,
+                            ExecHint hint) {
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "ChunkReader::ReadAsync", ctx);
+  auto span_ctx = SpanScope::GetContext(span, ctx);
+  ChunkSlices local;
+  Status meta_status;
+  if (hub_->GetMetaSystem()->TryReadSliceLocal(span_ctx, req_.ino, req_.index,
+                                               fh_, &local.slices,
+                                               &local.version, &meta_status)) {
+    if (!meta_status.ok()) return cb(std::move(meta_status));
+    return StartChunkRead(std::move(span_ctx), hub_, req_, local.slices, dst,
+                          std::move(cb));
   }
 
-  // The hidden operation owns its whole async lifetime: every in-flight block
-  // callback holds a reference to it. This reader can be destroyed as soon as
-  // StartChunkRead returns.
-  // Trace granularity intentionally stays at the ChunkReader and BlockStore
-  // layers; this ownership refactor does not retain the former
-  // ChunkReqReader operation/per-block/lock-wait spans.
-  StartChunkRead(SpanScope::GetContext(span), hub_, req_, chunk_slices.slices,
-                 dst, std::move(cb));
+  if (FLAGS_vfs_inline_submit && hint == ExecHint::kInlineSubmit) {
+    if (auto* lane = hub_->GetBlockingLane();
+        lane && !lane->IsOnBlockingLane()) {
+      auto on_reject = cb;
+      std::function<void()> task = [hub = hub_, fh = fh_, req = req_,
+                                    span_ctx = std::move(span_ctx), dst,
+                                    cb = std::move(cb)]() mutable {
+        ReadWithMetadata(hub, fh, req, std::move(span_ctx), dst, std::move(cb));
+      };
+      switch (lane->TryPostIoProducer(task)) {
+        case BlockingLane::PostResult::kAccepted:
+          return;
+        case BlockingLane::PostResult::kQueueFull:
+          if (auto* read_exec = hub_->GetReadExecutor()) {
+            if (read_exec->TryExecute(std::move(task))) return;
+          }
+          break;
+        case BlockingLane::PostResult::kStopping:
+          break;
+      }
+      task = nullptr;
+      return on_reject(Status::Abort("metadata lane unavailable"));
+    }
+  }
+  ReadWithMetadata(hub_, fh_, req_, std::move(span_ctx), dst, std::move(cb));
 }
 
 }  // namespace vfs

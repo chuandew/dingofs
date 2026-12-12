@@ -17,6 +17,9 @@
 #ifndef DINGOFS_CLIENT_VFS_DATA_READER_CHUNK_READER_H_
 #define DINGOFS_CLIENT_VFS_DATA_READER_CHUNK_READER_H_
 
+#include <cstdint>
+#include <vector>
+
 #include "client/vfs/common/read_buf_view.h"
 #include "client/vfs/data/reader/chunk_req.h"
 #include "common/callback.h"
@@ -30,14 +33,12 @@ namespace vfs {
 class VFSHub;
 
 struct ChunkSlices {
-  uint32_t version;
+  uint64_t version{0};
   std::vector<Slice> slices;
 };
 
-// Synchronous slice-lookup plus chunk-read-operation factory. Owns no async
-// state: after ReadAsync() submits the operation the object can be destroyed
-// at any time -- the operation (ChunkReadOp) carries its own lifetime.
-// Suitable as a stack object.
+// Stack-scoped factory. Metadata jobs and block callbacks own the state they
+// need after ReadAsync returns.
 class ChunkReader {
  public:
   ChunkReader(VFSHub* hub, uint64_t fh, const ChunkReq& req);
@@ -45,10 +46,15 @@ class ChunkReader {
   ~ChunkReader() = default;
 
   // Reads req_.frange into dst, invoking cb exactly once (possibly inline).
-  void ReadAsync(ContextSPtr ctx, ReadBufView dst, StatusCallback cb);
+  void ReadAsync(ContextSPtr ctx, ReadBufView dst, StatusCallback cb,
+                 ExecHint hint = ExecHint::kInlineSubmit);
 
  private:
-  Status GetSlices(ContextSPtr ctx, ChunkSlices* chunk_slices);
+  static Status GetSlices(VFSHub* hub, uint64_t fh, const ChunkReq& req,
+                          ContextSPtr ctx, ChunkSlices* chunk_slices);
+  static void ReadWithMetadata(VFSHub* hub, uint64_t fh, const ChunkReq& req,
+                               ContextSPtr ctx, ReadBufView dst,
+                               StatusCallback cb);
 
   VFSHub* hub_;
   const uint64_t fh_;

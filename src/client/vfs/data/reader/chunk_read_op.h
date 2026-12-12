@@ -21,7 +21,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -69,6 +68,7 @@ class ChunkReadOp : public std::enable_shared_from_this<ChunkReadOp> {
     BlockReadReq block_req;
     ReadBufView dst;
     std::atomic<bool> completed{false};
+    Status status;
 
     std::string UUID() const;
     std::string ToString() const;
@@ -80,6 +80,7 @@ class ChunkReadOp : public std::enable_shared_from_this<ChunkReadOp> {
   void DispatchAll(ContextSPtr ctx);
   void DispatchOne(ContextSPtr ctx, size_t index);
   void OnBlockDone(size_t index, Status status);
+  void Arrive();
   void Finish();
 
   std::string UUID() const;
@@ -88,8 +89,6 @@ class ChunkReadOp : public std::enable_shared_from_this<ChunkReadOp> {
   const Chunk chunk_;
   const ChunkReq req_;
 
-  std::mutex mutex_;  // guards status_ and callback_
-  Status status_;
   StatusCallback callback_;
 
   std::atomic<uint64_t> remaining_{0};

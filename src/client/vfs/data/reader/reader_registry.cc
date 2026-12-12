@@ -83,13 +83,13 @@ void ReaderRegistryShard::Unregister(FileReader* reader) {
   if (it->second.empty()) readers_.erase(it);
 }
 
-std::vector<FileReader*> ReaderRegistryShard::Snapshot(Ino ino) {
-  std::vector<FileReader*> readers;
+absl::InlinedVector<FileReader*, 8> ReaderRegistryShard::Snapshot(Ino ino) {
+  absl::InlinedVector<FileReader*, 8> readers;
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = readers_.find(ino);
   if (it == readers_.end()) return readers;
-  readers.reserve(it->second.size());
   for (auto* reader : it->second) {
+    if (!reader->HasEverRead()) continue;
     reader->AcquireRef();
     readers.push_back(reader);
   }

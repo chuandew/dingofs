@@ -19,11 +19,16 @@
 
 #include <json/value.h>
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "client/vfs/data_buffer.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/callback.h"
 #include "common/status.h"
 #include "common/trace/context.h"
 #include "common/types.h"
@@ -31,6 +36,10 @@
 namespace dingofs {
 namespace client {
 namespace vfs {
+
+using ReadCallback = std::function<void(Status, uint64_t)>;
+using PostReadInterrupt = std::function<void(std::shared_ptr<void>)>;
+using RegisterReadInterrupt = std::function<void(PostReadInterrupt)>;
 
 struct VFSConfig {
   std::string mds_addrs;
@@ -53,6 +62,9 @@ class VFS {
   // skip_mount: if true, skip MountFs on MDS (new process inheriting a
   // session).
   virtual Status Start(bool skip_mount) = 0;
+
+  virtual void OnQuiescing() {}
+  virtual bool SupportsCheckpoint() const { return true; }
 
   // skip_unmount: if true, skip UnmountFs on MDS (old process handing off)
   virtual Status Stop(bool skip_unmount) = 0;
@@ -115,14 +127,49 @@ class VFS {
                       uint64_t size, uint64_t offset, uint64_t fh,
                       uint64_t* out_rsize) = 0;
 
+  // ReadAsync, FlushAsync, FsyncAsync and ReleaseAsync callbacks may run on
+  // internal I/O, completion or BlockingLane workers. Never synchronously wait
+  // for VFS work that depends on those workers. Use the async APIs instead.
+  virtual void ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                         uint64_t size, uint64_t offset, uint64_t fh,
+                         std::atomic<bool>* cancelled, ReadCallback cb) {
+    uint64_t bytes = 0;
+    auto s = Read(ctx, ino, data_buffer, size, offset, fh, &bytes);
+    cb(s, bytes);
+  }
+
+  // Backends with parkable reads can publish a hint for faster interruption.
+  virtual void ReadAsync(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
+                         uint64_t size, uint64_t offset, uint64_t fh,
+                         std::atomic<bool>* cancelled, ReadCallback cb,
+                         RegisterReadInterrupt on_wait) {
+    ReadAsync(ctx, ino, data_buffer, size, offset, fh, cancelled,
+              std::move(cb));
+  }
+
   virtual Status Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
                        uint64_t offset, uint64_t fh, uint64_t* out_wsize) = 0;
 
   virtual Status Flush(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
 
+  virtual void FlushAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                          StatusCallback cb) {
+    cb(Flush(ctx, ino, fh));
+  }
+
   virtual Status Release(ContextSPtr ctx, Ino ino, uint64_t fh) = 0;
 
+  virtual void ReleaseAsync(ContextSPtr ctx, Ino ino, uint64_t fh,
+                            StatusCallback cb) {
+    cb(Release(ctx, ino, fh));
+  }
+
   virtual Status Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) = 0;
+
+  virtual void FsyncAsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh,
+                          StatusCallback cb) {
+    cb(Fsync(ctx, ino, datasync, fh));
+  }
 
   virtual Status SetXattr(ContextSPtr ctx, Ino ino, const std::string& name,
                           const std::string& value, int flags) = 0;
