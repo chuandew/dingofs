@@ -21,10 +21,15 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "client/vfs/data/chunk.h"
 #include "client/vfs/data/slice/slice_writer.h"
@@ -38,28 +43,29 @@ namespace client {
 namespace vfs {
 
 static std::atomic<uint64_t> chunk_flush_id_gen{1};
-static std::atomic<uint64_t> commit_seq_id_gen{1};
 
 class VFSHub;
 struct ChunkWriteInfo {
+  ContextSPtr ctx;
+  WriteCredit* credit;
   const char* buf{nullptr};
   const int32_t size{0};
   const int32_t chunk_offset{0};
   const int32_t end_chunk_offset{0};
   const int64_t file_offset{0};
   const int64_t end_file_offset{0};
-  WriteCredit* credit{nullptr};
 
-  explicit ChunkWriteInfo(const char* _buf, int32_t _size,
+  explicit ChunkWriteInfo(ContextSPtr context, const char* _buf, int32_t _size,
                           int32_t _chunk_offset, int64_t _file_offset,
-                          WriteCredit* _credit)
-      : buf(_buf),
+                          WriteCredit* write_credit)
+      : ctx(std::move(context)),
+        credit(write_credit),
+        buf(_buf),
         size(_size),
         chunk_offset(_chunk_offset),
         end_chunk_offset(_chunk_offset + size),
         file_offset(_file_offset),
-        end_file_offset(_file_offset + size),
-        credit(_credit) {}
+        end_file_offset(_file_offset + size) {}
 
   std::string ToString() const {
     return fmt::format(
@@ -75,33 +81,35 @@ class ChunkWriter {
 
   ~ChunkWriter();
 
-  // The caller must prevent new Write calls and wait for all in-flight Write
-  // calls before Stop().
+  // The caller must prevent new writes and drain active writes before Stop().
   void Stop();
 
-  // chunk_offset is relative to the chunk. The caller must admit sufficient
-  // pages and must not call after Stop(); contract violations CHECK-fail.
-  Status Write(ContextSPtr ctx, const char* buf, int32_t size,
-               int32_t chunk_offset, WriteCredit* credit);
+  // The caller admits sufficient pages for this chunk-relative write.
+  [[nodiscard]] Status Write(ContextSPtr ctx, const char* buf, int32_t size,
+                             int32_t chunk_offset, WriteCredit* credit);
 
   // All slice data can be flushed in concurrent, but commit must be in order.
   // If slice data is empty, the empty flush task must be submitted
   // to ensure that the previous flush task is completed and submitted
-  void FlushAsync(StatusCallback cb);
+  void FlushAsync(StatusCallback cb, ExecHint hint = ExecHint::kBackground);
 
   void TriggerFlush();
 
  private:
-  // proteted by mutex_
+  friend class FileWriter;
+  friend class ChunkWriterTest;
+  static void AssertCanSyncFlush();
+
+  // Protected by flush_mutex_
   struct FlushTask {
     const uint64_t chunk_flush_id{0};
     bool done{false};
     Status status;
     const StatusCallback cb{nullptr};
-    std::unique_ptr<ChunkFlushTask> chunk_flush_task{nullptr};
+    std::optional<ChunkFlushTask> chunk_flush_task{};
 
     std::string UUID() const {
-      CHECK_NOTNULL(chunk_flush_task);
+      CHECK(chunk_flush_task.has_value());
       return chunk_flush_task->UUID();
     }
 
@@ -116,8 +124,8 @@ class ChunkWriter {
   struct Writer {
     ChunkWriteInfo* write_info{nullptr};
     std::condition_variable cv;
+    Status status;
     bool done{false};
-  Status status;
 
     std::string ToString() const {
       return fmt::format("(write_info: {}, done: {})", write_info->ToString(),
@@ -125,45 +133,46 @@ class ChunkWriter {
     }
   };
 
-  struct CommmitContext {
-    uint64_t commit_seq{0};
-    std::vector<FlushTask*> flush_tasks;
-    std::vector<Slice> commit_slices;
-  };
-
   std::string UUID() const {
     return fmt::format("chunk_writer-{}", chunk_.UUID());
   }
 
-  int32_t GetChunkSize() const;
+  int64_t WritersCount() const {
+    std::lock_guard<std::mutex> lock(writer_mutex_);
+    return writers_.size();
+  }
 
-  SliceWriter* FindWritableSliceUnLocked(int32_t chunk_pos, int32_t size);
+  struct SliceLookup {
+    SliceWriter* slice;
+    bool created;
+    size_t order_idx;
+  };
+
+  SliceWriter* FindWritableSliceUnLocked(int32_t chunk_pos, int32_t size,
+                                         size_t* out_idx);
   SliceWriter* CreateSliceUnlocked(int32_t chunk_pos);
-  SliceWriter* GetSliceUnlocked(int32_t chunk_pos, int32_t size);
+  SliceLookup GetSliceUnlocked(int32_t chunk_pos, int32_t size);
 
   Status CommitSlices(ContextSPtr ctx, const std::vector<Slice>& slices);
 
-  void DoSyncFlush();
+  Status DoSyncFlush();
 
-  void DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id);
+  void DoFlushAsync(StatusCallback cb, uint64_t chunk_flush_id, ExecHint hint);
   void FlushTaskDone(FlushTask* flush_task, Status s);
 
   void TryCommitFlushTasks(ContextSPtr ctx);
 
   Status GetErrorStatus() const;
 
-  int64_t WritersCount() const {
-    std::lock_guard<std::mutex> lg(writer_mutex_);
-    return writers_.size();
-  }
-
   // This is used to mark the chunk as error when some operation fails,
   // If the current error status is ok, it will be set to the given status.
   // If the current error status is not ok, it will not be changed.
   void MarkErrorStatus(const Status& status) {
+    if (status.ok()) return;
     std::lock_guard<std::mutex> lock(flush_mutex_);
     if (error_status_.ok()) {
       error_status_ = status;
+      has_error_.store(true, std::memory_order_release);
     }
   }
 
@@ -177,21 +186,28 @@ class ChunkWriter {
   mutable std::mutex writer_mutex_;
   std::deque<Writer*> writers_;
 
-  // used by writer and flush
+  struct SliceMeta {
+    int32_t start;
+    int32_t end;
+    SliceWriter* ptr;
+  };
+  static constexpr size_t kInvalidSliceIndex = static_cast<size_t>(-1);
+
+  // slice_mutex_ protects the owning map and both lookup indexes.
   mutable std::mutex slice_mutex_;
-  // seq_id -> slice data
-  // TODO: maybe use std::vector
   std::map<uint64_t, SliceWriterPtr> slices_;
+  std::vector<SliceMeta> slice_order_;  // Increasing creation sequence.
+  std::unordered_map<int32_t, size_t> tail_index_;  // End -> order index.
 
   mutable std::mutex flush_mutex_;
+  bool flush_stopping_{false};
+  std::condition_variable flush_empty_cv_;
   std::deque<FlushTask*> flush_queue_;
-  // Signalled when flush_queue_ becomes empty; Stop() waits on it for
-  // quiescence after DoSyncFlush. Guarded by flush_mutex_.
-  std::condition_variable flush_cv_;
   // Guarded by flush_mutex_. Never invoke a completion callback while holding
   // this mutex; callbacks may enter higher-level writer objects.
   // when this not ok, all write and flush should return error
   Status error_status_;
+  std::atomic<bool> has_error_{false};
 };
 
 using ChunkWriterUPtr = std::unique_ptr<ChunkWriter>;

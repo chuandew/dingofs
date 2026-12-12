@@ -37,6 +37,7 @@
 #include "client/vfs/data/reader/file_reader.h"
 #include "client/vfs/data/reader/reader_registry.h"
 #include "client/vfs/data/reader/reader_registry_task.h"
+#include "client/vfs/data/write_pressure_controller.h"
 #include "client/vfs/data/writer/file_writer.h"
 #include "client/vfs/data/writer_table.h"
 #include "client/vfs/data/writer_table_task.h"
@@ -164,7 +165,8 @@ class ManualScheduleExecutor final : public Executor {
 
 static std::unique_ptr<MaintenanceManager> MakeVfsMaintenance(
     ReaderRegistry* readers, WriterTable* writers, Executor* read_executor,
-    Executor* write_executor, Executor* cleanup_executor, int interval_ms = 1) {
+    Executor* write_executor, CleanupExecutor* cleanup_executor,
+    int interval_ms = 1) {
   auto manager = std::make_unique<MaintenanceManager>();
   CHECK(manager
             ->RegisterTask("reader-shrink",
@@ -343,7 +345,51 @@ TEST_F(MaintenanceManagerTest, TickFlushesDirtyWriterWithoutExplicitFlush) {
   maintenance_->StopAndDrain();
   maintenance_.reset();
 
+  writer_table_->Stop();
   writer_table_->ReleaseWriter(writer);
+  EXPECT_EQ(writer_table_->Size(), 0u);
+}
+
+TEST_F(MaintenanceManagerTest,
+       SingleThreadSharedBackgroundAndCleanupExecutorsStopCleanly) {
+  using namespace std::chrono_literals;
+  WritePressureController pressure(writer_table_.get(),
+                                   write_background_executor_.get());
+  auto* writer = writer_table_->AcquireWriter(701);
+  ASSERT_NE(writer, nullptr);
+  uint64_t written;
+  ASSERT_TRUE(writer->Write(ctx_, "x", 1, 0, &written).ok());
+
+  std::promise<StatusCallback> upload;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq, StatusCallback cb) {
+        upload.set_value(std::move(cb));
+      });
+  ASSERT_TRUE(maintenance_->Start().ok());
+  auto complete = upload.get_future().get();  // Maintenance holds the writer.
+  pressure.OnWritePressure();
+  // The single background worker has submitted the pressure round once it
+  // reaches this marker. Both rounds still depend on the held upload.
+  std::promise<void> submitted;
+  EXPECT_TRUE(
+      write_background_executor_->Execute([&] { submitted.set_value(); }));
+  EXPECT_EQ(submitted.get_future().wait_for(5s), std::future_status::ready);
+  writer_table_->ReleaseWriter(writer);
+  EXPECT_EQ(writer_table_->Size(), 1u);
+
+  auto stopped = std::async(std::launch::async, [&] {
+    maintenance_->StopAndDrain();
+    pressure.StopAndDrain();
+    writer_table_->Stop();
+    Status status = cleanup_executor_->DrainAndStopIoPhase();
+    write_background_executor_->Stop();
+    cleanup_executor_->Stop();
+    return status;
+  });
+  EXPECT_EQ(stopped.wait_for(50ms), std::future_status::timeout);
+  complete(Status::OK());
+  ASSERT_EQ(stopped.wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(stopped.get().ok());
   EXPECT_EQ(writer_table_->Size(), 0u);
 }
 
@@ -386,6 +432,7 @@ TEST_F(MaintenanceManagerTest, TickFlushesWriterBeyondShardZero) {
   maintenance_->StopAndDrain();
   maintenance_.reset();
 
+  writer_table_->Stop();
   writer_table_->ReleaseWriter(writer);
   EXPECT_EQ(writer_table_->Size(), 0u);
 }
@@ -524,6 +571,7 @@ TEST_F(MaintenanceManagerTest,
     SyncPoint::GetInstance()->DisableProcessing();
     SyncPoint::GetInstance()->ClearAllCallBacks();
 #endif
+    writer_table_->Stop();
     for (auto* w : writers) {
       EXPECT_TRUE(w->Flush().ok());
       writer_table_->ReleaseWriter(w);
@@ -798,6 +846,7 @@ TEST_F(MaintenanceManagerTest, StopWhilePausedCancelsTailWithoutDoubleRelease) {
     ASSERT_TRUE(writers[i]->Flush().ok()) << "writer " << inos[i];
   }
   EXPECT_EQ(writer_table_->Size(), static_cast<size_t>(kWriters));
+  writer_table_->Stop();
   for (auto* w : writers) {
     writer_table_->ReleaseWriter(w);
   }
@@ -860,6 +909,7 @@ TEST_F(MaintenanceManagerTest, PausedScanResumesWhenSlotsReturn) {
     }
     gate_cv.notify_all();
     maintenance_->StopAndDrain();
+    writer_table_->Stop();
     for (auto* w : writers) {
       EXPECT_TRUE(w->Flush().ok());
       writer_table_->ReleaseWriter(w);

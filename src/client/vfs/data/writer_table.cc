@@ -24,9 +24,9 @@
 #include <vector>
 
 #include "absl/hash/hash.h"
+#include "client/vfs/common/cleanup_executor.h"
 #include "client/vfs/data/writer/file_writer.h"
 #include "client/vfs/hub/vfs_hub.h"
-#include "utils/executor/executor.h"
 
 namespace dingofs {
 namespace client {
@@ -40,7 +40,11 @@ WriterTable::~WriterTable() {
 }
 
 WriterTableShard& WriterTable::GetShard(uint64_t ino) {
-  return shards_[absl::HashOf(ino) & (kShardCount - 1)];
+  return shards_[ShardIndex(ino)];
+}
+
+size_t WriterTable::ShardIndex(uint64_t ino) {
+  return absl::HashOf(ino) & (kShardCount - 1);
 }
 
 WriterTable::ShardLocks WriterTable::LockShards() {
@@ -116,7 +120,8 @@ void WriterTable::FlushDirtyAsync(StatusCallback cb) {
     return;
   }
 
-  Executor* cleanup_executor = CHECK_NOTNULL(vfs_hub_->GetCleanupExecutor());
+  CleanupExecutor* cleanup_executor =
+      CHECK_NOTNULL(vfs_hub_->GetCleanupExecutor());
 
   struct FlushGroup {
     std::mutex mutex;
@@ -155,15 +160,12 @@ void WriterTable::FlushDirtyAsync(StatusCallback cb) {
           // which can block on flush/CB/storage progress. Running that on this
           // completion thread (possibly a CBExecutor worker) self-deadlocks, so
           // it must happen on the independent cleanup executor.
-          if (!cleanup_executor->Execute(
+          if (!cleanup_executor->PostIoTask(
                   [this, writer, group, status = std::move(status)] {
-                    ReleaseWriter(writer);
+                    ReleaseWriterInline(writer);
                     group->CompleteMember(status);
                   })) {
-            // A live ExecutorImpl never rejects; rejection means the "cleanup
-            // executor outlives every producer" lifecycle invariant is broken.
-            // Leak-free fallbacks (inline Close, drop the holder, fake success)
-            // are all forbidden by the interface contract.
+            // The cleanup I/O phase must outlive every flush producer.
             LOG(FATAL) << "WriterTable::FlushDirtyAsync: cleanup executor "
                           "rejected the member cleanup task";
           }
@@ -196,10 +198,36 @@ FileWriter* WriterTable::PeekWriter(uint64_t ino) {
   return GetShard(ino).Peek(ino);
 }
 
+bool WriterTable::HasDirtyWriter(uint64_t ino) const {
+  return shards_[ShardIndex(ino)].HasDirty(ino);
+}
+
 void WriterTable::ReleaseWriter(FileWriter* writer) {
-  if (writer != nullptr) {
-    GetShard(writer->Ino()).Release(writer);
+  if (!writer) return;
+  auto [need_close, is_stopped] = GetShard(writer->Ino()).Release(writer);
+  if (!need_close) {
+    writer->ReleaseRef();
+    return;
   }
+  auto close = [writer]() -> Status {
+    writer->Close();
+    Status status = writer->GetStatus();
+    writer->ReleaseRef();
+    return status;
+  };
+  auto* close_exec =
+      !is_stopped && vfs_hub_ ? vfs_hub_->GetCleanupExecutor() : nullptr;
+  if (close_exec && !close_exec->IsOnCleanupExecutor()) {
+    const bool already_reported = !writer->GetStatus().ok();
+    if (close_exec->PostClose(close, already_reported)) return;
+  }
+  close();
+}
+
+void WriterTable::ReleaseWriterInline(FileWriter* writer) {
+  if (!writer) return;
+  if (GetShard(writer->Ino()).Release(writer).need_close) writer->Close();
+  writer->ReleaseRef();
 }
 
 FileWriter* WriterTableShard::Acquire(uint64_t ino, VFSHub* hub) {
@@ -215,10 +243,20 @@ FileWriter* WriterTableShard::Acquire(uint64_t ino, VFSHub* hub) {
   auto* writer = new FileWriter(hub, ino);
   writer->AcquireRef();
   writers_.emplace(ino, Entry{writer, 1});
+  count_.store(writers_.size(), std::memory_order_release);
   return writer;
 }
 
+bool WriterTableShard::HasDirty(uint64_t ino) const {
+  if (count_.load(std::memory_order_acquire) == 0) return false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (stopped_) return false;
+  auto it = writers_.find(ino);
+  return it != writers_.end() && !it->second.writer->TryFastCleanCheck();
+}
+
 FileWriter* WriterTableShard::Peek(uint64_t ino) {
+  if (count_.load(std::memory_order_acquire) == 0) return nullptr;
   std::lock_guard<std::mutex> lock(mutex_);
   if (stopped_) return nullptr;
   auto it = writers_.find(ino);
@@ -228,26 +266,24 @@ FileWriter* WriterTableShard::Peek(uint64_t ino) {
   return it->second.writer;
 }
 
-void WriterTableShard::Release(FileWriter* writer) {
+WriterTableShard::ReleaseResult WriterTableShard::Release(FileWriter* writer) {
   const uint64_t ino = writer->Ino();
   bool close = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = writers_.find(ino);
-    if (it == writers_.end()) {
-      LOG(WARNING) << "ReleaseWriter: ino " << ino << " not in table";
-    } else {
-      CHECK_EQ(it->second.writer, writer)
-          << "ReleaseWriter: pointer mismatch for ino=" << ino;
-      CHECK_GT(it->second.holders, 0);
-      if (--it->second.holders == 0) {
-        writers_.erase(it);
-        close = true;
-      }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = writers_.find(ino);
+  if (it == writers_.end()) {
+    LOG(WARNING) << "ReleaseWriter: ino " << ino << " not in table";
+  } else {
+    CHECK_EQ(it->second.writer, writer)
+        << "ReleaseWriter: pointer mismatch for ino=" << ino;
+    CHECK_GT(it->second.holders, 0);
+    if (--it->second.holders == 0) {
+      writers_.erase(it);
+      count_.store(writers_.size(), std::memory_order_release);
+      close = true;
     }
   }
-  if (close) writer->Close();
-  writer->ReleaseRef();
+  return {close, stopped_};
 }
 
 size_t WriterTableShard::Size() const {

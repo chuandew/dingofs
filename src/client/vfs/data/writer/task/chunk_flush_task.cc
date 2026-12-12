@@ -16,6 +16,7 @@
 
 #include "client/vfs/data/writer/task/chunk_flush_task.h"
 
+#include <butil/compiler_specific.h>
 #include <fmt/format.h>
 #include <glog/logging.h>
 
@@ -29,87 +30,50 @@ namespace dingofs {
 namespace client {
 namespace vfs {
 
-void ChunkFlushTask::SliceFlushed(uint64_t slice_seq, Status s) {
-  if (!s.ok()) {
+void ChunkFlushTask::SliceFlushed(uint64_t slice_seq, const SliceWriter* slice,
+                                  Status s) {
+  CHECK(slice->IsFlushCompleted());
+  if (BAIDU_UNLIKELY(!s.ok())) {
     LOG(WARNING) << fmt::format(
         "{} SliceFlushed Fail flush slice_seq: {} in chunk_flush_task: {}, "
         "status: {}",
         UUID(), slice_seq, ToString(), s.ToString());
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (status_.ok()) status_ = std::move(s);
   }
 
-  {
-    std::lock_guard<std::mutex> lg(mutex_);
+  Arrive();
+}
 
-    auto it = flush_slices_.find(slice_seq);
-    CHECK(it != flush_slices_.end())
-        << fmt::format("{} SliceFlushed slice_seq: {} not found in task: {}, ",
-                       UUID(), slice_seq, ToString());
-    CHECK(it->second->IsFlushCompleted());
-
-    if (!s.ok()) {
-      if (status_.ok()) {
-        // only save the first error
-        status_ = s;
-      }
-    }
-  }
-
-  if (flusing_slice_.fetch_sub(1, std::memory_order_relaxed) == 1) {
-    // all slices flushed
-    StatusCallback cb;
-    Status tmp;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      cb.swap(cb_);
-      tmp = status_;
-    }
-
-    cb(tmp);
-    VLOG(4) << fmt::format("End status: {}", tmp.ToString());
+void ChunkFlushTask::Arrive() {
+  if (flusing_slice_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    // Completion may release the last owner of this task.
+    auto cb = std::move(cb_);
+    cb(status_);
   }
 }
 
-void ChunkFlushTask::RunAsync(StatusCallback cb) {
+void ChunkFlushTask::RunAsync(StatusCallback cb, ExecHint hint) {
   VLOG(4) << fmt::format("{} Start chunk_flush_task: {} flush_slices size: {}",
                          UUID(), ToString(), flush_slices_.size());
 
-  std::map<uint64_t, SliceWriterPtr> to_flush_slices;
-  {
-    std::lock_guard<std::mutex> lg(mutex_);
-    for (const auto& seq_slice : flush_slices_) {
-      int64_t seq = seq_slice.first;
-      SliceWriterPtr slice = seq_slice.second;
+  cb_ = std::move(cb);
+  status_ = Status::OK();
+  // The extra arrival keeps inline completions from finishing during
+  // submission.
+  flusing_slice_.store(flush_slices_.size() + 1, std::memory_order_release);
 
-      to_flush_slices.emplace(seq, slice);
-    }
-  }
-
-  if (to_flush_slices.empty()) {
-    VLOG(1) << fmt::format(
-        "{} End  because no slices to flush, return directly", UUID());
-    cb(Status::OK());
-    return;
-  }
-
-  flusing_slice_.store(to_flush_slices.size(), std::memory_order_relaxed);
-  DCHECK_GT(flusing_slice_.load(), 0);
-
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    cb_.swap(cb);
-    status_ = Status::OK();
-  }
-
-  for (const auto& seq_slice : to_flush_slices) {
-    int64_t seq = seq_slice.first;
-    SliceWriterPtr slice = seq_slice.second;
-
+  for (const auto& [seq, slice] : flush_slices_) {
     VLOG(4) << fmt::format("{} will flush slice_seq: {}, slice: {}", UUID(),
                            seq, slice->UUID());
 
     slice->FlushAsync(
-        [this, seq](Status s) { SliceFlushed(seq, std::move(s)); });
+        [this, seq = seq, raw_slice = slice.get()](Status s) {
+          SliceFlushed(seq, raw_slice, std::move(s));
+        },
+        hint);
   }
+  Arrive();
 }
 
 }  // namespace vfs

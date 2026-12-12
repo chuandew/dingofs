@@ -22,6 +22,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/compaction/compactor_impl.h"
 #include "client/vfs/metasystem/mds/compact.h"
 #include "client/vfs/metasystem/mds/mds_client.h"
@@ -43,6 +45,7 @@
 #include "test/unit/client/vfs/test_base.h"
 #include "test/unit/client/vfs/test_common.h"
 #include "test/unit/common/blockaccess/mock/mock_accesser.h"
+#include "test/unit/common/writemempool/write_mem_pool_test_peer.h"
 
 namespace dingofs {
 namespace client {
@@ -224,6 +227,39 @@ TEST_F(CompactorTest, Compact_BlockStore_ReadFail_ReturnsError) {
   std::vector<Slice> out;
   Status s = compactor_->ForceCompact(ctx_, 100, 0, slices, out);
   EXPECT_FALSE(s.ok());
+  EXPECT_EQ(mock_hub_->GetWriteMemPool()->GetUsedBytes(), 0);
+}
+
+TEST_F(CompactorTest, CloseDuringReadPreservesAdmittedCompaction) {
+  auto* pool = mock_hub_->GetWriteMemPool();
+  constexpr size_t kSize = 4096;
+  EXPECT_CALL(*mock_block_store_, RangeAsync)
+      .WillOnce([&](ContextSPtr, RangeReq req, StatusCallback cb) {
+        EXPECT_EQ(pool->GetUsedBytes(), kSize);
+        EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(pool),
+                  pool->BufferCount());
+        pool->Close();
+        std::memset(req.dst.data(), 'c', req.length);
+        cb(Status::OK());
+      });
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        std::string bytes(req.data.Size(), ' ');
+        req.data.CopyTo(bytes.data(), bytes.size());
+        EXPECT_EQ(bytes, std::string(kSize, 'c'));
+        cb(Status::OK());
+      });
+  std::vector<Slice> out;
+  ASSERT_TRUE(
+      compactor_
+          ->ForceCompact(ctx_, 100, 0, {test::MakeSlice(1, 0, kSize)}, out)
+          .ok());
+  ASSERT_EQ(out.size(), 1);
+  EXPECT_EQ(out[0].len, kSize);
+  WriteCredit rejected;
+  EXPECT_TRUE(pool->TryReserve(1, &rejected).IsStop());
+  EXPECT_EQ(pool->GetUsedBytes(), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(pool), pool->BufferCount());
 }
 
 // 9. Stop waits for in-flight compactions to finish.
@@ -370,10 +406,11 @@ TEST_F(CompactorTest, CleanupUncommittedSlices_EnumeratesDenseBlockKeys) {
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
 
   std::list<std::string> deleted;
-  EXPECT_CALL(accesser, BatchDelete(_))
-      .WillOnce([&](const std::list<std::string>& keys) {
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _))
+      .WillOnce([&](const std::list<std::string>& keys,
+                    blockaccess::BatchDeleteObjectAsyncContextSPtr ctx) {
         deleted = keys;
-        return Status::OK();
+        ctx->cb(ctx);
       });
 
   // 10 MB slice with 4 MB blocks: two full blocks + one 2 MB tail. The hole
@@ -392,12 +429,46 @@ TEST_F(CompactorTest, CleanupUncommittedSlices_EnumeratesDenseBlockKeys) {
   EXPECT_EQ(deleted, expected);
 }
 
+TEST_F(CompactorTest, CleanupPollerWakesOnCompletionLane) {
+  class Poller : public blockaccess::MockBlockAccesser {
+    blockaccess::CallbackDomain GetCallbackDomain() const override {
+      return blockaccess::CallbackDomain::kPollerSensitive;
+    }
+  } accesser;
+  CompletionLane lane(1);
+  lane.Start();
+  EXPECT_CALL(*mock_hub_, GetBlockAccesser()).WillOnce(Return(&accesser));
+  EXPECT_CALL(*mock_hub_, GetCompletionLane()).WillOnce(Return(&lane));
+
+  // Hold the lane to prove that returning from the poller callback alone
+  // cannot wake the thread waiting for batch cleanup.
+  std::promise<void> release;
+  auto released = release.get_future();
+  ASSERT_TRUE(lane.Post(0, [&] { released.wait(); }));
+  std::promise<blockaccess::BatchDeleteObjectAsyncContextSPtr> pending;
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _))
+      .WillOnce(
+          [&](const auto&, auto ctx) { pending.set_value(std::move(ctx)); });
+  auto cleanup = std::async(std::launch::async, [&] {
+    return compactor_->CleanupUncommittedSlices(ctx_,
+                                                {test::MakeSlice(12, 0, 4096)});
+  });
+  auto op = pending.get_future().get();
+  op->status = Status::IoError("batch failed");
+  op->cb(op);
+  EXPECT_EQ(cleanup.wait_for(std::chrono::milliseconds(10)),
+            std::future_status::timeout);
+  release.set_value();
+  EXPECT_TRUE(cleanup.get().IsIoError());
+  lane.Stop();
+}
+
 // 13. Hole-only input never touches the accesser.
 TEST_F(CompactorTest, CleanupUncommittedSlices_HolesOnly_NoDelete) {
   blockaccess::MockBlockAccesser accesser;
   ON_CALL(*mock_hub_, GetBlockAccesser()).WillByDefault(Return(&accesser));
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
-  EXPECT_CALL(accesser, BatchDelete(_)).Times(0);
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _)).Times(0);
 
   std::vector<Slice> slices = {MakeZeroSlice(0, 4096)};
   EXPECT_TRUE(compactor_->CleanupUncommittedSlices(ctx_, slices).ok());
@@ -433,11 +504,13 @@ TEST_F(CompactorTest,
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
 
   std::list<std::string> deleted;
-  EXPECT_CALL(accesser, BatchDelete(_))
-      .WillOnce([&](const std::list<std::string>& keys) {
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _))
+      .WillOnce([&](const std::list<std::string>& keys,
+                    blockaccess::BatchDeleteObjectAsyncContextSPtr ctx) {
         EXPECT_EQ(upload_callbacks.load(), 3);
         deleted = keys;
-        return Status::IoError("simulated cleanup failure");
+        ctx->status = Status::IoError("simulated cleanup failure");
+        ctx->cb(ctx);
       });
 
   constexpr int32_t kSize = 10 * 1024 * 1024;
@@ -463,12 +536,14 @@ TEST_F(CompactorTest, CleanupUncommittedSlices_SplitsBatches_KeepsGoingOnFail) {
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
 
   int calls = 0;
-  EXPECT_CALL(accesser, BatchDelete(_))
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _))
       .Times(3)
-      .WillRepeatedly([&](const std::list<std::string>& keys) {
+      .WillRepeatedly([&](const std::list<std::string>& keys,
+                          blockaccess::BatchDeleteObjectAsyncContextSPtr ctx) {
         EXPECT_EQ(keys.size(), 1u);
-        return ++calls == 2 ? Status::IoError("simulated delete failure")
-                            : Status::OK();
+        ctx->status = ++calls == 2 ? Status::IoError("simulated delete failure")
+                                   : Status::OK();
+        ctx->cb(ctx);
       });
 
   // 10 MB slice with 4 MB blocks: 3 keys -> 3 single-key batches.
@@ -708,7 +783,7 @@ TEST_F(CompactorTest, ForceCompact_WritePoolBusy_SkipsDenseRead) {
   blockaccess::MockBlockAccesser accesser;
   ON_CALL(*mock_hub_, GetBlockAccesser()).WillByDefault(Return(&accesser));
   EXPECT_CALL(*mock_hub_, GetBlockAccesser()).Times(AnyNumber());
-  EXPECT_CALL(accesser, BatchDelete(_)).Times(0);
+  EXPECT_CALL(accesser, AsyncBatchDelete(_, _)).Times(0);
   EXPECT_CALL(*mock_block_store_, RangeAsync).Times(0);
   EXPECT_CALL(*mock_block_store_, PutAsync).Times(0);
 
@@ -880,6 +955,50 @@ TEST_F(CompactorTest, ForceCompact_CompactPoolBusy_SkipsWithNotFit) {
   EXPECT_TRUE(s.IsNotFit()) << s.ToString();
   EXPECT_TRUE(out.empty());
   EXPECT_EQ(write_buf_mgr_->GetUsedBytes(), 0);
+}
+
+TEST_F(CompactorTest, UnalignedFullBlockReleasesBuffersBeforeStreamingPut) {
+  constexpr int32_t kOffset = 4096;
+  constexpr int32_t kPageSize = 64 * 1024;
+  const int32_t block_size = mock_hub_->GetBlockSize();
+  WriteMemPool pool(block_size + kPageSize, kPageSize);
+  ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&pool));
+
+  class LocalMetadata : public test::MockMetaSystem {
+    bool TryNewSliceIdLocal(uint64_t* id) override {
+      *id = 73;
+      return true;
+    }
+  };
+  MetaWrapper meta(std::make_unique<LocalMetadata>());
+  ON_CALL(*mock_hub_, GetMetaSystem()).WillByDefault(Return(&meta));
+  EXPECT_CALL(*mock_block_store_, RangeAsync)
+      .WillOnce([&](ContextSPtr, RangeReq req, StatusCallback cb) {
+        EXPECT_EQ(pool.GetUsedBytes(), block_size + kPageSize);
+        EXPECT_EQ(compact_mem_pool_->OutstandingBytes(), block_size);
+        std::memset(req.dst.data(), 'c', req.length);
+        cb(Status::OK());
+      });
+  ::testing::InSequence order;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        EXPECT_EQ(req.data.Size(), block_size);
+        EXPECT_EQ(pool.GetUsedBytes(), block_size);
+        EXPECT_EQ(compact_mem_pool_->OutstandingBytes(), 0);
+        cb(Status::OK());
+      });
+  EXPECT_CALL(*mock_hub_, GetFlushExecutor()).Times(1);
+
+  std::vector<Slice> out;
+  ASSERT_TRUE(compactor_
+                  ->ForceCompact(ctx_, 100, 0,
+                                 {test::MakeSlice(1, kOffset, block_size)}, out)
+                  .ok());
+  ASSERT_EQ(out.size(), 1);
+  EXPECT_EQ(out[0].id, 73);
+  EXPECT_EQ(out[0].pos, kOffset);
+  EXPECT_EQ(out[0].len, block_size);
+  EXPECT_EQ(pool.GetUsedBytes(), 0);
 }
 
 // SliceWriter::Write copies into write-pool pages, so the compaction slot is

@@ -18,19 +18,30 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
+#include "client/vfs/common/blocking_lane.h"
 #include "client/vfs/data/slice/common.h"
 #include "client/vfs/data/slice/slice_writer.h"
+#include "client/vfs/data/writer/chunk_writer.h"
+#include "client/vfs/data/writer/file_writer.h"
+#include "common/options/client.h"
 #include "common/status.h"
 #include "common/trace/trace_manager.h"
 #include "common/writemempool/write_mem_pool.h"
 #include "test/unit/client/vfs/test_base.h"
 #include "test/unit/client/vfs/test_common.h"
+#include "test/unit/common/writemempool/write_mem_pool_test_peer.h"
+#include "utils/scoped_cleanup.h"
 
 namespace dingofs {
 namespace client {
@@ -71,6 +82,19 @@ static SliceDataContext MakeContext() {
                           kPageSize);
 }
 
+class SliceWriterTestPeer {
+ public:
+  static size_t BlockCount(const SliceWriter& writer) {
+    return writer.block_datas_.size();
+  }
+  static size_t FirstBlockPages(const SliceWriter& writer) {
+    return writer.block_datas_.at(0)->pages_.size();
+  }
+  static size_t Inflight(const SliceWriter& writer) {
+    return writer.flush_barrier_->Inflight();
+  }
+};
+
 class SliceWriterTest : public test::VFSTestBase {
  protected:
   void SetUp() override {
@@ -106,8 +130,7 @@ class SliceWriterTest : public test::VFSTestBase {
     WriteCredit credit;
     Status status = pool->Reserve(page_need, &credit);
     if (!status.ok()) return status;
-    writer->Write(ctx_, buf, size, chunk_offset, &credit);
-    return Status::OK();
+    return writer->Write(ctx_, buf, size, chunk_offset, &credit);
   }
 
   std::unique_ptr<TraceManager> trace_manager_;
@@ -171,6 +194,137 @@ TEST_F(SliceWriterTest, Write_OversizedAdmissionLeavesSliceUntouched) {
   EXPECT_EQ(sw->Len(), kPageSize);
 }
 
+TEST_F(SliceWriterTest, PhysicalShortLeavesExistingBlockFlushable) {
+  WriteMemPool pool(3 * kPageSize, kPageSize);
+  ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&pool));
+  SliceDataContext context(kFsId, kIno, 0, kChunkSize, 2 * kPageSize,
+                           kPageSize);
+  auto writer = std::make_shared<SliceWriter>(context, mock_hub_, 0);
+  auto prefix = MakeBuf(kPageSize, 'p');
+  ASSERT_TRUE(Write(writer, prefix.data(), prefix.size(), 0).ok());
+  char* stolen = WriteMemPoolTestPeer::RemovePhysicalPage(&pool);
+  auto tail = MakeBuf(2 * kPageSize, 't');
+  EXPECT_TRUE(
+      Write(writer, tail.data(), tail.size(), prefix.size()).IsInternal());
+  EXPECT_EQ(writer->Len(), prefix.size());
+  EXPECT_EQ(SliceWriterTestPeer::BlockCount(*writer), 1);
+  EXPECT_EQ(SliceWriterTestPeer::FirstBlockPages(*writer), 1);
+  EXPECT_EQ(SliceWriterTestPeer::Inflight(*writer), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), 1);
+  EXPECT_EQ(pool.GetUsedBytes(), kPageSize);
+
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        std::vector<char> data(req.data.Size());
+        req.data.CopyTo(data.data(), data.size());
+        EXPECT_EQ(data, prefix);
+        cb(Status::OK());
+      });
+  std::promise<Status> flushed;
+  writer->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  EXPECT_TRUE(flushed.get_future().get().ok());
+  WriteMemPoolTestPeer::ReturnPhysicalPage(&pool, stolen);
+  EXPECT_EQ(pool.GetUsedBytes(), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), pool.BufferCount());
+}
+
+TEST_F(SliceWriterTest, CrossBlockPhysicalShortLeavesExistingBlockFlushable) {
+  WriteMemPool pool(3 * kPageSize, kPageSize);
+  ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&pool));
+  SliceDataContext context(kFsId, kIno, 0, kChunkSize, kPageSize, kPageSize);
+  auto writer = std::make_shared<SliceWriter>(context, mock_hub_, 0);
+  const std::string prefix(kPageSize - 1, 'p');
+  ASSERT_TRUE(Write(writer, prefix.data(), prefix.size(), 0).ok());
+  char* stolen[] = {WriteMemPoolTestPeer::RemovePhysicalPage(&pool),
+                    WriteMemPoolTestPeer::RemovePhysicalPage(&pool)};
+
+  // 'x' fits the last byte of block 0, 'y' needs a new page in block 1.
+  EXPECT_TRUE(Write(writer, "xy", 2, prefix.size()).IsInternal());
+  EXPECT_EQ(writer->Len(), prefix.size());
+  EXPECT_EQ(SliceWriterTestPeer::BlockCount(*writer), 1);
+  EXPECT_EQ(SliceWriterTestPeer::FirstBlockPages(*writer), 1);
+  EXPECT_EQ(SliceWriterTestPeer::Inflight(*writer), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), 0);
+  EXPECT_EQ(pool.GetUsedBytes(), kPageSize);
+
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        std::string data(req.data.Size(), ' ');
+        req.data.CopyTo(data.data(), data.size());
+        EXPECT_EQ(data, prefix);
+        cb(Status::OK());
+      });
+  std::promise<Status> flushed;
+  writer->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  EXPECT_TRUE(flushed.get_future().get().ok());
+  for (auto* page : stolen)
+    WriteMemPoolTestPeer::ReturnPhysicalPage(&pool, page);
+  EXPECT_EQ(pool.GetUsedBytes(), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), pool.BufferCount());
+}
+
+TEST_F(SliceWriterTest, CrossBlockAppendAllocatesBothMissingPagesTogether) {
+  WriteMemPool pool(3 * kPageSize, kPageSize);
+  ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&pool));
+  SliceDataContext context(kFsId, kIno, 0, kChunkSize, 2 * kPageSize,
+                           kPageSize);
+  auto writer = std::make_shared<SliceWriter>(context, mock_hub_, 0);
+  auto input = MakeBuf(3 * kPageSize);
+  ASSERT_TRUE(Write(writer, input.data(), kPageSize, 0).ok());
+
+  WriteCredit credit;
+  ASSERT_TRUE(pool.Reserve(2, &credit).ok());
+  EXPECT_CALL(*mock_hub_, GetWriteMemPool())
+      .WillOnce(Return(&pool))
+      .WillOnce([&] {
+        // Both pages must already be materialized when block 1 is constructed.
+        EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), 0);
+        return &pool;
+      });
+  ASSERT_TRUE(writer
+                  ->Write(ctx_, input.data() + kPageSize, 2 * kPageSize,
+                          kPageSize, &credit)
+                  .ok());
+  EXPECT_TRUE(credit.Empty());
+  EXPECT_EQ(writer->Len(), input.size());
+  EXPECT_EQ(SliceWriterTestPeer::BlockCount(*writer), 2);
+  EXPECT_EQ(SliceWriterTestPeer::FirstBlockPages(*writer), 2);
+  writer.reset();
+  EXPECT_EQ(pool.GetUsedBytes(), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), pool.BufferCount());
+}
+
+TEST_F(SliceWriterTest, SmallAppendsWithEmptyPhysicalPoolPreservePayload) {
+  constexpr int32_t kStep = 4096;
+  constexpr int32_t kPage = 16 * kStep;
+  WriteMemPool pool(2 * kPage, kPage);
+  ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&pool));
+  SliceDataContext context(kFsId, kIno, 0, kChunkSize, 2 * kPage, kPage);
+  auto writer = std::make_shared<SliceWriter>(context, mock_hub_, 0);
+  std::vector<char> input(kPage);
+  for (size_t i = 0; i < input.size(); ++i)
+    input[i] = static_cast<char>(i % 251);
+  ASSERT_TRUE(Write(writer, input.data(), kStep, 0).ok());
+  char* stolen = WriteMemPoolTestPeer::RemovePhysicalPage(&pool);
+  for (int32_t offset = kStep; offset < kPage; offset += kStep) {
+    ASSERT_TRUE(Write(writer, input.data() + offset, kStep, offset).ok());
+    EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), 0);
+  }
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        std::vector<char> bytes(req.data.Size());
+        req.data.CopyTo(bytes.data(), bytes.size());
+        EXPECT_EQ(bytes, input);
+        cb(Status::OK());
+      });
+  std::promise<Status> flushed;
+  writer->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  EXPECT_TRUE(flushed.get_future().get().ok());
+  WriteMemPoolTestPeer::ReturnPhysicalPage(&pool, stolen);
+  EXPECT_EQ(pool.GetUsedBytes(), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), pool.BufferCount());
+}
+
 // 3. Write data, mock NewSliceId returns id=42, mock PutAsync succeeds.
 //    Verify callback called with OK, IsFlushCompleted()==true,
 //    GetCommitSlice().id==42.
@@ -194,6 +348,94 @@ TEST_F(SliceWriterTest, FlushAsync_BasicSuccess) {
 
   EXPECT_TRUE(sw_->IsFlushCompleted());
   EXPECT_EQ(sw_->GetCommitSlice().id, 42u);
+}
+
+TEST_F(SliceWriterTest, FullIoQueueFallsBackWithoutBreakingFileWriter) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_inline_submit = true;
+  FLAGS_vfs_inline_completion = true;
+  BlockingLane lane(1, 1);
+  lane.Start();
+  ON_CALL(*mock_hub_, GetBlockingLane()).WillByDefault(Return(&lane));
+  auto* writer = new FileWriter(mock_hub_, kIno);
+  writer->AcquireRef();
+  SCOPED_CLEANUP({ writer->ReleaseRef(); });
+  uint64_t written = 0;
+  ASSERT_TRUE(writer->Write(ctx_, "x", 1, 0, &written).ok());
+
+  std::promise<void> entered, resume;
+  auto gate = resume.get_future();
+  ASSERT_TRUE(lane.PostIoProducer([&] {
+    entered.set_value();
+    gate.wait();
+  }));
+  entered.get_future().wait();
+  EXPECT_TRUE(lane.PostIoProducer([] {}));
+  EXPECT_CALL(*mock_hub_, GetFlushExecutor()).Times(1);
+  const auto caller = std::this_thread::get_id();
+  EXPECT_CALL(*mock_meta_system_, NewSliceId)
+      .WillOnce([&](ContextSPtr, Ino, uint64_t* id) {
+        EXPECT_NE(std::this_thread::get_id(), caller);
+        EXPECT_FALSE(lane.IsOnBlockingLane());
+        *id = 42;
+        return Status::OK();
+      });
+  EXPECT_CALL(*mock_meta_system_, WriteSlice).Times(1);
+  std::atomic<int> calls{0};
+  std::promise<Status> done;
+  auto result = done.get_future();
+  writer->AsyncFlush(
+      [&](Status s) {
+        if (++calls == 1) done.set_value(std::move(s));
+      },
+      ExecHint::kInlineSubmit);
+  EXPECT_EQ(result.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  flush_executor_->Stop();
+  // A second writer hits the same full queue after the fallback has stopped.
+  EXPECT_CALL(*mock_hub_, GetFlushExecutor()).Times(1);
+  EXPECT_TRUE(Write(sw_, "y", 1, 0).ok());
+  int aborts = 0;
+  sw_->FlushAsync(
+      [&](Status status) {
+        EXPECT_TRUE(status.IsAbort());
+        ++aborts;
+      },
+      ExecHint::kInlineSubmit);
+  resume.set_value();
+  lane.Stop();
+  EXPECT_EQ(aborts, 1);
+  EXPECT_TRUE(sw_->IsFlushCompleted());
+  EXPECT_EQ(calls.load(), 1);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)),
+            std::future_status::ready);
+  EXPECT_TRUE(result.get().ok());
+  EXPECT_TRUE(writer->GetStatus().ok());
+  EXPECT_TRUE(writer->TryFastCleanCheck());
+}
+
+TEST_F(SliceWriterTest, DrainedIoQueueAbortsInlineFlushExactlyOnce) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_inline_submit = true;
+  FLAGS_vfs_inline_completion = true;
+  BlockingLane lane(1, 1);
+  lane.Start();
+  lane.DrainIoProducers();
+  ON_CALL(*mock_hub_, GetBlockingLane()).WillByDefault(Return(&lane));
+  EXPECT_CALL(*mock_hub_, GetFlushExecutor()).Times(0);
+  EXPECT_CALL(*mock_meta_system_, NewSliceId).Times(0);
+  EXPECT_CALL(*mock_block_store_, PutAsync).Times(0);
+  ASSERT_TRUE(Write(sw_, "x", 1, 0).ok());
+  int calls = 0;
+  sw_->FlushAsync(
+      [&](Status s) {
+        EXPECT_TRUE(s.IsAbort());
+        ++calls;
+      },
+      ExecHint::kInlineSubmit);
+  lane.Stop();
+  EXPECT_EQ(calls, 1);
+  EXPECT_TRUE(sw_->IsFlushCompleted());
 }
 
 TEST_F(SliceWriterTest, FlushAsync_PutPayloadPreservesCrossBlockByteOrder) {
@@ -480,8 +722,7 @@ class SliceWriterSliceRelativeTest : public test::VFSTestBase {
     WriteCredit credit;
     Status status = pool->Reserve(page_need, &credit);
     if (!status.ok()) return status;
-    writer->Write(ctx_, buf, size, chunk_offset, &credit);
-    return Status::OK();
+    return writer->Write(ctx_, buf, size, chunk_offset, &credit);
   }
 
   std::unique_ptr<TraceManager> trace_manager_;
@@ -813,6 +1054,8 @@ namespace vfs {
 
 class SliceWriterStreamingTest : public test::VFSTestBase {
  protected:
+  using VFSTestBase::VFSTestBase;
+
   void SetUp() override {
     trace_manager_ = std::make_unique<TraceManager>();
     ON_CALL(*mock_hub_, GetTraceManager())
@@ -859,13 +1102,235 @@ class SliceWriterStreamingTest : public test::VFSTestBase {
     WriteCredit credit;
     Status status = pool->Reserve(page_need, &credit);
     if (!status.ok()) return status;
-    writer->Write(ctx_, buf, size, chunk_offset, &credit);
-    return Status::OK();
+    return writer->Write(ctx_, buf, size, chunk_offset, &credit);
   }
 
   std::unique_ptr<TraceManager> trace_manager_;
   std::unique_ptr<SliceDataContext> context_;
 };
+
+TEST_F(SliceWriterStreamingTest,
+       SlowNewSliceIdFloodDoesNotStarveBlockingLanePostCommitOrAbortReads) {
+  using namespace std::chrono_literals;
+  gflags::FlagSaver flags;
+  FLAGS_vfs_inline_submit = true;
+  BlockingLane lane(3, 8);
+  lane.Start();
+  ON_CALL(*mock_hub_, GetBlockingLane()).WillByDefault(Return(&lane));
+  EXPECT_CALL(*mock_hub_, GetWriteBackgroundExecutor()).Times(0);
+
+  std::promise<void> both_entered, resume, post_commit, read;
+  std::promise<Status> flushed;
+  auto gate = resume.get_future().share();
+  std::atomic<int> calls{0};
+  EXPECT_CALL(*mock_meta_system_, NewSliceId(_, _, _))
+      .Times(2)
+      .WillRepeatedly([&](ContextSPtr, Ino, uint64_t* id) {
+        EXPECT_TRUE(lane.IsOnBlockingLane());
+        int call = ++calls;
+        if (call == 2) both_entered.set_value();
+        EXPECT_EQ(gate.wait_for(15s), std::future_status::ready);
+        *id = call;
+        return Status::OK();
+      });
+
+  auto prefetch = MakeStreamingWriter();
+  auto foreground = MakeStreamingWriter();
+  std::vector<std::future<void>> flood;
+  for (int i = 0; i < 4; ++i) {
+    flood.push_back(std::async(std::launch::async, [&] {
+      for (int j = 0; j < 25; ++j) MakeStreamingWriter();
+    }));
+  }
+  for (auto& batch : flood) batch.get();
+  EXPECT_TRUE(Write(foreground, "x", 1, 0).ok());
+  EXPECT_GT(write_buf_mgr_->GetUsedBytes(), 0);
+  foreground->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); },
+                         ExecHint::kInlineSubmit);
+  EXPECT_EQ(both_entered.get_future().wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(lane.PostPostCommit([&] { post_commit.set_value(); }));
+  EXPECT_TRUE(lane.PostIoProducer([&] { read.set_value(); }));
+  EXPECT_EQ(post_commit.get_future().wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(read.get_future().wait_for(5s), std::future_status::ready);
+
+  resume.set_value();
+  lane.Stop();
+  EXPECT_TRUE(flushed.get_future().get().ok());
+  EXPECT_NE(prefetch->SliceId(), 0u);
+  EXPECT_NE(foreground->SliceId(), 0u);
+  EXPECT_EQ(write_buf_mgr_->GetUsedBytes(), 0);
+}
+
+TEST_F(SliceWriterStreamingTest, TwoThreadLaneSkipsSpeculativeTaskSetup) {
+  BlockingLane lane(2, 8);
+  lane.Start();
+  ON_CALL(*mock_hub_, GetBlockingLane()).WillByDefault(Return(&lane));
+  EXPECT_CALL(*mock_hub_, GetTraceManager()).Times(0);
+  EXPECT_CALL(*mock_meta_system_, NewSliceId).Times(0);
+  auto writer = MakeStreamingWriter();
+  lane.Stop();
+  EXPECT_EQ(writer->SliceId(), 0u);
+}
+
+TEST_F(SliceWriterStreamingTest, QueuedPrefetchSkipsAlreadyPublishedId) {
+  std::promise<void> resume;
+  auto gate = resume.get_future().share();
+  ASSERT_TRUE(write_background_executor_->Execute([gate] { gate.wait(); }));
+  EXPECT_CALL(*mock_meta_system_, NewSliceId)
+      .WillOnce(DoAll(SetArgPointee<2>(42u), Return(Status::OK())));
+  auto writer = MakeStreamingWriter();
+  std::promise<Status> flushed;
+  writer->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  EXPECT_TRUE(flushed.get_future().get().ok());
+  resume.set_value();
+  WaitWriteBackgroundExecutorIdle();
+  EXPECT_EQ(writer->SliceId(), 42u);
+}
+
+class SliceWriterLocalCacheTest : public SliceWriterStreamingTest {
+ protected:
+  class Metadata : public test::MockMetaSystem {
+   public:
+    MOCK_METHOD(bool, TryNewSliceIdLocal, (uint64_t*), (override));
+  };
+  SliceWriterLocalCacheTest()
+      : SliceWriterStreamingTest(std::make_unique<Metadata>()) {}
+
+  Status WriteFullBlock(ChunkWriter& writer) {
+    auto data = MakeBuf(kBlockSize);
+    WriteCredit credit;
+    DINGOFS_RETURN_NOT_OK(
+        write_buf_mgr_->Reserve(kBlockSize / kPageSize, &credit));
+    return writer.Write(ctx_, data.data(), data.size(), 0, &credit);
+  }
+
+  Status Flush(ChunkWriter& writer) {
+    std::promise<Status> flushed;
+    writer.FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+    return flushed.get_future().get();
+  }
+};
+
+TEST_F(SliceWriterLocalCacheTest,
+       FirstFullBlockConsumesOneLocalIdAndStreamsOnce) {
+  EXPECT_CALL(*static_cast<Metadata*>(mock_meta_system_), TryNewSliceIdLocal)
+      .WillOnce(DoAll(SetArgPointee<0>(73u), Return(true)));
+  EXPECT_CALL(*mock_meta_system_, NewSliceId).Times(0);
+  int uploads = 0;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        EXPECT_EQ(HandleKey(req.handle), BlockKey(73, 0, kBlockSize));
+        ++uploads;
+        cb(Status::OK());
+      });
+  ChunkWriter writer(mock_hub_, kIno, 0);
+  ASSERT_TRUE(WriteFullBlock(writer).ok());
+  EXPECT_EQ(uploads, 1);
+  EXPECT_TRUE(Flush(writer).ok());
+}
+
+TEST_F(SliceWriterLocalCacheTest,
+       FirstFullBlockLocalMissPrefetchesAndReusesId) {
+  EXPECT_CALL(*static_cast<Metadata*>(mock_meta_system_), TryNewSliceIdLocal)
+      .Times(2)
+      .WillRepeatedly(Return(false));
+  std::promise<void> finish_prefetch;
+  auto gate = finish_prefetch.get_future();
+  EXPECT_CALL(*mock_meta_system_, NewSliceId)
+      .WillOnce([&](ContextSPtr, Ino, uint64_t* id) {
+        gate.wait();
+        *id = 74;
+        return Status::OK();
+      });
+  int uploads = 0;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        EXPECT_EQ(HandleKey(req.handle), BlockKey(74, 0, kBlockSize));
+        ++uploads;
+        cb(Status::OK());
+      });
+  ChunkWriter writer(mock_hub_, kIno, 0);
+  EXPECT_TRUE(WriteFullBlock(writer).ok());
+  finish_prefetch.set_value();
+  WaitWriteBackgroundExecutorIdle();
+  EXPECT_EQ(uploads, 0);
+  EXPECT_TRUE(Flush(writer).ok());
+  EXPECT_EQ(uploads, 1);
+}
+
+TEST_F(SliceWriterLocalCacheTest,
+       FirstFullBlockLocalMissThenRefillStreamsBeforeFlush) {
+  EXPECT_CALL(*static_cast<Metadata*>(mock_meta_system_), TryNewSliceIdLocal)
+      .WillOnce(Return(false))
+      .WillOnce(DoAll(SetArgPointee<0>(75u), Return(true)));
+  EXPECT_CALL(*mock_meta_system_, NewSliceId).Times(0);
+  int uploads = 0;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        EXPECT_EQ(HandleKey(req.handle), BlockKey(75, 0, kBlockSize));
+        ++uploads;
+        cb(Status::OK());
+      });
+  ChunkWriter writer(mock_hub_, kIno, 0);
+  ASSERT_TRUE(WriteFullBlock(writer).ok());
+  EXPECT_EQ(uploads, 1);
+  EXPECT_TRUE(Flush(writer).ok());
+  EXPECT_EQ(uploads, 1);
+}
+
+TEST_F(SliceWriterLocalCacheTest,
+       ThrottledPrefetchResumesStreamingViaLocalIdCache) {
+  BlockingLane lane(3, 8);
+  lane.Start();
+  ON_CALL(*mock_hub_, GetBlockingLane()).WillByDefault(Return(&lane));
+  ASSERT_TRUE(mock_hub_->TryAcquirePrepareSliceIdSlot(1));
+  auto release =
+      MakeScopedCleanup([&] { mock_hub_->ReleasePrepareSliceIdSlot(); });
+  EXPECT_CALL(*mock_meta_system_, NewSliceId).Times(0);
+  EXPECT_CALL(*static_cast<Metadata*>(mock_meta_system_), TryNewSliceIdLocal)
+      .WillOnce(Return(false))
+      .WillOnce(DoAll(SetArgPointee<0>(73u), Return(true)));
+  auto writer = MakeStreamingWriter();
+  EXPECT_EQ(writer->SliceId(), 0u);
+
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([](ContextSPtr, PutReq req, StatusCallback cb) {
+        EXPECT_EQ(HandleKey(req.handle), BlockKey(73, 0, kBlockSize));
+        cb(Status::OK());
+      });
+  auto block = MakeBuf(kBlockSize);
+  ASSERT_TRUE(Write(writer, block.data(), kBlockSize, 0).ok());
+  WaitCBExecutorIdle();
+  EXPECT_EQ(writer->SliceId(), 73u);
+}
+
+TEST_F(SliceWriterStreamingTest,
+       FallbackNewSliceIdFailureUsesConcurrentPrefetchWinner) {
+  std::promise<void> entered, resume;
+  EXPECT_CALL(*mock_meta_system_, NewSliceId)
+      .WillOnce([&](ContextSPtr, Ino, uint64_t*) {
+        entered.set_value();
+        resume.get_future().wait();
+        return Status::IoError("fallback failed");
+      })
+      .WillOnce(DoAll(SetArgPointee<2>(42u), Return(Status::OK())));
+
+  auto writer = std::make_shared<SliceWriter>(*context_, mock_hub_, 0);
+  ASSERT_TRUE(Write(writer, "x", 1, 0).ok());
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([](ContextSPtr, PutReq req, StatusCallback cb) {
+        EXPECT_EQ(HandleKey(req.handle).id, 42u);
+        cb(Status::OK());
+      });
+  std::promise<Status> flushed;
+  writer->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  entered.get_future().wait();
+  writer->StartPrepareSliceId();
+  WaitWriteBackgroundExecutorIdle();
+  EXPECT_EQ(writer->SliceId(), 42u);
+  resume.set_value();
+  EXPECT_TRUE(flushed.get_future().get().ok());
+}
 
 // UT-1: Write 10MB (2.5 blocks). Write path uploads block[0,1] via streaming.
 //       FlushAsync uploads the remaining block[2] (partial).
@@ -1361,11 +1826,8 @@ TEST_F(SliceWriterStreamingTest, UT12_WaitingAllLateErrorPropagates) {
   EXPECT_EQ(flush_calls.load(), 1);
 }
 
-// Fast-fail may finish and destroy SliceWriter while another streaming upload
-// is still in flight. The late callback owns only FlushBarrier + BlockData; it
-// must remain safe even after FlushExecutor has stopped during shutdown.
 TEST_F(SliceWriterStreamingTest,
-       UT13_FastFailLateCallbackSurvivesWriterAndFlushExecutorShutdown) {
+       UT13_AbortedFlushDrainsAfterWriterAndFlushExecutorShutdown) {
   EXPECT_CALL(*mock_meta_system_, NewSliceId(_, _, _))
       .WillOnce(DoAll(SetArgPointee<2>(42u), Return(Status::OK())));
 
@@ -1399,13 +1861,9 @@ TEST_F(SliceWriterStreamingTest,
   failed(Status::IoError("streaming failure"));
   WaitCBExecutorIdle();
 
-  test::AsyncWaiter flush_waiter;
-  flush_waiter.Expect(1);
-  sw->FlushAsync([&](Status s) {
-    EXPECT_FALSE(s.ok());
-    flush_waiter.Done();
-  });
-  flush_waiter.Wait();
+  std::promise<Status> completion;
+  auto result = completion.get_future();
+  sw->FlushAsync([&](Status s) { completion.set_value(std::move(s)); });
 
   // Stop() joins the flush threads, so the DoFlush task -- the only async
   // holder of a SliceWriter reference -- is destroyed before the expiry check.
@@ -1416,12 +1874,15 @@ TEST_F(SliceWriterStreamingTest,
   sw.reset();
   EXPECT_TRUE(weak_writer.expired());
 
-  // A callback arriving after an earlier Fail only cleans up its barrier entry;
-  // it has no dependency on SliceWriter or FlushExecutor.
+  WaitCBExecutorIdle();
+  EXPECT_EQ(std::future_status::timeout,
+            result.wait_for(std::chrono::seconds(0)));
   StatusCallback late = take_callback(1);
   ASSERT_TRUE(static_cast<bool>(late));
   late(Status::OK());
-  WaitCBExecutorIdle();
+  ASSERT_EQ(std::future_status::ready,
+            result.wait_for(std::chrono::seconds(5)));
+  EXPECT_TRUE(result.get().IsIoError());
 }
 
 // A sealed barrier must not retain SliceWriter while the storage callback is
@@ -1466,6 +1927,129 @@ TEST_F(SliceWriterStreamingTest,
   ASSERT_TRUE(static_cast<bool>(held_callback));
   held_callback(Status::OK());
   callback_waiter.Wait(std::chrono::seconds(5));
+}
+
+TEST_F(SliceWriterStreamingTest,
+       UT15_DelayedPrepareSliceIdAfterFallbackAndWriterDestructionIsSafe) {
+  std::promise<void> entered, resume;
+  EXPECT_CALL(*mock_meta_system_, NewSliceId(_, _, _))
+      .WillOnce(Invoke([&](ContextSPtr, Ino, uint64_t* id) {
+        entered.set_value();
+        resume.get_future().wait();
+        *id = 77;
+        return Status::OK();
+      }))
+      .WillOnce(DoAll(SetArgPointee<2>(42u), Return(Status::OK())));
+
+  auto sw = MakeStreamingWriter();
+  std::weak_ptr<SliceWriter> weak_writer = sw;
+  SCOPED_CLEANUP({
+    resume.set_value();
+    WaitWriteBackgroundExecutorIdle();
+  });
+  ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+
+  std::promise<Status> completed;
+  sw->FlushAsync([&](Status s) { completed.set_value(std::move(s)); });
+  ASSERT_TRUE(flush_executor_->Stop());
+  WaitCBExecutorIdle();
+  auto result = completed.get_future();
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)),
+            std::future_status::ready);
+  EXPECT_TRUE(result.get().ok());
+  EXPECT_EQ(sw->GetCommitSlice().id, 42u);
+  sw.reset();
+  EXPECT_TRUE(weak_writer.expired());
+}
+
+TEST_F(SliceWriterStreamingTest,
+       UT16_MakeFlushCompletionPreservesDeliveryDomainAndWeakExpiry) {
+  using Domain = blockaccess::CallbackDomain;
+  gflags::FlagSaver flags;
+  FLAGS_vfs_inline_submit = true;
+  const auto caller = std::this_thread::get_id();
+  std::promise<std::thread::id> cb_worker;
+  cb_executor_->Execute(
+      [&] { cb_worker.set_value(std::this_thread::get_id()); });
+  const auto cb_thread = cb_worker.get_future().get();
+  ASSERT_NE(caller, cb_thread);
+
+  for (const auto& [inline_completion, domain] :
+       {std::make_pair(false, Domain::kNormalWorker),
+        std::make_pair(true, Domain::kNormalWorker),
+        std::make_pair(false, Domain::kPollerSensitive)}) {
+    SCOPED_TRACE(testing::Message() << "inline=" << inline_completion
+                                    << " domain=" << static_cast<int>(domain));
+    FLAGS_vfs_inline_completion = inline_completion;
+    ON_CALL(*mock_block_store_, GetCallbackDomain())
+        .WillByDefault(Return(domain));
+    auto sw = MakeStreamingWriter();
+    WaitWriteBackgroundExecutorIdle();
+
+    // An empty flush isolates the final delivery hop from upload dispatch.
+    std::promise<std::thread::id> delivered;
+    sw->FlushAsync(
+        [&](Status s) {
+          EXPECT_TRUE(s.ok());
+          EXPECT_TRUE(sw->IsFlushCompleted());
+          delivered.set_value(std::this_thread::get_id());
+        },
+        ExecHint::kInlineSubmit);
+    WaitCBExecutorIdle();
+    auto result = delivered.get_future();
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(0)),
+              std::future_status::ready);
+    EXPECT_EQ(result.get(),
+              inline_completion || domain == Domain::kPollerSensitive
+                  ? caller
+                  : cb_thread);
+  }
+}
+
+TEST_F(SliceWriterStreamingTest, InlineLateUploadDeliversAfterWriterExpiry) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_inline_submit = true;
+  FLAGS_vfs_inline_completion = true;
+
+  for (bool abort_flush : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "abort_flush=" << abort_flush);
+    StatusCallback late;
+    EXPECT_CALL(*mock_block_store_, PutAsync(_, _, _))
+        .Times(abort_flush ? 2 : 1)
+        .WillRepeatedly(Invoke([&](ContextSPtr, PutReq req, StatusCallback cb) {
+          if (abort_flush && HandleIndex(req.handle) == 0) {
+            cb(Status::IoError("streaming failure"));
+          } else {
+            late = std::move(cb);
+          }
+        }));
+    auto sw = MakeStreamingWriter();
+    WaitWriteBackgroundExecutorIdle();
+    auto buf = MakeBuf(abort_flush ? 2 * kBlockSize : kPageSize);
+    ASSERT_TRUE(Write(sw, buf.data(), buf.size(), 0).ok());
+    const auto caller = std::this_thread::get_id();
+    std::promise<Status> completed;
+    auto result = completed.get_future();
+    sw->FlushAsync(
+        [&](Status s) {
+          EXPECT_EQ(std::this_thread::get_id(), caller);
+          completed.set_value(std::move(s));
+        },
+        ExecHint::kInlineSubmit);
+
+    std::weak_ptr<SliceWriter> weak_writer = sw;
+    sw.reset();
+    EXPECT_TRUE(weak_writer.expired());
+    EXPECT_EQ(result.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+    ASSERT_TRUE(late);
+    late(Status::OK());
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    Status status = result.get();
+    EXPECT_TRUE(abort_flush ? status.IsIoError() : status.ok());
+  }
 }
 
 }  // namespace vfs

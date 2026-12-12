@@ -31,6 +31,7 @@
 #include "common/trace/trace_manager.h"
 #include "test/unit/client/vfs/test_base.h"
 #include "test/unit/client/vfs/test_common.h"
+#include "test/unit/common/writemempool/write_mem_pool_test_peer.h"
 
 namespace dingofs {
 namespace client {
@@ -85,8 +86,7 @@ class FlushTasksTest : public test::VFSTestBase {
     WriteCredit credit;
     Status status = pool->Reserve(page_need, &credit);
     if (!status.ok()) return status;
-    writer->Write(ctx_, buf, size, chunk_offset, &credit);
-    return Status::OK();
+    return writer->Write(ctx_, buf, size, chunk_offset, &credit);
   }
 
   std::unique_ptr<TraceManager> trace_manager_;
@@ -150,6 +150,8 @@ TEST_F(FlushTasksTest, ChunkFlushTask_AllSlices_Success) {
   waiter.Wait();
 
   EXPECT_EQ(callback_count.load(), 1);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(write_buf_mgr_.get()),
+            write_buf_mgr_->BufferCount());
 }
 
 // 6. ChunkFlushTask: one slice fails (NewSliceId error), error propagated.

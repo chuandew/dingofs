@@ -27,6 +27,12 @@ namespace {
 
 bool ValidatePositiveUint64(const char*, uint64_t value) { return value > 0; }
 
+bool ValidateCleanupExecutorThreads(const char* flag_name, int32_t value) {
+  if (value > 0) return true;
+  LOG(ERROR) << flag_name << " must be positive.";
+  return false;
+}
+
 }  // namespace
 
 DEFINE_int32(vfs_bthread_worker_num, 0, "bthread worker num");
@@ -82,6 +88,12 @@ DEFINE_validator(vfs_meta_dentry_cache_ttl_s, brpc::PassValidate);
 DEFINE_int32(vfs_flush_thread, 4, "number of background flush threads");
 DEFINE_validator(vfs_flush_thread, brpc::PassValidate);
 
+DEFINE_bool(vfs_inline_submit, false,
+            "submit foreground flush/read inline on caller thread without "
+            "FlushExecutor/ReadExecutor hop");
+DEFINE_bool(vfs_inline_completion, false,
+            "collapse upload/read/commit completion hops onto a single "
+            "CompletionLane handoff or inline on normal worker");
 DEFINE_bool(vfs_read_waiter_v2, true,
             "enable C++17 non-blocking ReadMemPool async backpressure and "
             "immutable read slots");
@@ -147,8 +159,7 @@ DEFINE_int32(vfs_read_cleanup_executor_thread, 2,
              "number of read cleanup executor threads");
 DEFINE_validator(vfs_read_cleanup_executor_thread, brpc::PassValidate);
 
-// write_background runs only low-frequency writer-side housekeeping (slice_id
-// pre-allocation + periodic flush trigger), so a small pool suffices.
+// Periodic scans and pressure rounds submit flush work asynchronously.
 DEFINE_int32(vfs_write_background_executor_thread, 2,
              "number of write background executor threads");
 DEFINE_validator(vfs_write_background_executor_thread, brpc::PassValidate);
@@ -157,22 +168,10 @@ DEFINE_int32(vfs_periodic_flush_interval_ms, 5000,
              "periodic flush interval in milliseconds");
 DEFINE_validator(vfs_periodic_flush_interval_ms, brpc::PassValidate);
 
-// vfs_cleanup runs the possibly-blocking holder cleanup for background
-// writer flushes (pressure rounds and periodic maintenance): ReleaseWriter
-// may synchronously Close a FileWriter and wait on flush/CB/storage
-// dependencies. It must never run that on callback or scan threads, and it
-// is not shared with read-cleanup / write-background / write-pressure.
+// Last-holder close can wait on flush and callback workers.
 DEFINE_int32(vfs_cleanup_executor_thread, 4,
              "number of vfs cleanup executor threads; must be positive");
-DEFINE_validator(vfs_cleanup_executor_thread,
-                 [](const char* /*flag_name*/, int32_t value) -> bool {
-                   if (value <= 0) {
-                     LOG(ERROR)
-                         << "vfs_cleanup_executor_thread must be positive.";
-                     return false;
-                   }
-                   return true;
-                 });
+DEFINE_validator(vfs_cleanup_executor_thread, ValidateCleanupExecutorThreads);
 
 DEFINE_int32(vfs_periodic_trim_mem_ms, 3000,
              "periodic trim mem in milliseconds");

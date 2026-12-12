@@ -17,15 +17,16 @@
 #include <array>
 #include <utility>
 
+#include "client/vfs/common/cleanup_executor.h"
 #include "client/vfs/data/writer/file_writer.h"
 #include "client/vfs/data/writer_table.h"
 #include "common/sync_point.h"
-#include "utils/executor/executor.h"
 
 namespace dingofs {
 namespace client {
 namespace vfs {
-WriterTableTask::WriterTableTask(WriterTable* table, Executor* cleanup_executor)
+WriterTableTask::WriterTableTask(WriterTable* table,
+                                 CleanupExecutor* cleanup_executor)
     : table_(CHECK_NOTNULL(table)),
       cleanup_executor_(CHECK_NOTNULL(cleanup_executor)) {}
 
@@ -76,7 +77,7 @@ void WriterTableTask::StartFlush(Member member) {
 }
 
 void WriterTableTask::QueueCleanup(Member member) {
-  CHECK(cleanup_executor_->Execute([self = shared_from_this(), member] {
+  CHECK(cleanup_executor_->PostIoTask([self = shared_from_this(), member] {
     self->Cleanup(member);
   })) << "cleanup executor rejected maintenance holder";
 }
@@ -86,7 +87,7 @@ void WriterTableTask::Cleanup(Member member) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (member.owns_record) flushing_.erase(member.writer);
   }
-  table_->ReleaseWriter(
+  table_->ReleaseWriterInline(
       member.writer);  // May synchronously Close; no task lock.
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -112,9 +113,9 @@ void WriterTableTask::OnStop() {
   in_flight_ = 1;
   lock.unlock();
 
-  CHECK(cleanup_executor_->Execute([self = shared_from_this(),
-                                    tail = std::move(tail)] {
-    for (auto* writer : tail) self->table_->ReleaseWriter(writer);
+  CHECK(cleanup_executor_->PostIoTask([self = shared_from_this(),
+                                       tail = std::move(tail)] {
+    for (auto* writer : tail) self->table_->ReleaseWriterInline(writer);
     std::lock_guard<std::mutex> lock(self->mutex_);
     --self->in_flight_;
     self->drained_.notify_all();

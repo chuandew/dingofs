@@ -52,7 +52,7 @@ class FlushBarrier {
 
   // Atomically registers the final upload batch and prevents future upload
   // registration. Returns true when the caller must submit the final batch;
-  // false means the flush completed immediately or failed before submission.
+  // false means there are no final uploads to submit.
   // Completion callbacks are always invoked outside mutex_.
   bool RegisterFinalUploads(const std::vector<BlockInfo>& remaining,
                             StatusCallback callback);
@@ -63,7 +63,7 @@ class FlushBarrier {
   void FinishUpload(uint32_t index, const Status& status);
 
   // Fails orchestration before final upload registration (for example slice-id
-  // allocation). Late upload callbacks only erase their entries afterward.
+  // allocation). The last accepted upload delivers the error.
   void AbortFlush(Status status, StatusCallback callback);
 
   size_t Inflight() const;

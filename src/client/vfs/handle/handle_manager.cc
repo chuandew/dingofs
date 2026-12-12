@@ -32,6 +32,7 @@
 #include "client/vfs/hub/vfs_hub.h"
 #include "client/vfs/vfs_fh.h"
 #include "common/const.h"
+#include "common/options/client.h"
 #include "common/sync_point.h"
 #include "fmt/format.h"
 
@@ -161,8 +162,11 @@ Status HandleManager::Stop() {
     shard.Drain(resources_to_release, stop_refs);
   }
 
-  // Detached holders pin every writer until the final flush has completed.
-  // Never release an earlier shard's resources before flushing all writers.
+  // Close readers before the final flush can invalidate their readahead.
+  // Keep every detached writer pinned until FlushAll completes.
+  for (auto& resources : resources_to_release) {
+    ReleaseHandleResources({std::exchange(resources.reader, nullptr), nullptr});
+  }
   Status flush_status = vfs_hub_->GetWriterTable()->FlushAll();
   for (auto& resources : resources_to_release) {
     ReleaseHandleResources(resources);
@@ -242,13 +246,30 @@ Status HandleManager::FlushByIno(Ino ino) {
   if (writer == nullptr) {
     return Status::OK();  // no writer for this ino → nothing to flush
   }
-  Status s = writer->Flush();
+  Status s = writer->TryFastCleanCheck() ? Status::OK() : writer->Flush();
+  if (s.ok()) s = writer->GetStatus();
   vfs_hub_->GetWriterTable()->ReleaseWriter(writer);
   if (!s.ok()) {
     LOG(WARNING) << fmt::format("FlushByIno failed, ino: {}, status: {}", ino,
                                 s.ToString());
   }
   return s;
+}
+
+void HandleManager::FlushByInoAsync(Ino ino, StatusCallback cb,
+                                    const std::function<void()>& before_async) {
+  auto* writer = vfs_hub_->GetWriterTable()->PeekWriter(ino);
+  if (!writer) return cb(Status::OK());
+  auto finish = [hub = vfs_hub_, writer, cb = std::move(cb)](Status s) {
+    if (s.ok()) s = writer->GetStatus();
+    hub->GetWriterTable()->ReleaseWriter(writer);
+    cb(std::move(s));
+  };
+  if (writer->TryFastCleanCheck()) return finish(Status::OK());
+  if (before_async) before_async();
+  writer->AsyncFlush(std::move(finish), FLAGS_vfs_inline_submit
+                                            ? ExecHint::kInlineSubmit
+                                            : ExecHint::kBackground);
 }
 
 void HandleManager::Summary(Json::Value& value) {
@@ -352,6 +373,7 @@ Handle* HandleManagerShard::Remove(uint64_t fh) {
   auto it = handles_.find(fh);
   if (it == handles_.end()) return nullptr;
   auto* handle = it->second;
+  handle->released.store(true, std::memory_order_release);
   handles_.erase(it);
   return handle;
 }

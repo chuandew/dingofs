@@ -17,6 +17,7 @@
 #include "client/vfs/hub/vfs_hub.h"
 
 #include <fmt/format.h>
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -28,6 +29,8 @@
 #include "client/vfs/blockstore/block_store_impl.h"
 #include "client/vfs/blockstore/direct_block_store.h"
 #include "client/vfs/blockstore/fake_block_store.h"
+#include "client/vfs/common/blocking_lane.h"
+#include "client/vfs/common/cleanup_executor.h"
 #include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/compaction/compactor_impl.h"
@@ -65,14 +68,21 @@ static const std::string kReadExecutorName = "vfs_read";
 static const std::string kReadCleanupExecutorName = "vfs_read_cleanup";
 static const std::string kWriteBackgroundExecutorName = "vfs_write_bg";
 static const std::string kCBExecutorName = "vfs_callback";
-static const std::string kWritePressureExecutorName = "vfs_write_pressure";
-static const std::string kCleanupExecutorName = "vfs_cleanup";
+
+Status VFSHubImpl::ResolveCleanupExecutorThreads(int* out_threads) {
+  if (FLAGS_vfs_cleanup_executor_thread <= 0) {
+    return Status::InvalidParam("vfs_cleanup_executor_thread must be positive");
+  }
+  *out_threads = FLAGS_vfs_cleanup_executor_thread;
+  return Status::OK();
+}
+
 static MetaSystemUPtr BuildMetaSystem(const VFSConfig& vfs_conf,
                                       const ClientId& client_id,
                                       TraceManager& trace_manager,
                                       Compactor& compactor) {
   if (vfs_conf.metasystem_type == MetaSystemType::MEMORY) {
-    return std::make_unique<memory::MemoryMetaSystem>();
+    return std::make_unique<memory::MemoryMetaSystem>(vfs_conf.fs_name);
 
   } else if (vfs_conf.metasystem_type == MetaSystemType::LOCAL) {
     return std::make_unique<local::LocalMetaSystem>(
@@ -129,11 +139,13 @@ VFSHubImpl::~VFSHubImpl() {
     writer_table_.reset();
   }
 
+  completion_lane_.reset();
+  blocking_lane_.reset();
+  cleanup_executor_.reset();
+
   if (read_executor_ != nullptr) {
     read_executor_.reset();
   }
-
-  completion_lane_.reset();
 
   if (read_cleanup_executor_ != nullptr) {
     read_cleanup_executor_.reset();
@@ -145,14 +157,6 @@ VFSHubImpl::~VFSHubImpl() {
 
   if (flush_executor_ != nullptr) {
     flush_executor_.reset();
-  }
-
-  if (write_pressure_executor_ != nullptr) {
-    write_pressure_executor_.reset();
-  }
-
-  if (cleanup_executor_ != nullptr) {
-    cleanup_executor_.reset();
   }
 
   if (warmup_manager_ != nullptr) {
@@ -218,6 +222,9 @@ Status VFSHubImpl::Start(bool skip_mount) {
     DINGOFS_RETURN_NOT_OK(
         ValidateDirectBlockStore(blockaccess_options_.throttle_options));
   }
+
+  int cleanup_threads = 0;
+  DINGOFS_RETURN_NOT_OK(ResolveCleanupExecutorThreads(&cleanup_threads));
 
   // Arm teardown before creating any component: if Start() fails half-way, the
   // destructor's Stop() must still quiesce whatever came up.
@@ -329,14 +336,22 @@ Status VFSHubImpl::Start(bool skip_mount) {
       return Status::InvalidParam("unsupported store type");
     }
 
-    // 2) Throttle options are backend-agnostic.
-    blockaccess::FillThrottleOptionsFromGFlags(
-        &blockaccess_options_.throttle_options);
-
     block_accesser_ = blockaccess::NewPrefixBlockAccesser(fs_info_.name,
                                                           blockaccess_options_);
     DINGOFS_RETURN_NOT_OK(block_accesser_->Init());
   }
+
+  int completion_shards = FLAGS_vfs_completion_lane_shards;
+  if (completion_shards == 0) {
+    completion_shards = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+  }
+  completion_lane_ = std::make_unique<CompletionLane>(completion_shards);
+  blocking_lane_ =
+      std::make_unique<BlockingLane>(FLAGS_vfs_blocking_lane_threads);
+  completion_lane_->Start();
+  blocking_lane_->Start();
+  cleanup_executor_ = std::make_unique<CleanupExecutor>(cleanup_threads);
+  cleanup_executor_->Start();
 
   // writer table — must start before handle_manager since NewHandle calls
   // GetWriterTable()->AcquireWriter for writable opens.
@@ -355,16 +370,6 @@ Status VFSHubImpl::Start(bool skip_mount) {
     handle_manager_ = std::make_unique<HandleManager>(this);
     CHECK(handle_manager_ != nullptr) << "handle manager is nullptr.";
     DINGOFS_RETURN_NOT_OK(handle_manager_->Start());
-  }
-
-  {
-    int completion_shards = FLAGS_vfs_completion_lane_shards;
-    if (completion_shards == 0) {
-      completion_shards =
-          std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
-    }
-    completion_lane_ = std::make_unique<CompletionLane>(completion_shards);
-    completion_lane_->Start();
   }
 
   // block store
@@ -424,30 +429,10 @@ Status VFSHubImpl::Start(bool skip_mount) {
     }
   }
 
-  {
-    write_pressure_executor_ =
-        std::make_unique<ExecutorImpl>(kWritePressureExecutorName, 1);
-    if (!write_pressure_executor_->Start()) {
-      return Status::Internal("write pressure executor start fail");
-    }
-  }
-
-  {
-    if (FLAGS_vfs_cleanup_executor_thread <= 0) {
-      return Status::InvalidParam(
-          "vfs_cleanup_executor_thread must be positive");
-    }
-    cleanup_executor_ = std::make_unique<ExecutorImpl>(
-        kCleanupExecutorName, FLAGS_vfs_cleanup_executor_thread);
-    if (!cleanup_executor_->Start()) {
-      return Status::Internal("cleanup executor start fail");
-    }
-  }
-
   write_buffer_manager_ = std::make_unique<WriteMemPool>(
       write_buffer_total_bytes, FLAGS_vfs_write_buffer_page_size);
   write_pressure_controller_ = std::make_unique<WritePressureController>(
-      writer_table_.get(), write_pressure_executor_.get());
+      writer_table_.get(), write_background_executor_.get());
   write_buffer_manager_->SetPressureObserver(write_pressure_controller_.get());
 
   // read mempool (the read-path buffer accountant; replaces ReadBufferManager)
@@ -484,9 +469,8 @@ Status VFSHubImpl::Start(bool skip_mount) {
         compact_mem_pool_.get(), "vfs_compact");
   }
 
-  // Register the pools with the rdma transport. The fake block store has no
-  // cache runtime to register with.
-  if (!FLAGS_vfs_use_fake_block_store) {
+  // Only the cache-backed store registers these pools with the RDMA transport.
+  if (!FLAGS_vfs_use_fake_block_store && !FLAGS_vfs_direct_block_store) {
     DINGOFS_RETURN_NOT_OK(blockcache::RegisterMemoryForRDMA(
         read_mem_pool_->BaseAddr(), read_mem_pool_->TotalSize()));
     DINGOFS_RETURN_NOT_OK(blockcache::RegisterMemoryForRDMA(
@@ -559,165 +543,92 @@ Status VFSHubImpl::Start(bool skip_mount) {
   return Status::OK();
 }
 
-// NOTE: the stop sequence is important, please do not change it lightly.
+void VFSHubImpl::OnQuiescing() {
+  if (read_mem_pool_) read_mem_pool_->DrainAsyncWaiters();
+  if (write_buffer_manager_) write_buffer_manager_->Close();
+}
+
 Status VFSHubImpl::Stop(bool skip_unmount) {
-  // Teardown-once gate. The first caller runs the full quiescence; later
-  // callers (the destructor after a normal Stop, or a second handover Stop)
-  // no-op. Gated on stopped_ rather than started_ so a half-started hub (e.g.
-  // Start failed after components came up because the brpc dummy server could
-  // not bind) still tears its live components down instead of leaking them into
-  // a destructor that would hang (~BatchProcessor destroying an in-use
-  // condition variable). NOTE: assumes Stop() calls are sequential (they are on
-  // the teardown path); concurrent Stop() would need a wait-for-completion
-  // guard, not exchange.
-  if (stopped_.exchange(true)) {
-    return Status::OK();
-  }
+  // Start arms this gate before creating components, including on partial
+  // start.
+  if (stopped_.exchange(true, std::memory_order_acq_rel)) return Status::OK();
 
   LOG(INFO) << fmt::format("[vfs.hub] stopping vfs hub, skip_unmount({}).",
                            skip_unmount);
-
-  if (uid_gid_mapper_ != nullptr) {
-    uid_gid_mapper_->StopWatching();
-  }
-
-  // Close page admission first so blocked foreground writers wake and no new
-  // leases can enter teardown. Existing page owners may still release.
-  if (write_buffer_manager_ != nullptr) {
-    write_buffer_manager_->Close();
-    write_buffer_manager_->SetPressureObserver(nullptr);
-  }
-
-  if (compactor_ != nullptr) {
-    compactor_->Stop();
-  }
-
-  // Drain the unified periodic maintenance (both streams and every cleanup
-  // it published) before the pressure round. CleanupExecutor, flush/CB/
-  // storage dependencies all stay alive throughout this drain.
-  if (maintenance_manager_ != nullptr) {
-    maintenance_manager_->StopAndDrain();
-  }
-
-  // Drain the event-driven flush round before HandleManager performs the final
-  // synchronous writer flush. This prevents overlapping pressure and shutdown
-  // flush ownership. Completion includes every member holder release on the
-  // cleanup executor.
-  if (write_pressure_controller_ != nullptr) {
-    write_pressure_controller_->StopAndDrain();
-  }
-  if (write_pressure_executor_ != nullptr) {
-    write_pressure_executor_->Stop();
-  }
-
-  // Both cleanup producers (periodic maintenance and pressure rounds) have
-  // drained; join the cleanup executor before HandleManager's final
-  // synchronous flush, which no longer publishes cleanup tasks.
-  if (cleanup_executor_ != nullptr) {
-    cleanup_executor_->Stop();
-  }
-
-  Status handle_stop_status;
-  if (handle_manager_ != nullptr) {
-    handle_stop_status = handle_manager_->Stop();
-  }
-
-  // A handover must never publish state after dirty data failed to flush. The
-  // old process is already quiesced at this point, so treat this as an
-  // unrecoverable handover failure rather than letting ClientSession dump
-  // state.
-  if (skip_unmount && !handle_stop_status.ok()) {
-    LOG(FATAL) << fmt::format("Handover writer flush failed: {}",
-                              handle_stop_status.ToString());
-  }
-
-  // HandleManager::Stop has already flushed all writers before releasing its
-  // detached resources. Stop new writer acquires before tearing down
-  // executors/meta/block-store.
-  if (writer_table_ != nullptr) {
-    writer_table_->Stop();
-  }
-
-  if (read_executor_ != nullptr) {
-    read_executor_->Stop();
-  }
-
-  // Writer-side background tasks may call meta_system/block_store or enqueue
-  // flush work, so drain them while those dependencies are still alive.
-  if (write_background_executor_ != nullptr) {
-    write_background_executor_->Stop();
-  }
-
-  // DoFlush is the last writer-side producer of BlockStore uploads. Drain it
-  // before shutting BlockStore down. Upload completion no longer schedules
-  // work back to FlushExecutor, so this dependency is one-way.
-  if (flush_executor_ != nullptr) {
-    flush_executor_->Stop();
-  }
-
-  if (warmup_manager_ != nullptr) {
-    // ClientSession has already rejected new public operations and drained all
-    // existing operations before VFSHub::Stop, so no Open trigger can race
-    // with this detach.
-    if (meta_wrapper_ != nullptr) {
-      meta_wrapper_->SetWarmupManager(nullptr);
-    }
-    CHECK(warmup_manager_->Stop().ok());
-  }
-
-  if (prefetch_manager_ != nullptr) {
-    prefetch_manager_->Stop();
-  }
-
-  // Drain MetaSystem tasks before shutting down BlockStore. Unlink cleanup
-  // tasks run on the metadata executor and submit asynchronous cache deletes.
-  if (meta_wrapper_ != nullptr) {
-    meta_wrapper_->Stop(skip_unmount);
-  }
-
-  // Block cache read/prefetch completions run in cache-owned bthreads and may
-  // schedule read cleanup work. Keep read_cleanup_executor_ alive until
-  // block_store_->Shutdown() has joined those bthreads.
-  if (block_store_ != nullptr) {
-    block_store_->Shutdown();
-  }
-
-  if (block_accesser_ != nullptr) {
-    block_accesser_->Stop();
-  }
-
-  if (completion_lane_ != nullptr) {
-    completion_lane_->Stop();
-  }
-
-  // BlockStore::Shutdown has invoked every accepted upload callback. Drain
-  // CBExecutor while the callback executor is still alive.
-  if (cb_executor_ != nullptr) {
-    cb_executor_->Stop();
-  }
-
-  // read_cleanup_executor_ is the consumer of read completions (it erases
-  // finished read requests); stop it only after block_store_ has joined every
-  // read bthread, otherwise a straggler completion submits to a dead executor.
-  if (read_cleanup_executor_ != nullptr) {
-    read_cleanup_executor_->Stop();
-  }
-
-  if (logclean_manager_ != nullptr) {
-    logclean_manager_->Stop();
-  }
+  StopIngressAndMaintenance();
+  Status stop_status = DrainWritersAndIoProducers(skip_unmount);
+  StopStorageAndEventLanes();
+  StopPostCommitAndMeta(skip_unmount);
 
   LOG(INFO) << fmt::format("[vfs.hub] stopped vfs hub, skip_unmount({}).",
                            skip_unmount);
-
-  // Mark not-serving only after every component is stopped. GetFsInfo() /
-  // GetBlockAccesserOptions() CHECK(started_), and a draining background task
-  // (e.g. an in-flight compaction the compactor is joining) may still call them
-  // while the components are being torn down. Clearing started_ at the top of
-  // Stop() would CHECK-fail (SIGABRT) such a late caller mid-teardown.
+  // Draining tasks may still need started_-gated accessors.
   started_.store(false, std::memory_order_relaxed);
+  return stop_status;
+}
 
-  return handle_stop_status;
+void VFSHubImpl::StopIngressAndMaintenance() {
+  if (uid_gid_mapper_) uid_gid_mapper_->StopWatching();
+  if (write_buffer_manager_) {
+    write_buffer_manager_->Close();
+    write_buffer_manager_->SetPressureObserver(nullptr);
+  }
+  if (read_mem_pool_) read_mem_pool_->DrainAsyncWaiters();
+  // Metadata background tasks can submit compactions.
+  if (meta_wrapper_) meta_wrapper_->StopBackgroundTasks();
+  if (compactor_) compactor_->Stop();
+
+  // Only the lifecycle thread can wait here: both drains need write and
+  // cleanup workers to finish releasing their writer holders.
+  if (maintenance_manager_) maintenance_manager_->StopAndDrain();
+  if (write_pressure_controller_) write_pressure_controller_->StopAndDrain();
+}
+
+Status VFSHubImpl::DrainWritersAndIoProducers(bool skip_unmount) {
+  if (cleanup_executor_) cleanup_executor_->BeginShutdownCapture();
+  Status handle_stop_status;
+  if (handle_manager_) handle_stop_status = handle_manager_->Stop();
+  if (skip_unmount && !handle_stop_status.ok()) {
+    LOG(FATAL) << "Handover writer flush failed: "
+               << handle_stop_status.ToString();
+  }
+
+  // Last-holder close can wait on flush, storage and callback workers.
+  if (writer_table_) writer_table_->Stop();
+  Status close_status;
+  if (cleanup_executor_)
+    close_status = cleanup_executor_->DrainAndStopIoPhase();
+  if (skip_unmount && !close_status.ok()) {
+    LOG(FATAL) << "Handover writer close failed: " << close_status.ToString();
+  }
+  if (blocking_lane_) blocking_lane_->DrainIoProducers();
+  if (read_executor_) read_executor_->Stop();
+  if (write_background_executor_) write_background_executor_->Stop();
+  if (flush_executor_) flush_executor_->Stop();
+  if (warmup_manager_) {
+    if (meta_wrapper_) meta_wrapper_->SetWarmupManager(nullptr);
+    CHECK(warmup_manager_->Stop().ok());
+  }
+  if (prefetch_manager_) prefetch_manager_->Stop();
+  return handle_stop_status.ok() ? close_status : handle_stop_status;
+}
+
+void VFSHubImpl::StopStorageAndEventLanes() {
+  // Storage shutdown delivers the last completions to the event lanes.
+  OnQuiescing();
+  if (block_store_) block_store_->Shutdown();
+  if (block_accesser_) block_accesser_->Stop();
+  if (completion_lane_) completion_lane_->Stop();
+  if (cb_executor_) cb_executor_->Stop();
+}
+
+void VFSHubImpl::StopPostCommitAndMeta(bool skip_unmount) {
+  // Post-commit work still needs metadata after storage completions drain.
+  if (blocking_lane_) blocking_lane_->Stop();
+  if (cleanup_executor_) cleanup_executor_->Stop();
+  if (read_cleanup_executor_) read_cleanup_executor_->Stop();
+  if (meta_wrapper_) meta_wrapper_->Stop(skip_unmount);
+  if (logclean_manager_) logclean_manager_->Stop();
 }
 
 }  // namespace vfs

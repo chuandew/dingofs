@@ -23,6 +23,7 @@
 #include <cstring>
 #include <memory>
 
+#include "client/vfs/common/cleanup_executor.h"
 #include "client/vfs/components/file_suffix_watcher.h"
 #include "client/vfs/data/reader/reader_registry.h"
 #include "client/vfs/data/writer_table.h"
@@ -61,7 +62,8 @@ using ::testing::Return;
 //   class MyTest : public VFSTestBase { ... };
 class VFSTestBase : public ::testing::Test {
  public:
-  VFSTestBase() {
+  explicit VFSTestBase(
+      std::unique_ptr<MockMetaSystem> ms = std::make_unique<MockMetaSystem>()) {
     // --- 1. MockVFSHub ---
     auto hub_uptr = std::make_unique<MockVFSHub>();
     mock_hub_ = hub_uptr.get();
@@ -75,7 +77,6 @@ class VFSTestBase : public ::testing::Test {
     file_suffix_watcher_ = std::make_unique<FileSuffixWatcher>("");
 
     // --- 3. MockMetaSystem + MetaWrapper ---
-    auto ms = std::make_unique<MockMetaSystem>();
     mock_meta_system_ = ms.get();
     meta_wrapper_ = std::make_unique<MetaWrapper>(std::move(ms));
 
@@ -103,13 +104,13 @@ class VFSTestBase : public ::testing::Test {
     write_background_executor_ =
         std::make_unique<ExecutorImpl>("test_write_bg", 1);
     cb_executor_ = std::make_unique<ExecutorImpl>("test_cb", 1);
-    cleanup_executor_ = std::make_unique<ExecutorImpl>("test_cleanup", 1);
+    cleanup_executor_ = std::make_unique<CleanupExecutor>(1);
     CHECK(read_executor_->Start());
     CHECK(flush_executor_->Start());
     CHECK(read_cleanup_executor_->Start());
     CHECK(write_background_executor_->Start());
     CHECK(cb_executor_->Start());
-    CHECK(cleanup_executor_->Start());
+    cleanup_executor_->Start();
 
     // --- 7. MockVFSHub defaults (ON_CALL + AnyNumber pattern) ---
     ON_CALL(*mock_hub_, GetMetaSystem())
@@ -169,6 +170,7 @@ class VFSTestBase : public ::testing::Test {
     EXPECT_CALL(*mock_hub_, GetCompactMemPool()).Times(AnyNumber());
     EXPECT_CALL(*mock_hub_, GetWriteMemPool()).Times(AnyNumber());
     EXPECT_CALL(*mock_hub_, GetCBExecutor()).Times(AnyNumber());
+    EXPECT_CALL(*mock_hub_, GetBlockingLane()).Times(AnyNumber());
     EXPECT_CALL(*mock_hub_, GetCleanupExecutor()).Times(AnyNumber());
     EXPECT_CALL(*mock_hub_, GetFlushExecutor()).Times(AnyNumber());
     EXPECT_CALL(*mock_hub_, GetReadCleanupExecutor()).Times(AnyNumber());
@@ -225,6 +227,12 @@ class VFSTestBase : public ::testing::Test {
     ON_CALL(*mock_meta_system_, Flush).WillByDefault(Return(Status::OK()));
     ON_CALL(*mock_meta_system_, RollbackFile)
         .WillByDefault(Return(Status::OK()));
+    ON_CALL(*mock_meta_system_, TryAsyncClose)
+        .WillByDefault(
+            [this](ContextSPtr ctx, Ino ino, uint64_t fh, bool* accepted) {
+              *accepted = true;
+              return mock_meta_system_->Close(ctx, ino, fh);
+            });
     ON_CALL(*mock_meta_system_, Close).WillByDefault(Return(Status::OK()));
     ON_CALL(*mock_meta_system_, Open).WillByDefault(Return(Status::OK()));
     EXPECT_CALL(*mock_meta_system_, NewSliceId).Times(AnyNumber());
@@ -246,6 +254,7 @@ class VFSTestBase : public ::testing::Test {
   ~VFSTestBase() override {
     handle_manager_->Stop();
     writer_table_->Stop();
+    cleanup_executor_->DrainAndStopIoPhase();
     write_background_executor_->Stop();
     flush_executor_->Stop();
     read_executor_->Stop();
@@ -279,7 +288,7 @@ class VFSTestBase : public ::testing::Test {
   std::unique_ptr<ExecutorImpl> read_cleanup_executor_;
   std::unique_ptr<ExecutorImpl> write_background_executor_;
   std::unique_ptr<ExecutorImpl> cb_executor_;
-  std::unique_ptr<ExecutorImpl> cleanup_executor_;
+  std::unique_ptr<CleanupExecutor> cleanup_executor_;
 
   ContextSPtr ctx_;
 };

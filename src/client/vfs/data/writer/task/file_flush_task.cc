@@ -16,6 +16,7 @@
 
 #include "client/vfs/data/writer/task/file_flush_task.h"
 
+#include <butil/compiler_specific.h>
 #include <fmt/format.h>
 #include <glog/logging.h>
 
@@ -30,70 +31,46 @@ namespace client {
 namespace vfs {
 
 void FileFlushTask::ChunkFlushed(int64_t chunk_index, Status status) {
-  if (!status.ok()) {
+  if (BAIDU_UNLIKELY(!status.ok())) {
     LOG(WARNING) << fmt::format(
         "{} ChunkFlushed Failed to flush chunk_index: {}, status: {}", UUID(),
         chunk_index, status.ToString());
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (status_.ok()) {
-        status_ = status;
-      }
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (status_.ok()) status_ = std::move(status);
   }
 
-  if (flusing_chunk_.fetch_sub(1) == 1) {
-    Status tmp;
-    StatusCallback cb;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      cb_.swap(cb);
-      tmp = status_;
-    }
+  Arrive();
+}
 
-    cb(tmp);
-
-    VLOG(4) << fmt::format("End status: {}", tmp.ToString());
+void FileFlushTask::Arrive() {
+  if (flusing_chunk_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    // Completion may release the last owner of this task.
+    auto cb = std::move(cb_);
+    cb(status_);
   }
 }
 
-void FileFlushTask::RunAsync(StatusCallback cb) {
+void FileFlushTask::RunAsync(StatusCallback cb, ExecHint hint) {
   VLOG(4) << fmt::format("{} Start file_flush_task: {}", UUID(), ToString());
 
-  std::unordered_map<int64_t, ChunkWriter*> to_flush;
+  cb_ = std::move(cb);
+  status_ = Status::OK();
+  // The extra arrival keeps inline completions from finishing during
+  // submission.
+  flusing_chunk_.store(chunk_writers_.size() + 1, std::memory_order_release);
 
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    to_flush.swap(chunk_writers_);
-  }
-
-  if (to_flush.empty()) {
-    VLOG(1) << fmt::format("{} End directly because no chunks to flush",
-                           UUID());
-    cb(Status::OK());
-    return;
-  }
-
-  flusing_chunk_.store(to_flush.size(), std::memory_order_relaxed);
-  DCHECK_GT(flusing_chunk_.load(), 0);
-
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    cb_.swap(cb);
-    status_ = Status::OK();
-  }
-
-  for (const auto& iter : to_flush) {
-    int64_t chunk_index = iter.first;
+  for (const auto& [chunk_index, chunk_writer] : chunk_writers_) {
     VLOG(4) << fmt::format("{} Flushing chunk_index: {}", UUID(), chunk_index);
 
-    ChunkWriter* chunk_writer = iter.second;
     CHECK_NOTNULL(chunk_writer);
 
-    chunk_writer->FlushAsync([this, chunk_writer, chunk_index](Status status) {
-      ChunkFlushed(chunk_index, std::move(status));
-    });
+    chunk_writer->FlushAsync(
+        [this, chunk_index = chunk_index](Status status) {
+          ChunkFlushed(chunk_index, std::move(status));
+        },
+        hint);
   }
+  Arrive();
 }
 
 }  // namespace vfs

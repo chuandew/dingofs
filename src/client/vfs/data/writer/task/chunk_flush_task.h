@@ -43,7 +43,7 @@ class ChunkFlushTask {
 
   ~ChunkFlushTask() = default;
 
-  void RunAsync(StatusCallback cb);
+  void RunAsync(StatusCallback cb, ExecHint hint = ExecHint::kBackground);
 
   void GetCommitSlices(std::vector<Slice>& slices) const {
     for (const auto& [seq, slice_data] : flush_slices_) {
@@ -64,7 +64,8 @@ class ChunkFlushTask {
   }
 
  private:
-  void SliceFlushed(uint64_t slice_seq, Status s);
+  void Arrive();
+  void SliceFlushed(uint64_t slice_seq, const SliceWriter* slice, Status s);
 
   const uint64_t ino_{0};
   const int64_t chunk_index_{0};

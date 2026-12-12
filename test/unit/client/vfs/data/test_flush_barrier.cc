@@ -90,16 +90,20 @@ TEST(FlushBarrierTest,
   int calls = 0;
   Status result;
   barrier.TrackStreamingUpload(Block(0));
+  barrier.TrackStreamingUpload(Block(2));
   barrier.FinishUpload(0, Status::IoError("streaming"));
 
   EXPECT_FALSE(barrier.RegisterFinalUploads(
       {Block(1)}, CaptureCompletion(&calls, &result)));
+  EXPECT_EQ(0, calls);
+  EXPECT_EQ(1u, barrier.Inflight());
+  barrier.FinishUpload(2, Status::OK());
   EXPECT_EQ(calls, 1);
   EXPECT_FALSE(result.ok());
   EXPECT_EQ(barrier.Inflight(), 0);
 }
 
-TEST(FlushBarrierTest, AbortDeliversOnceAndLateUploadOnlyCleansUp) {
+TEST(FlushBarrierTest, AbortWaitsForStreamingUpload) {
   FlushBarrier barrier("ut-barrier");
   int calls = 0;
   Status result;
@@ -107,10 +111,10 @@ TEST(FlushBarrierTest, AbortDeliversOnceAndLateUploadOnlyCleansUp) {
 
   barrier.AbortFlush(Status::Internal("orchestration"),
                      CaptureCompletion(&calls, &result));
-  EXPECT_EQ(calls, 1);
-  EXPECT_FALSE(result.ok());
+  EXPECT_EQ(calls, 0);
 
   barrier.FinishUpload(0, Status::OK());
+  EXPECT_TRUE(result.IsInternal());
   EXPECT_EQ(calls, 1);
   EXPECT_EQ(barrier.Inflight(), 0);
 }

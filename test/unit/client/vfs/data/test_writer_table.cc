@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "absl/hash/hash.h"
+#include "client/vfs/common/cleanup_executor.h"
 #include "client/vfs/data/write_pressure_controller.h"
 #include "client/vfs/data/writer/file_writer.h"
 #include "client/vfs/data/writer_table.h"
@@ -59,6 +60,66 @@ class WriterTableTest : public VFSTestBase {
 
   std::unique_ptr<WriterTable> table_;
 };
+
+TEST_F(WriterTableTest, LastHolderTransfersCloseAndErrorToCleanupExecutor) {
+  CleanupExecutor cleanup(1);
+  cleanup.Start();
+  EXPECT_CALL(*mock_hub_, GetCleanupExecutor()).WillOnce(Return(&cleanup));
+  auto* writer = table_->AcquireWriter(42);
+  ASSERT_NE(nullptr, writer);
+  cleanup.BeginShutdownCapture();
+  writer->SetStatusIfBroken(Status::IoError("writer flush failed"));
+  table_->ReleaseWriter(writer);
+  EXPECT_EQ(0u, table_->Size());
+  EXPECT_TRUE(cleanup.DrainAndStopIoPhase().IsIoError());
+}
+
+TEST_F(WriterTableTest,
+       SingleThreadCleanupExecutorHandlesFlushAndCloseWithoutDeadlock) {
+  CleanupExecutor cleanup(1);
+  cleanup.Start();
+  ON_CALL(*mock_hub_, GetCleanupExecutor()).WillByDefault(Return(&cleanup));
+  auto restore = MakeScopedCleanup([&] {
+    ON_CALL(*mock_hub_, GetCleanupExecutor())
+        .WillByDefault(Return(cleanup_executor_.get()));
+  });
+  auto* writer = table_->AcquireWriter(43);
+  ASSERT_NE(nullptr, writer);
+  uint64_t written;
+  ASSERT_TRUE(writer->Write(ctx_, "x", 1, 0, &written).ok());
+
+  std::promise<Status> flushed;
+  table_->FlushDirtyAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  EXPECT_TRUE(flushed.get_future().get().ok());
+  table_->ReleaseWriter(writer);
+  EXPECT_TRUE(cleanup.DrainAndStopIoPhase().ok());
+  cleanup.Stop();
+  EXPECT_EQ(table_->Size(), 0u);
+}
+
+TEST_F(WriterTableTest,
+       FlushDirtyAsyncBrokenLastHolderPostIoTaskDoesNotPolluteDrainError) {
+  auto* writer = table_->AcquireWriter(44);
+  ASSERT_NE(writer, nullptr);
+  uint64_t written;
+  ASSERT_TRUE(writer->Write(ctx_, "x", 1, 0, &written).ok());
+
+  std::promise<StatusCallback> upload;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq, StatusCallback cb) {
+        upload.set_value(std::move(cb));
+      });
+  std::promise<Status> flushed;
+  table_->FlushDirtyAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  auto complete = upload.get_future().get();
+  table_->ReleaseWriter(writer);
+  EXPECT_EQ(table_->Size(), 1u);
+  complete(Status::IoError("upload failed"));
+
+  EXPECT_TRUE(flushed.get_future().get().IsIoError());
+  EXPECT_EQ(table_->Size(), 0u);
+  EXPECT_TRUE(cleanup_executor_->DrainAndStopIoPhase().ok());
+}
 
 // AcquireWriter on the same ino must return the same FileWriter (sharing).
 TEST_F(WriterTableTest, AcquireDedupSameIno) {
@@ -199,6 +260,7 @@ TEST_F(WriterTableTest, FlushAll_ErrorDoesNotSkipRemainingWriters) {
   EXPECT_EQ(write_slice_calls, 2)
       << "FlushAll must not stop after the first writer failure";
 
+  table_->Stop();
   table_->ReleaseWriter(w1);
   table_->ReleaseWriter(w2);
 }
@@ -210,10 +272,6 @@ TEST_F(WriterTableTest, PressureFlushReturnsPagesAndUnblocksFifoWriter) {
 
   ExecutorImpl pressure_executor("test_write_pressure", 1);
   ASSERT_TRUE(pressure_executor.Start());
-  ExecutorImpl cleanup_executor("test_cleanup_pressure", 1);
-  ASSERT_TRUE(cleanup_executor.Start());
-  ON_CALL(*mock_hub_, GetCleanupExecutor())
-      .WillByDefault(Return(&cleanup_executor));
   WritePressureController controller(table_.get(), &pressure_executor);
   tiny_pool.SetPressureObserver(&controller);
 
@@ -248,7 +306,7 @@ TEST_F(WriterTableTest, PressureFlushReturnsPagesAndUnblocksFifoWriter) {
   tiny_pool.SetPressureObserver(nullptr);
   controller.StopAndDrain();
   ASSERT_TRUE(pressure_executor.Stop());
-  ASSERT_TRUE(cleanup_executor.Stop());
+  table_->Stop();
   table_->ReleaseWriter(first);
   table_->ReleaseWriter(second);
   EXPECT_EQ(tiny_pool.GetUsedBytes(), 0);
@@ -267,10 +325,6 @@ TEST_F(WriterTableTest, PressureFlushSeesPartialChunkBeforeNextAdmission) {
 
   ExecutorImpl pressure_executor("test_write_pressure_cross_chunk", 1);
   ASSERT_TRUE(pressure_executor.Start());
-  ExecutorImpl cleanup_executor("test_cleanup_cross_chunk", 1);
-  ASSERT_TRUE(cleanup_executor.Start());
-  ON_CALL(*mock_hub_, GetCleanupExecutor())
-      .WillByDefault(Return(&cleanup_executor));
   WritePressureController controller(table_.get(), &pressure_executor);
   tiny_pool.SetPressureObserver(&controller);
 
@@ -305,7 +359,7 @@ TEST_F(WriterTableTest, PressureFlushSeesPartialChunkBeforeNextAdmission) {
   tiny_pool.SetPressureObserver(nullptr);
   controller.StopAndDrain();
   EXPECT_TRUE(pressure_executor.Stop());
-  EXPECT_TRUE(cleanup_executor.Stop());
+  table_->Stop();
   table_->ReleaseWriter(writer);
 }
 
@@ -349,7 +403,8 @@ TEST_F(WriterTableTest, FlushAllPinsWriterAgainstLastConcurrentRelease) {
   }
   cv.notify_all();
 
-  ASSERT_TRUE(flush_all.get().ok());
+  EXPECT_TRUE(flush_all.get().ok());
+  EXPECT_TRUE(cleanup_executor_->DrainAndStopIoPhase().ok());
   EXPECT_EQ(table_->Size(), 0u);
 }
 
@@ -430,15 +485,11 @@ TEST_F(WriterTableTest, PressureRoundLastHolderCleanupOnSingleWorkerCb) {
 
   ExecutorImpl pressure_executor("test_pressure_single_cb", 1);
   ASSERT_TRUE(pressure_executor.Start());
-  ExecutorImpl cleanup_executor("test_cleanup_single_cb", 1);
-  ASSERT_TRUE(cleanup_executor.Start());
-  ON_CALL(*mock_hub_, GetCleanupExecutor())
-      .WillByDefault(Return(&cleanup_executor));
   WritePressureController controller(table_.get(), &pressure_executor);
   auto drain = MakeScopedCleanup([&] {
     controller.StopAndDrain();
     pressure_executor.Stop();
-    cleanup_executor.Stop();
+    cleanup_executor_->DrainAndStopIoPhase();
   });
 
   FileWriter* writer = table_->AcquireWriter(600);
@@ -486,29 +537,33 @@ TEST_F(WriterTableTest, PressureRoundLastHolderCleanupOnSingleWorkerCb) {
 TEST_F(WriterTableTest, StopAndDrainWaitsForQueuedCleanupTask) {
   ExecutorImpl pressure_executor("test_pressure_queued_cleanup", 1);
   ASSERT_TRUE(pressure_executor.Start());
-  ExecutorImpl cleanup_executor("test_cleanup_queued_cleanup", 1);
-  ASSERT_TRUE(cleanup_executor.Start());
 
   std::mutex gate_mutex;
   std::condition_variable gate_cv;
   bool allow_cleanup = false;
-  ASSERT_TRUE(cleanup_executor.Execute([&] {
+  ASSERT_TRUE(cleanup_executor_->PostIoTask([&] {
     std::unique_lock<std::mutex> lock(gate_mutex);
     gate_cv.wait(lock, [&] { return allow_cleanup; });
   }));
 
-  ON_CALL(*mock_hub_, GetCleanupExecutor())
-      .WillByDefault(Return(&cleanup_executor));
-  WritePressureController controller(table_.get(), &pressure_executor);
-  auto drain = MakeScopedCleanup([&] {
-    controller.StopAndDrain();
-    pressure_executor.Stop();
-    cleanup_executor.Stop();
-  });
-
   std::mutex mutex;
   std::condition_variable cv;
   bool write_slice_called = false;
+  auto release_cleanup = [&] {
+    {
+      std::lock_guard<std::mutex> lock(gate_mutex);
+      allow_cleanup = true;
+    }
+    gate_cv.notify_all();
+  };
+  WritePressureController controller(table_.get(), &pressure_executor);
+  auto drain = MakeScopedCleanup([&] {
+    release_cleanup();
+    controller.StopAndDrain();
+    pressure_executor.Stop();
+    cleanup_executor_->DrainAndStopIoPhase();
+  });
+
   ON_CALL(*mock_meta_system_, WriteSlice)
       .WillByDefault([&](auto, auto, auto, auto, auto) {
         {
@@ -541,16 +596,13 @@ TEST_F(WriterTableTest, StopAndDrainWaitsForQueuedCleanupTask) {
             std::future_status::timeout)
       << "StopAndDrain must wait for the queued member cleanup";
 
-  {
-    std::lock_guard<std::mutex> lock(gate_mutex);
-    allow_cleanup = true;
-  }
-  gate_cv.notify_all();
+  release_cleanup();
 
   ASSERT_EQ(stopped.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
   EXPECT_TRUE(stopped.get());
 
+  table_->Stop();
   table_->ReleaseWriter(writer);
   EXPECT_EQ(table_->Size(), 0u);
 }
@@ -600,6 +652,7 @@ TEST_F(WriterTableTest, FlushDirtyAsyncCompletionAndHolderAccounting) {
       << "the final callback of a non-empty round must come from the "
          "cleanup executor, not from the submitting thread";
 
+  table_->Stop();
   // Both external holders still own their entries; no snapshot holder
   // leaked from the round.
   EXPECT_EQ(table_->Size(), 2u);
@@ -644,6 +697,7 @@ TEST_F(WriterTableTest, FlushDirtyAsyncFailureReturnsAllHolders) {
         cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; }));
   }
   EXPECT_FALSE(final_status.ok());
+  table_->Stop();
 
   table_->ReleaseWriter(w1);
   table_->ReleaseWriter(w2);

@@ -22,14 +22,17 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "bvar/reducer.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/callback.h"
 #include "common/status.h"
 #include "json/value.h"
 
@@ -60,15 +63,81 @@ struct HandleResources {
 // reader Close, writer return to WriterTable, and deletion — lives in
 // HandleManager.  Handle has no methods that touch any of these.
 struct Handle {
+  // Read-only handles have no writer gate. One closer seals admission and
+  // the last metadata flush resumes it without blocking a lane worker.
+  class RoMetaGate {
+   public:
+    bool TryEnter() {
+      auto state = state_.load(std::memory_order_relaxed);
+      while (!(state & kClosed)) {
+        if (state_.compare_exchange_weak(state, state + 1,
+                                         std::memory_order_acquire))
+          return true;
+      }
+      return false;
+    }
+
+    void Leave() {
+      if (state_.fetch_sub(1, std::memory_order_acq_rel) != kClosed + 1) return;
+      std::function<void()> resume;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        resume = std::move(on_drained_);
+      }
+      resume();
+    }
+
+    template <typename Callback>
+    void CloseOrDefer(Callback cb) {
+      if (!CloseIdle()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.fetch_or(kClosed, std::memory_order_acq_rel) != 0) {
+          on_drained_ = std::move(cb);
+          return;
+        }
+      }
+      cb();
+    }
+
+    void CloseAndWait() {
+      if (CloseIdle()) return;
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool ready = false;
+      CloseOrDefer([&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        ready = true;
+        cv.notify_one();
+      });
+      std::unique_lock<std::mutex> lock(mutex);
+      cv.wait(lock, [&] { return ready; });
+    }
+
+   private:
+    bool CloseIdle() {
+      uint32_t idle = 0;
+      return state_.compare_exchange_strong(idle, kClosed,
+                                            std::memory_order_acq_rel);
+    }
+
+    static constexpr uint32_t kClosed = uint32_t{1} << 31;
+    std::atomic<uint32_t> state_{0};
+    std::mutex mutex_;
+    std::function<void()> on_drained_;
+  };
+
   Ino ino{0};
   uint64_t fh{0};
   int32_t flags{0};
+  std::atomic<bool> released{false};
+  std::atomic<bool> closing{false};
 
   HandleResources resources;
 
   std::atomic<int64_t> refs{0};
 
   FileBuffer file_buffer;
+  RoMetaGate ro_meta_gate;
 
   std::string ToString() const;
 };
@@ -182,6 +251,8 @@ class HandleManager {
   // Flush dirty data for the given inode. After WriterTable adoption this
   // is O(1): a single PeekWriter lookup + Flush.
   Status FlushByIno(Ino ino);
+  void FlushByInoAsync(Ino ino, StatusCallback cb,
+                       const std::function<void()>& before_async = {});
 
   // Best-effort count; Dump captures a consistent identity snapshot.
   void Summary(Json::Value& value);

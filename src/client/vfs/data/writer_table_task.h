@@ -19,9 +19,9 @@
 
 #include "client/vfs/components/maintenance_manager.h"
 namespace dingofs {
-class Executor;
 namespace client {
 namespace vfs {
+class CleanupExecutor;
 class FileWriter;
 class WriterTable;
 
@@ -31,7 +31,7 @@ class WriterTableTask final
     : public MaintenanceTask,
       public std::enable_shared_from_this<WriterTableTask> {
  public:
-  WriterTableTask(WriterTable* table, Executor* cleanup_executor);
+  WriterTableTask(WriterTable* table, CleanupExecutor* cleanup_executor);
   bool RunOnce(size_t budget) override;
   void OnStop() override;
 
@@ -46,7 +46,7 @@ class WriterTableTask final
   void Cleanup(Member member);
 
   WriterTable* table_;
-  Executor* cleanup_executor_;
+  CleanupExecutor* cleanup_executor_;
 
   // Scan state: RunOnce and OnStop are manager-serialized, not mutex-guarded.
   size_t shard_{0};

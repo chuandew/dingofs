@@ -24,6 +24,7 @@
 #include <list>
 
 #include "client/vfs/common/basync_util.h"
+#include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
 #include "client/vfs/compaction/compact_utils.h"
 #include "client/vfs/data/reader/chunk_read_op.h"
@@ -165,13 +166,19 @@ Status CompactorImpl::DoCompact(ContextSPtr ctx, Ino ino, int64_t chunk_index,
 
     auto writer = std::make_shared<SliceWriter>(ctx, vfs_hub_, offset_in_chunk);
 
-    DINGOFS_RETURN_NOT_OK(writer->Write(
-        SpanScope::GetContext(span),
-        reinterpret_cast<const char*>(to_write.data()),
-        static_cast<int32_t>(to_write_len), offset_in_chunk, &credit));
+    std::vector<PendingBlockUpload> pending_uploads;
+    DINGOFS_RETURN_NOT_OK(
+        writer->Write(SpanScope::GetContext(span),
+                      reinterpret_cast<const char*>(to_write.data()),
+                      static_cast<int32_t>(to_write_len), offset_in_chunk,
+                      &credit, &pending_uploads));
     // Write copied everything into write-pool pages: hand the slot back before
     // the upload so another compaction can proceed.
     to_write.Reset();
+    credit.Reset();
+    for (auto& upload : pending_uploads) {
+      SliceWriter::SubmitBlockUpload(vfs_hub_, std::move(upload));
+    }
 
     Status s;
     BSynchronizer sync;
@@ -328,6 +335,12 @@ Status CompactorImpl::DoCleanupUncommittedSlices(
       FLAGS_vfs_compact_cleanup_batch_size, 1, kMaxCleanupBatchSize);
 
   auto* accesser = vfs_hub_->GetBlockAccesser();
+  auto* lane = accesser->GetCallbackDomain() ==
+                       blockaccess::CallbackDomain::kPollerSensitive
+                   ? vfs_hub_->GetCompletionLane()
+                   : nullptr;
+  if (lane && lane->IsStopping())
+    return Status::Stop("compactor completion lane stopped");
   Status status = Status::OK();
   while (!keys.empty()) {
     auto it = keys.begin();
@@ -335,11 +348,22 @@ Status CompactorImpl::DoCleanupUncommittedSlices(
     std::list<std::string> batch;
     batch.splice(batch.begin(), keys, keys.begin(), it);
 
-    Status s = accesser->BatchDelete(batch);
+    BSynchronizer sync;
+    auto op = std::make_shared<blockaccess::BatchDeleteObjectAsyncContext>(
+        std::move(batch));
+    op->cb = [lane, shard = slices.front().id, &sync](const auto&) {
+      // The hub drains compactions before stopping the completion lane.
+      if (!lane || !lane->PostContinuation(shard, [&sync] { sync.Fire(); })) {
+        sync.Fire();
+      }
+    };
+    accesser->AsyncBatchDelete(op->origin_keys, op);
+    sync.Wait();
+    const Status& s = op->status;
     if (!s.ok()) {
       LOG(WARNING)
           << "CompactorImpl::CleanupUncommittedSlices batch delete failed: "
-          << s.ToString() << ", batch size: " << batch.size();
+          << s.ToString() << ", batch size: " << op->origin_keys.size();
       status = s;
     }
   }

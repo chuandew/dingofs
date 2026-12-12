@@ -20,6 +20,7 @@
 #include <glog/logging.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 
 #include "client/vfs/blockstore/block_store.h"
@@ -47,6 +48,7 @@ namespace client {
 namespace vfs {
 
 class BlockingLane;
+class CleanupExecutor;
 class CompletionLane;
 class WriterTable;  // forward decl; full include lives in vfs_hub.cc
 class WritePressureController;
@@ -61,10 +63,9 @@ class VFSHub {
 
   virtual Status Start(bool skip_mount) = 0;
 
-  virtual Status Stop(bool skip_unmount) = 0;
-  virtual CompletionLane* GetCompletionLane() { return nullptr; }
-  virtual BlockingLane* GetBlockingLane() { return nullptr; }
   virtual void OnQuiescing() {}
+
+  virtual Status Stop(bool skip_unmount) = 0;
 
   virtual ClientId GetClientId() = 0;
 
@@ -88,13 +89,30 @@ class VFSHub {
 
   virtual Executor* GetFlushExecutor() = 0;
 
+  virtual CompletionLane* GetCompletionLane() { return nullptr; }
+  virtual BlockingLane* GetBlockingLane() { return nullptr; }
+
   virtual Executor* GetCBExecutor() = 0;
 
-  // Independent cleanup executor ("vfs_cleanup"): runs possibly-blocking
-  // background writer holder releases (pressure rounds and periodic
-  // maintenance) off callback/scan threads. Producers must drain before it
-  // is stopped; see the CleanupExecutor design contract in writer_table.h.
-  virtual Executor* GetCleanupExecutor() = 0;
+  virtual CleanupExecutor* GetCleanupExecutor() { return nullptr; }
+
+  bool TryAcquirePrepareSliceIdSlot(uint32_t limit) {
+    uint32_t cur = prepare_slice_id_inflight_.load(std::memory_order_relaxed);
+    while (cur < limit) {
+      if (prepare_slice_id_inflight_.compare_exchange_weak(
+              cur, cur + 1, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void ReleasePrepareSliceIdSlot() {
+    const uint32_t prev =
+        prepare_slice_id_inflight_.fetch_sub(1, std::memory_order_acq_rel);
+    CHECK_GT(prev, 0u);
+  }
 
   virtual WriteMemPool* GetWriteMemPool() = 0;
 
@@ -123,6 +141,9 @@ class VFSHub {
   virtual blockaccess::BlockAccessOptions GetBlockAccesserOptions() = 0;
 
   virtual UidGidMapper* GetUidGidMapper() = 0;
+
+ private:
+  std::atomic<uint32_t> prepare_slice_id_inflight_{0};
 };
 
 class VFSHubImpl : public VFSHub {
@@ -132,7 +153,11 @@ class VFSHubImpl : public VFSHub {
 
   ~VFSHubImpl() override;
 
+  static Status ResolveCleanupExecutorThreads(int* out_threads);
+
   Status Start(bool skip_mount) override;
+
+  void OnQuiescing() override;
 
   Status Stop(bool skip_unmount) override;
 
@@ -185,14 +210,14 @@ class VFSHubImpl : public VFSHub {
     return flush_executor_.get();
   }
 
-  Executor* GetCleanupExecutor() override {
-    CHECK_NOTNULL(cleanup_executor_);
+  CleanupExecutor* GetCleanupExecutor() override {
     return cleanup_executor_.get();
   }
 
   CompletionLane* GetCompletionLane() override {
     return completion_lane_.get();
   }
+  BlockingLane* GetBlockingLane() override { return blocking_lane_.get(); }
 
   Executor* GetCBExecutor() override {
     CHECK_NOTNULL(cb_executor_);
@@ -267,8 +292,13 @@ class VFSHubImpl : public VFSHub {
   }
 
  private:
+  void StopIngressAndMaintenance();
+  Status DrainWritersAndIoProducers(bool skip_unmount);
+  void StopStorageAndEventLanes();
+  void StopPostCommitAndMeta(bool skip_unmount);
+
   // started_ means "serviceable to FUSE ops" (set when Start completes, cleared
-  // when Stop begins). stopped_ is the teardown-needed gate: it starts true (a
+  // when Stop finishes). stopped_ is the teardown-needed gate: it starts true (a
   // freshly constructed, never-started hub owns nothing to tear down), Start()
   // arms it (false) before creating any component, and Stop() disarms it (back
   // to true) exactly once. So the destructor's Stop() tears down a half-started
@@ -288,6 +318,8 @@ class VFSHubImpl : public VFSHub {
 
   std::unique_ptr<Compactor> compactor_;
   std::unique_ptr<MetaWrapper> meta_wrapper_;
+
+  std::unique_ptr<CleanupExecutor> cleanup_executor_;
 
   // Destruction order is load-bearing. C++ destroys members in reverse
   // declaration order, so keep these declarations in this order:
@@ -314,24 +346,14 @@ class VFSHubImpl : public VFSHub {
   // draining.
   std::unique_ptr<Executor> read_cleanup_executor_;
 
-  // Writer-side background work: periodic maintenance scans and slice-id
-  // pre-allocation. These tasks may touch flush_executor, block_store, and
-  // meta_system, so Stop() must drain this executor before those
-  // dependencies are torn down.
+  // Periodic writer scans and event-driven pressure rounds.
   std::unique_ptr<Executor> write_background_executor_;
 
   std::unique_ptr<CompletionLane> completion_lane_;
+  std::unique_ptr<BlockingLane> blocking_lane_;
+
   std::unique_ptr<Executor> flush_executor_;
   std::unique_ptr<Executor> cb_executor_;
-  std::unique_ptr<Executor> write_pressure_executor_;
-
-  // "vfs_cleanup": independent executor for possibly-blocking background
-  // writer holder releases (pressure rounds and periodic maintenance).
-  // Started after every producer dependency; stopped only after
-  // MaintenanceManager and WritePressureController have drained, so their
-  // cleanups can run until then, and before HandleManager's final
-  // synchronous flush so that flush produces no new cleanup tasks.
-  std::unique_ptr<Executor> cleanup_executor_;
 
   std::unique_ptr<WriteMemPool> write_buffer_manager_;
   std::unique_ptr<WritePressureController> write_pressure_controller_;

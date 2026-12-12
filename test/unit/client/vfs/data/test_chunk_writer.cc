@@ -17,12 +17,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <future>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -33,6 +35,7 @@
 #include "common/writemempool/write_mem_pool.h"
 #include "test/unit/client/vfs/test_base.h"
 #include "test/unit/client/vfs/test_common.h"
+#include "test/unit/common/writemempool/write_mem_pool_test_peer.h"
 #include "utils/scoped_cleanup.h"
 
 namespace dingofs {
@@ -77,8 +80,103 @@ class ChunkWriterTest : public VFSTestBase {
     WriteCredit credit;
     Status status = pool->Reserve(page_need, &credit);
     if (!status.ok()) return status;
-    writer->Write(ctx_, buf, size, chunk_offset, &credit);
-    return Status::OK();
+    return writer->Write(ctx_, buf, size, chunk_offset, &credit);
+  }
+
+  void WaitForQueued(ChunkWriter* writer, size_t count) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (writer->WritersCount() != count) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        ADD_FAILURE() << "timed out waiting for " << count << " queued writers";
+        return;
+      }
+      std::this_thread::yield();
+    }
+  }
+
+  using SliceRanges = std::vector<std::pair<int32_t, int32_t>>;  // (pos, len)
+
+  SliceRanges ActiveRanges(ChunkWriter& writer) {
+    std::lock_guard<std::mutex> lock(writer.slice_mutex_);
+    EXPECT_EQ(writer.slice_order_.size(), writer.slices_.size());
+    SliceRanges ranges;
+    for (const auto& [seq, slice] : writer.slices_) {
+      ranges.emplace_back(slice->ChunkOffset(), slice->Len());
+    }
+    return ranges;
+  }
+
+  bool HasIndexedTail(ChunkWriter& writer, int32_t pos) {
+    std::lock_guard<std::mutex> lock(writer.slice_mutex_);
+    return writer.tail_index_.find(pos) != writer.tail_index_.end();
+  }
+
+  void ExpectEmptyIndexes(ChunkWriter& writer) {
+    std::lock_guard<std::mutex> lock(writer.slice_mutex_);
+    EXPECT_TRUE(writer.slices_.empty());
+    EXPECT_TRUE(writer.slice_order_.empty());
+    EXPECT_TRUE(writer.tail_index_.empty());
+  }
+
+  Status Flush(ChunkWriter& writer) { return writer.DoSyncFlush(); }
+  Status Error(ChunkWriter& writer) { return writer.GetErrorStatus(); }
+
+  void CheckCommitPrefix(bool fail_first) {
+    gflags::FlagSaver flags;
+    FLAGS_vfs_inline_submit = true;
+    FLAGS_vfs_inline_completion = true;
+    auto writer = MakeWriter();
+    std::vector<StatusCallback> uploads;
+    EXPECT_CALL(*mock_block_store_, PutAsync)
+        .Times(3)
+        .WillRepeatedly([&](ContextSPtr, PutReq, StatusCallback cb) {
+          uploads.push_back(std::move(cb));
+        });
+    std::vector<Slice> committed;
+    if (fail_first) {
+      EXPECT_CALL(*mock_meta_system_, WriteSlice).Times(0);
+    } else {
+      EXPECT_CALL(*mock_meta_system_, WriteSlice)
+          .WillOnce(
+              DoAll(testing::SaveArg<4>(&committed), Return(Status::OK())));
+    }
+
+    std::array<std::promise<Status>, 3> results;
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(Write(writer, "x", 1, i * 4096).ok());
+      writer->FlushAsync([&, i](Status s) { results[i].set_value(s); },
+                         ExecHint::kInlineSubmit);
+    }
+    ASSERT_EQ(uploads.size(), 3u);
+    // T2 finishes first so T1 and T2 must be collected in the same batch.
+    const auto error = Status::IoError("upload failed");
+    uploads[1](fail_first ? Status::OK() : error);
+    uploads[0](fail_first ? error : Status::OK());
+    // T3 was already submitted and completes in a separate batch.
+    uploads[2](Status::OK());
+    for (auto& result : results) {
+      EXPECT_TRUE(result.get_future().get().IsIoError());
+    }
+    if (fail_first) {
+      EXPECT_TRUE(committed.empty());
+    } else {
+      ASSERT_EQ(committed.size(), 1u);
+      EXPECT_EQ(committed.front().pos, 0);
+      EXPECT_EQ(committed.front().len, 1);
+    }
+  }
+
+  static void ApplyLinearWrite(SliceRanges& ranges, int32_t pos, int32_t size) {
+    for (auto it = ranges.rbegin(); it != ranges.rend(); ++it) {
+      const int32_t end = it->first + it->second;
+      if (pos < end && pos + size > it->first) break;
+      if (pos == end) {
+        it->second += size;
+        return;
+      }
+    }
+    ranges.emplace_back(pos, size);
   }
 
   const uint64_t kIno = 100;
@@ -86,6 +184,72 @@ class ChunkWriterTest : public VFSTestBase {
   // chunk_size = 64 MiB (from MakeTestFsInfo default)
   const uint64_t kChunkSize = 64 * 1024 * 1024;
 };
+
+TEST_F(ChunkWriterTest, FirstFailedUploadBlocksLaterSuccessfulSlices) {
+  CheckCommitPrefix(true);
+}
+
+TEST_F(ChunkWriterTest, OnlySuccessfulPrefixBeforeFailedUploadCommits) {
+  CheckCommitPrefix(false);
+}
+
+TEST_F(ChunkWriterTest, FailedSuffixDoesNotLetCloseRacePrefixCommit) {
+  using namespace std::chrono_literals;
+  gflags::FlagSaver flags;
+  FLAGS_vfs_inline_submit = true;
+  FLAGS_vfs_inline_completion = true;
+  auto writer = MakeWriter();
+  std::vector<StatusCallback> uploads;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .Times(2)
+      .WillRepeatedly([&](ContextSPtr, PutReq, StatusCallback cb) {
+        uploads.push_back(std::move(cb));
+      });
+  std::promise<void> entered, resume;
+  auto release = resume.get_future();
+  EXPECT_CALL(*mock_meta_system_, WriteSlice)
+      .WillOnce([&](auto, auto, auto, auto, const std::vector<Slice>& slices) {
+        EXPECT_EQ(slices.size(), 1u);
+        EXPECT_EQ(slices.front().pos, 0);
+        entered.set_value();
+        EXPECT_EQ(release.wait_for(5s), std::future_status::ready);
+        return Status::OK();
+      });
+
+  std::promise<Status> close, barrier;
+  auto closed = close.get_future();
+  auto drained = barrier.get_future();
+  ASSERT_TRUE(Write(writer, "a", 1, 0).ok());
+  writer->FlushAsync(
+      [&](Status s) {
+        EXPECT_TRUE(s.IsIoError());
+        // The error is now sticky, but the concurrent close is still queued.
+        writer->FlushAsync([&](Status err) {
+          EXPECT_EQ(closed.wait_for(0s), std::future_status::ready);
+          barrier.set_value(err);
+        });
+        EXPECT_EQ(drained.wait_for(0s), std::future_status::timeout);
+      },
+      ExecHint::kInlineSubmit);
+  ASSERT_TRUE(Write(writer, "b", 1, 4096).ok());
+  writer->FlushAsync([](Status s) { EXPECT_TRUE(s.IsIoError()); },
+                     ExecHint::kInlineSubmit);
+  ASSERT_EQ(uploads.size(), 2u);
+  uploads[1](Status::IoError("suffix failed"));
+  auto commit =
+      std::async(std::launch::async, [&] { uploads[0](Status::OK()); });
+  EXPECT_EQ(entered.get_future().wait_for(3s), std::future_status::ready);
+  EXPECT_TRUE(Error(*writer).ok());
+  writer->FlushAsync([&](Status s) { close.set_value(s); });
+  EXPECT_EQ(closed.wait_for(0s), std::future_status::timeout);
+  resume.set_value();
+  ASSERT_EQ(commit.wait_for(5s), std::future_status::ready);
+  commit.get();
+  ASSERT_EQ(closed.wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(closed.get().IsIoError());
+  ASSERT_EQ(drained.wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(drained.get().IsIoError());
+}
 
 // 1. A single Write creates at least one slice internally.
 //    After FlushAsync the WriteSlice meta call is made.
@@ -306,6 +470,127 @@ TEST_F(ChunkWriterTest, ConcurrentWrites_NoDeadlock) {
   waiter.Wait();
 }
 
+TEST_F(ChunkWriterTest,
+       BatchReturnsIndividualStatusesAndSubmitsSuccessfulUploads) {
+  constexpr int32_t kPage = 4096;
+  WriteMemPool pool(6 * kPage, kPage);
+  ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&pool));
+  ON_CALL(*mock_hub_, GetBlockSize()).WillByDefault(Return(kPage));
+  auto writer = MakeWriter();
+  std::string full(kPage, 'a');
+  ASSERT_TRUE(Write(writer, full.data(), 1, 0).ok());
+  std::promise<void> prepared;
+  ASSERT_TRUE(
+      write_background_executor_->Execute([&] { prepared.set_value(); }));
+  prepared.get_future().wait();
+
+  std::array<WriteCredit, 5> credits;
+  for (auto& credit : credits) ASSERT_TRUE(pool.Reserve(1, &credit).ok());
+  std::array<char*, 4> stolen;
+  for (auto& page : stolen)
+    page = WriteMemPoolTestPeer::RemovePhysicalPage(&pool);
+
+  std::promise<void> entered, resume;
+  auto gate = resume.get_future().share();
+  // The next GetWriteMemPool is the leader allocating under slice_mutex_.
+  EXPECT_CALL(*mock_hub_, GetWriteMemPool())
+      .WillOnce([&] {
+        entered.set_value();
+        gate.wait();
+        return &pool;
+      })
+      .WillRepeatedly(Return(&pool));
+  std::atomic<int> uploads{0};
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .Times(2)
+      .WillRepeatedly([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        std::string data(req.data.Size(), ' ');
+        req.data.CopyTo(data.data(), data.size());
+        if (++uploads == 1)
+          EXPECT_EQ(data, full);
+        else
+          EXPECT_EQ(data, "xy");
+        cb(Status::OK());
+      });
+  auto write = [&](size_t i, const char* buf, int32_t size, int32_t offset) {
+    return std::async(std::launch::async, [&, i, buf, size, offset] {
+      return writer->Write(ctx_, buf, size, offset, &credits[i]);
+    });
+  };
+  // The leader holds the slice lock while all four requests join the next
+  // batch.
+  auto leader = write(0, "x", 1, 4 * kPage);
+  entered.get_future().wait();
+  auto streams = write(1, full.data() + 1, kPage - 1, 1);
+  WaitForQueued(writer.get(), 2);
+  auto fails = write(2, "f", 1, 2 * kPage);
+  auto hits = write(3, "y", 1, 4 * kPage + 1);
+  auto misses = write(4, "m", 1, 6 * kPage);
+  WaitForQueued(writer.get(), 5);
+  resume.set_value();
+
+  for (auto* result : {&leader, &streams, &fails, &hits, &misses}) {
+    CHECK(result->wait_for(std::chrono::seconds(5)) ==
+          std::future_status::ready)
+        << "batched writer did not wake";
+  }
+  EXPECT_TRUE(leader.get().ok());
+  EXPECT_TRUE(streams.get().ok());
+  EXPECT_EQ(fails.get().ToString(),
+            Status::Internal(
+                "write page allocator violated exact admission reservation")
+                .ToString());
+  EXPECT_TRUE(hits.get().ok());
+  EXPECT_EQ(misses.get().ToString(),
+            Status::Internal("write page pool broken").ToString());
+  EXPECT_EQ(uploads.load(), 1);
+  for (auto& credit : credits) credit.Reset();
+
+  std::promise<Status> flushed;
+  writer->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  EXPECT_TRUE(flushed.get_future().get().ok());
+  EXPECT_EQ(uploads.load(), 2);
+  for (char* page : stolen)
+    WriteMemPoolTestPeer::ReturnPhysicalPage(&pool, page);
+  EXPECT_EQ(pool.GetUsedBytes(), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), pool.BufferCount());
+}
+
+TEST_F(ChunkWriterTest, ExistingPageHitPropagatesPriorFlushError) {
+  auto writer = MakeWriter();
+  ASSERT_TRUE(Write(writer, "a", 1, 0).ok());
+  std::promise<StatusCallback> uploaded;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq, StatusCallback cb) {
+        uploaded.set_value(std::move(cb));
+      });
+  std::promise<Status> flushed;
+  writer->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  auto finish = uploaded.get_future().get();
+  ASSERT_TRUE(Write(writer, "b", 1, 4096).ok());
+  const auto failure = Status::IoError("older upload failed");
+  finish(failure);
+  EXPECT_EQ(flushed.get_future().get().ToString(), failure.ToString());
+  EXPECT_EQ(Write(writer, "c", 1, 4097).ToString(), failure.ToString());
+}
+
+TEST_F(ChunkWriterTest, StickyFlushErrorDiscardsIndexedSlices) {
+  auto writer = MakeWriter();
+  const auto failure = Status::IoError("commit failed");
+  EXPECT_CALL(*mock_meta_system_, WriteSlice)
+      .WillOnce([&](auto, auto, auto, auto, const auto&) {
+        // Buffer the next epoch while the first commit is still in flight.
+        EXPECT_TRUE(Write(writer, "b", 1, 8).ok());
+        return failure;
+      });
+  ASSERT_TRUE(Write(writer, "a", 1, 0).ok());
+  ASSERT_EQ(Flush(*writer).ToString(), failure.ToString());
+  ASSERT_TRUE(HasIndexedTail(*writer, 9));
+  ASSERT_EQ(Flush(*writer).ToString(), failure.ToString());
+  ExpectEmptyIndexes(*writer);
+  writer.reset();
+}
+
 // 9. Stop() waits for any ongoing flush to finish before returning.
 //    After Stop(), the writer is destroyed cleanly.
 TEST_F(ChunkWriterTest, Stop_WaitsForFlush) {
@@ -354,6 +639,59 @@ TEST_F(ChunkWriterTest, Stop_WaitsForFlush) {
   waiter.Wait();
   EXPECT_EQ(stop.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   stop.get();
+}
+
+TEST_F(ChunkWriterTest, FlushAsyncRacingWithStopDoesNotEnqueueAfterDrain) {
+#ifndef NDEBUG
+  using namespace std::chrono_literals;
+  auto writer = MakeWriter();
+  ASSERT_TRUE(Write(writer, "x", 1, 0).ok());
+  EXPECT_CALL(*mock_meta_system_, WriteSlice).Times(1);
+
+  std::promise<void> entered, resume;
+  auto gate = resume.get_future();
+  auto* sp = SyncPoint::GetInstance();
+  sp->SetCallBack("ChunkWriter::FlushAsync:before_do_flush", [&](void*) {
+    entered.set_value();
+    gate.wait();
+  });
+  sp->EnableProcessing();
+  SCOPED_CLEANUP({
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+  });
+  std::promise<Status> flushed;
+  auto result = flushed.get_future();
+  std::thread external([&] {
+    writer->FlushAsync([&](Status s) { flushed.set_value(std::move(s)); });
+  });
+  if (entered.get_future().wait_for(5s) != std::future_status::ready) {
+    resume.set_value();
+    external.join();
+    FAIL() << "external flush did not reach the sync point";
+  }
+  writer->Stop();
+  resume.set_value();
+  external.join();
+  ASSERT_EQ(result.wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(result.get().IsStop());
+  writer.reset();
+#else
+  GTEST_SKIP() << "FlushAsync/Stop overlap requires TEST_SYNC_POINT.";
+#endif
+}
+
+TEST_F(ChunkWriterTest, FlushAndTriggerAfterStopReturnStopWithoutAbort) {
+  auto writer = MakeWriter();
+  ASSERT_TRUE(Write(writer, "x", 1, 0).ok());
+  EXPECT_CALL(*mock_meta_system_, WriteSlice).Times(1);
+  writer->Stop();
+
+  Status flush_status = Status::OK();
+  writer->FlushAsync([&](Status s) { flush_status = std::move(s); });
+  EXPECT_TRUE(flush_status.IsStop()) << flush_status.ToString();
+  writer->TriggerFlush();
+  writer.reset();
 }
 
 // A failed flush makes DoSyncFlush return without enqueueing its FIFO sentinel.
@@ -610,6 +948,111 @@ TEST_F(ChunkWriterTest, ConcurrentWriteAndFlush_SeqOrdered) {
 // ---------------------------------------------------------------------------
 // Phase 3: Slice-Relative — ChunkWriter::FindWritableSliceUnLocked tests
 // ---------------------------------------------------------------------------
+
+TEST_F(ChunkWriterTest, TailIndexMatchesLinearOracleAcrossRandomWrites) {
+  constexpr int32_t kPage = 4096;
+  WriteMemPool pool(128 * kPage, kPage);
+  ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&pool));
+  SliceRanges expected, committed;
+  ON_CALL(*mock_meta_system_, WriteSlice)
+      .WillByDefault([&](auto, auto, auto, auto, const auto& slices) {
+        for (const auto& slice : slices) {
+          committed.emplace_back(slice.pos, slice.len);
+        }
+        return Status::OK();
+      });
+
+  auto writer = MakeWriter();
+  auto check_flush = [&] {
+    ASSERT_TRUE(Flush(*writer).ok());
+    EXPECT_EQ(committed, expected);
+    ExpectEmptyIndexes(*writer);
+    expected.clear();
+    committed.clear();
+  };
+  std::array<char, kPage> data{};
+  std::mt19937 rng(7);
+  for (int step = 0; step < 10000; ++step) {
+    SCOPED_TRACE(step);
+    // Bound the number of live pages, and vary the flush boundary.
+    if (step % 64 == 0 || rng() % 97 == 0) check_flush();
+    int32_t pos = rng() % 1024;
+    const int32_t size = 1 + rng() % 32;
+    if (!expected.empty()) {
+      const auto [start, len] = expected[rng() % expected.size()];
+      switch (rng() % 5) {
+        case 0:
+          pos = expected.back().first + expected.back().second;
+          break;
+        case 1:
+          pos = start + len;
+          break;
+        case 2:
+          pos = start;
+          break;
+        case 3:
+          pos = start + len - 1;
+          break;
+        default:
+          break;  // Keep the independent random offset.
+      }
+    }
+    ASSERT_TRUE(Write(writer, data.data(), size, pos).ok());
+    ApplyLinearWrite(expected, pos, size);
+    ASSERT_EQ(ActiveRanges(*writer), expected);
+  }
+
+  // Leave one byte free in a page. A two-byte append needs another page,
+  // while a one-byte retry can succeed even after the allocator breaks.
+  const int32_t start = 4 * kPage;
+  const int32_t tail = start + kPage - 1;
+  ASSERT_TRUE(Write(writer, data.data(), kPage - 1, start).ok());
+  ApplyLinearWrite(expected, start, kPage - 1);
+  WriteCredit credit;
+  ASSERT_TRUE(pool.Reserve(2, &credit).ok());
+  std::vector<char*> stolen;
+  while (WriteMemPoolTestPeer::FreePhysicalPages(&pool) > 0) {
+    stolen.push_back(WriteMemPoolTestPeer::RemovePhysicalPage(&pool));
+  }
+  auto restore_pages = MakeScopedCleanup([&] {
+    for (char* page : stolen) {
+      WriteMemPoolTestPeer::ReturnPhysicalPage(&pool, page);
+    }
+  });
+  ASSERT_FALSE(writer->Write(ctx_, data.data(), 2, tail, &credit).ok());
+  ASSERT_EQ(ActiveRanges(*writer), expected);
+  const int32_t gap = start + 2 * kPage;
+  ASSERT_FALSE(writer->Write(ctx_, data.data(), 1, gap, &credit).ok());
+  EXPECT_FALSE(HasIndexedTail(*writer, gap + 1));
+  ASSERT_EQ(ActiveRanges(*writer), expected);
+  ASSERT_TRUE(writer->Write(ctx_, data.data(), 1, tail, &credit).ok());
+  ApplyLinearWrite(expected, tail, 1);
+  check_flush();
+}
+
+TEST_F(ChunkWriterTest, OldTailAppendAndLazyShadowedTailEviction) {
+  auto writer = MakeWriter();
+  const char data[] = "abcd";
+  ASSERT_TRUE(Write(writer, data, 4, 0).ok());
+  SliceRanges expected{{0, 4}};
+  for (int32_t i = 1; i <= 128; ++i) {
+    ASSERT_TRUE(Write(writer, data, 1, 16 * i).ok());
+    expected.emplace_back(16 * i, 1);
+  }
+  ASSERT_TRUE(Write(writer, data, 4, 4).ok());
+  expected.front().second = 8;
+  ASSERT_EQ(ActiveRanges(*writer), expected);
+
+  ASSERT_TRUE(Write(writer, data, 4, 6).ok());  // Covers the old tail at 8.
+  expected.emplace_back(6, 4);
+  ASSERT_TRUE(HasIndexedTail(*writer, 8));
+  ASSERT_TRUE(Write(writer, data, 1, 8).ok());
+  expected.emplace_back(8, 1);
+  EXPECT_FALSE(HasIndexedTail(*writer, 8));
+  ASSERT_TRUE(Write(writer, data, 2, 8).ok());
+  expected.emplace_back(8, 2);
+  EXPECT_EQ(ActiveRanges(*writer), expected);
+}
 
 // 9. Reverse write creates a new SliceWriter (not reused).
 //    Write [4MB,8MB) then [2MB,4MB) → two separate slices committed.

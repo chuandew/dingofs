@@ -422,8 +422,8 @@ TEST_F(VFSImplTest, Write_PressureFlushFails_CrossChunkWriteReturnsShortWrite) {
   ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&tiny_pool));
   ExecutorImpl pressure_executor("test_pressure_flush_fail", 1);
   ASSERT_TRUE(pressure_executor.Start());
-  ExecutorImpl cleanup_executor("test_cleanup_flush_fail", 1);
-  ASSERT_TRUE(cleanup_executor.Start());
+  CleanupExecutor cleanup_executor(1);
+  cleanup_executor.Start();
   ON_CALL(*mock_hub_, GetCleanupExecutor())
       .WillByDefault(Return(&cleanup_executor));
   WritePressureController controller(writer_table.get(), &pressure_executor);
@@ -562,7 +562,8 @@ TEST_F(VFSImplTest, Write_PressureFlushFails_CrossChunkWriteReturnsShortWrite) {
   tiny_pool.SetPressureObserver(nullptr);
   controller.StopAndDrain();
   ASSERT_TRUE(pressure_executor.Stop());
-  ASSERT_TRUE(cleanup_executor.Stop());
+  cleanup_executor.DrainAndStopIoPhase();
+  cleanup_executor.Stop();
 }
 
 // --- 5. GetAttr on .stats inode returns virtual attr ---

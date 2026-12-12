@@ -18,6 +18,7 @@
 #define DINGOFS_CLIENT_VFS_DATA_WRITER_TABLE_H_
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -73,8 +74,13 @@ class alignas(64) WriterTableShard {
   // Acquire/Peek return one holder; balance every success with Release.
   FileWriter* Acquire(uint64_t ino, VFSHub* hub);
   FileWriter* Peek(uint64_t ino);
+  bool HasDirty(uint64_t ino) const;
   // Erase under the local lock, then Close/ReleaseRef outside it.
-  void Release(FileWriter* writer);
+  struct ReleaseResult {
+    bool need_close;
+    bool is_stopped;
+  };
+  ReleaseResult Release(FileWriter* writer);
   size_t Size() const;
 
   // Locked operations require LockForSnapshot(). Multi-shard callers
@@ -90,6 +96,7 @@ class alignas(64) WriterTableShard {
     int64_t holders;
   };
 
+  std::atomic<size_t> count_{0};
   mutable std::mutex mutex_;
   bool stopped_{false};
   std::unordered_map<uint64_t, Entry> writers_;
@@ -135,6 +142,7 @@ class WriterTable {
   // Probe without creating. Returns nullptr if no writer exists for ino.
   // On hit, takes a holder; caller MUST call ReleaseWriter.
   FileWriter* PeekWriter(uint64_t ino);
+  bool HasDirtyWriter(uint64_t ino) const;
 
   // Drop one holder. If it was the last holder, the entry is erased from
   // the map and Close() is called on the writer (which may synchronously
@@ -142,6 +150,8 @@ class WriterTable {
   // is invoked (which may delete-this once refs_ reaches 0). Do not call
   // this while holding any table/maintenance lock.
   void ReleaseWriter(FileWriter* writer);
+  // Cleanup workers must finish the last close before reporting completion.
+  void ReleaseWriterInline(FileWriter* writer);
 
   // Number of live entries (best-effort, for metrics / tests).
   size_t Size() const;
@@ -150,6 +160,7 @@ class WriterTable {
   using ShardLocks = std::array<WriterTableShard::Lock, kShardCount>;
 
   WriterTableShard& GetShard(uint64_t ino);
+  static size_t ShardIndex(uint64_t ino);
   ShardLocks LockShards();
   std::vector<FileWriter*> Snapshot();
 

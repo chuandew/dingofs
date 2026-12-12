@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -30,6 +31,7 @@
 #include "common/trace/trace_manager.h"
 #include "common/writemempool/write_mem_pool.h"
 #include "test/unit/client/vfs/test_base.h"
+#include "test/unit/common/writemempool/write_mem_pool_test_peer.h"
 
 namespace dingofs {
 namespace client {
@@ -109,6 +111,48 @@ TEST_F(FileWriterTest, Write_CrossingChunkBoundary) {
   FlushCloseAndRelease(w);
 }
 
+TEST_F(FileWriterTest, SecondChunkPhysicalShortCommitsOnlyWrittenPrefix) {
+  WriteMemPool pool(8192, 4096);
+  ON_CALL(*mock_hub_, GetWriteMemPool()).WillByDefault(Return(&pool));
+  char* stolen = WriteMemPoolTestPeer::RemovePhysicalPage(&pool);
+  const auto offset = mock_hub_->GetChunkSize() - 4;
+  uint64_t uploaded_slice_id = 0;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .WillOnce([&](ContextSPtr, PutReq req, StatusCallback cb) {
+        req.handle.Visit([&](const auto& key) {
+          if constexpr (std::is_same_v<std::decay_t<decltype(key)>, BlockKey>) {
+            uploaded_slice_id = key.id;
+          } else {
+            ADD_FAILURE() << "expected a block key";
+          }
+        });
+        std::string data(req.data.Size(), ' ');
+        req.data.CopyTo(data.data(), data.size());
+        EXPECT_EQ(data, "abcd");
+        cb(Status::OK());
+      });
+  EXPECT_CALL(*mock_meta_system_, WriteSlice(_, 200, 0, _, _))
+      .WillOnce([&](auto, auto, auto, auto, const std::vector<Slice>& slices) {
+        EXPECT_EQ(slices.size(), 1);
+        if (!slices.empty()) {
+          EXPECT_EQ(slices[0].id, uploaded_slice_id);
+          EXPECT_EQ(slices[0].pos, offset);
+          EXPECT_EQ(slices[0].len, 4);
+        }
+        return Status::OK();
+      });
+  auto* writer = MakeOpenWriter();
+  uint64_t written = 0;
+  EXPECT_TRUE(writer->Write(ctx_, "abcdEFGH", 8, offset, &written).ok());
+  EXPECT_EQ(written, 4);
+  WriteCredit rejected;
+  EXPECT_TRUE(pool.TryReserve(1, &rejected).IsInternal());
+  FlushCloseAndRelease(writer);
+  WriteMemPoolTestPeer::ReturnPhysicalPage(&pool, stolen);
+  EXPECT_EQ(pool.GetUsedBytes(), 0);
+  EXPECT_EQ(WriteMemPoolTestPeer::FreePhysicalPages(&pool), pool.BufferCount());
+}
+
 // 2c. First chunk itself exhausts the pool: zero bytes land, so the write is a
 //     hard failure -- NoSpace + out_wsize == 0 (not a short write).
 TEST_F(FileWriterTest, Write_FirstChunkNoSpace_ReturnsNoSpaceZeroWsize) {
@@ -152,7 +196,7 @@ TEST_F(FileWriterTest, Flush_AfterWrite_CallsWriteSlice) {
 
   const char buf[] = "flush me";
   uint64_t wsize = 0;
-  w->Write(ctx_, buf, sizeof(buf), 0, &wsize);
+  ASSERT_TRUE(w->Write(ctx_, buf, sizeof(buf), 0, &wsize).ok());
 
   Status s = w->Flush();
   EXPECT_TRUE(s.ok());
@@ -171,7 +215,7 @@ TEST_F(FileWriterTest, Flush_WriteSliceError_Propagated) {
 
   const char buf[] = "data";
   uint64_t wsize = 0;
-  w->Write(ctx_, buf, sizeof(buf), 0, &wsize);
+  ASSERT_TRUE(w->Write(ctx_, buf, sizeof(buf), 0, &wsize).ok());
 
   Status s = w->Flush();
   EXPECT_FALSE(s.ok());
@@ -197,7 +241,7 @@ TEST_F(FileWriterTest, ConcurrentWrites_ThenFlushClose) {
       if (offset + 4096 > chunk_size) return;
       std::vector<char> buf(4096, static_cast<char>('0' + i));
       uint64_t wsize = 0;
-      w->Write(ctx_, buf.data(), 4096, offset, &wsize);
+      ASSERT_TRUE(w->Write(ctx_, buf.data(), 4096, offset, &wsize).ok());
     });
   }
 
@@ -258,7 +302,7 @@ TEST_F(FileWriterTest, MultipleFlush_AllSucceed) {
 
   const char buf[] = "repeat";
   uint64_t wsize = 0;
-  w->Write(ctx_, buf, sizeof(buf), 0, &wsize);
+  ASSERT_TRUE(w->Write(ctx_, buf, sizeof(buf), 0, &wsize).ok());
 
   for (int i = 0; i < 3; ++i) {
     Status s = w->Flush();
@@ -576,6 +620,64 @@ TEST_F(FileWriterTest, ConcurrentFlushesAdvanceToLatestGeneration) {
   ASSERT_TRUE(second_flush.get().ok());
   w->Close();
   w->ReleaseRef();
+}
+
+TEST_F(FileWriterTest, CloseDrainsOverlappingSingleAndMultiChunkFlushes) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_inline_submit = true;
+  FLAGS_vfs_inline_completion = true;
+
+  std::vector<StatusCallback> uploads;
+  EXPECT_CALL(*mock_block_store_, PutAsync)
+      .Times(2)
+      .WillRepeatedly([&](ContextSPtr, PutReq, StatusCallback cb) {
+        uploads.push_back(std::move(cb));
+      });
+
+  auto* writer = MakeOpenWriter();
+  const auto chunk_size = mock_hub_->GetFsInfo().chunk_size;
+  uint64_t written = 0;
+  std::promise<Status> single, multi;
+  auto single_result = single.get_future();
+  auto multi_result = multi.get_future();
+
+  ASSERT_TRUE(writer->Write(ctx_, "a", 1, 0, &written).ok());
+  writer->AsyncFlush([&](Status s) { single.set_value(std::move(s)); },
+                     ExecHint::kInlineSubmit);
+  ASSERT_EQ(uploads.size(), 1u);
+  ASSERT_TRUE(writer->Write(ctx_, "b", 1, chunk_size, &written).ok());
+  writer->AsyncFlush([&](Status s) { multi.set_value(std::move(s)); },
+                     ExecHint::kInlineSubmit);
+  ASSERT_EQ(uploads.size(), 2u);
+
+  auto close = std::async(std::launch::async, [writer] { writer->Close(); });
+  // A zero-byte write observes admission closing without dirtying the file.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  Status admission;
+  while (admission.ok() && std::chrono::steady_clock::now() < deadline) {
+    admission = writer->Write(ctx_, "", 0, 0, &written);
+    std::this_thread::yield();
+  }
+  EXPECT_EQ(admission.ToSysErrNo(), EBADF);
+
+  uploads[0](Status::OK());
+  EXPECT_TRUE(single_result.get().ok());
+  EXPECT_TRUE(writer->GetStatus().ok());
+  EXPECT_EQ(close.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  EXPECT_EQ(multi_result.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+
+  uploads[1](Status::IoError("second chunk upload failed"));
+  EXPECT_TRUE(multi_result.get().IsIoError());
+  close.get();
+  EXPECT_TRUE(writer->GetStatus().IsIoError());
+  writer->SetStatusIfBroken(Status::Internal("later error"));
+  EXPECT_TRUE(writer->GetStatus().IsIoError());
+  EXPECT_TRUE(writer->Write(ctx_, "c", 1, 0, &written).IsIoError());
+  EXPECT_EQ(written, 0u);
+  writer->ReleaseRef();
 }
 
 TEST_F(FileWriterTest, MultiChunkFlushFailureStillVisitsEveryChunk) {

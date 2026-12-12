@@ -25,10 +25,12 @@
 #include <string>
 #include <vector>
 
+#include "client/vfs/data/common/common.h"
 #include "client/vfs/data/slice/block_data.h"
 #include "client/vfs/data/slice/common.h"
 #include "client/vfs/data/slice/flush_barrier.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/block/block_key.h"
 #include "common/callback.h"
 #include "common/status.h"
 #include "common/trace/context.h"
@@ -39,6 +41,14 @@ namespace client {
 namespace vfs {
 
 class VFSHub;
+
+struct PendingBlockUpload {
+  std::shared_ptr<FlushBarrier> barrier;
+  ContextSPtr ctx;
+  uint64_t slice_id{0};
+  uint32_t block_index{0};
+  BlockDataUPtr block_data;
+};
 
 // Streaming upload: write-full-then-upload pipeline.
 // Block is uploaded as soon as it is full during Write().
@@ -51,15 +61,23 @@ class SliceWriter : public std::enable_shared_from_this<SliceWriter> {
 
   ~SliceWriter() = default;
 
-  // The credit reserves pages lazily on first touch.
-  Status Write(ContextSPtr ctx, const char* buf, int32_t size,
-               int32_t chunk_offset, WriteCredit* credit);
+  [[nodiscard]] Status Write(ContextSPtr ctx, const char* buf, int32_t size,
+                             int32_t chunk_offset, WriteCredit* credit);
 
-  // Should be called only once (protected by ChunkWriter).
-  void FlushAsync(StatusCallback cb);
+  [[nodiscard]] Status Write(ContextSPtr ctx, const char* buf, int32_t size,
+                             int32_t chunk_offset, WriteCredit* credit,
+                             std::vector<PendingBlockUpload>* out_uploads);
+  void FlushReadyBlocks(const ContextSPtr& ctx,
+                        std::vector<PendingBlockUpload>* out_uploads);
+  static void SubmitBlockUpload(VFSHub* hub, PendingBlockUpload upload);
 
-  // Trigger async slice_id pre-allocation on the write background executor.
-  // Called by ChunkWriter after construction.
+  // Single use. ChunkWriter seals this slice once and drains its uploads.
+  // The first error is sticky and terminal. Never retry by flushing the
+  // same slice again.
+  void FlushAsync(StatusCallback cb, ExecHint hint = ExecHint::kBackground);
+
+  // Reserve a local ID or start asynchronous allocation on a cache miss.
+  // Called by ChunkWriter after the first successful write.
   void StartPrepareSliceId();
 
   Slice GetCommitSlice();
@@ -78,10 +96,10 @@ class SliceWriter : public std::enable_shared_from_this<SliceWriter> {
 
   // Published slice id, or 0 if allocation has not succeeded. Uploads can
   // only be submitted after an id is published.
-  uint64_t SliceId() const { return slice_id_state_->Get(); }
+  uint64_t SliceId() const { return slice_id_.load(std::memory_order_acquire); }
 
   bool IsFlushCompleted() const {
-    return flush_completion_state_->IsCompleted();
+    return flush_completed_.load(std::memory_order_acquire);
   }
 
   std::string UUID() const {
@@ -97,63 +115,45 @@ class SliceWriter : public std::enable_shared_from_this<SliceWriter> {
   }
 
  private:
+  friend class SliceWriterTestPeer;
+
   std::string ToStringUnlocked() const {
     return fmt::format(
         "(uuid: {}, chunk_range: [{}-{}], len: {}, slice_id: "
         "{}, flush_completed: {}, block_data_count: {})",
-        UUID(), chunk_offset_, (chunk_offset_ + len_), len_,
-        slice_id_state_->Get(),
-        (flush_completion_state_->IsCompleted() ? "true" : "false"),
-        block_datas_.size());
+        UUID(), chunk_offset_, (chunk_offset_ + len_), len_, SliceId(),
+        IsFlushCompleted(), block_datas_.size());
   }
 
   // Lookup only -- never creates. Returns nullptr if the block is absent.
   BlockData* FindBlockDataUnlocked(uint32_t block_index);
 
-  // Always creates a fresh BlockData (caller must have checked it is absent);
-  // the caller tracks the new index so the Write transaction can roll it back.
+  // The caller has checked that the block is absent.
   BlockData* CreateBlockDataUnlocked(uint32_t block_index,
                                      int32_t block_offset);
 
-  void FlushUpTo(int32_t written_len);  // caller holds write_flush_mutex_
-  void SubmitBlockUpload(uint64_t slice_id, uint32_t block_index,
-                         BlockData* block_data);
+  // Caller holds write_flush_mutex_ through barrier registration and removal.
+  void FlushUpTo(const ContextSPtr& ctx, int32_t written_len,
+                 std::vector<PendingBlockUpload>* out_uploads);
   static void HandleUploadCompletion(std::shared_ptr<FlushBarrier> barrier,
-                                     BlockData* block_data, std::string uuid,
-                                     std::string store_key, Status status);
+                                     BlockData* block_data, const BlockKey& key,
+                                     Status status);
   StatusCallback MakeFlushCompletion(StatusCallback cb);
+  bool TryPrepareSliceIdLocal();
   Status GetOrAllocateSliceId(ContextSPtr ctx, uint64_t* slice_id);
   std::map<uint32_t, BlockDataUPtr> TakeRemainingBlocks();
   static std::vector<FlushBarrier::BlockInfo> DescribeUploads(
       const std::map<uint32_t, BlockDataUPtr>& blocks);
-  void SubmitUploads(uint64_t slice_id,
+  void SubmitUploads(const ContextSPtr& ctx, uint64_t slice_id,
                      std::map<uint32_t, BlockDataUPtr> blocks);
   void DoFlush(StatusCallback cb);
 
-  struct SliceIdState {
-    uint64_t Get() const { return id.load(std::memory_order_acquire); }
-
-    bool Publish(uint64_t value) {
-      uint64_t expected = 0;
-      return id.compare_exchange_strong(expected, value,
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_acquire);
-    }
-
-    std::atomic<uint64_t> id{0};
-  };
-
-  // Kept separately from SliceWriter so a queued completion can record its
-  // delivery without retaining the writer or dereferencing it after teardown.
-  struct FlushCompletionState {
-    bool IsCompleted() const {
-      return completed.load(std::memory_order_acquire);
-    }
-
-    void MarkCompleted() { completed.store(true, std::memory_order_release); }
-
-    std::atomic_bool completed{false};
-  };
+  bool PublishSliceId(uint64_t value) {
+    uint64_t expected = 0;
+    return slice_id_.compare_exchange_strong(expected, value,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire);
+  }
 
   // --- immutable ---
   const SliceDataContext context_;
@@ -170,12 +170,10 @@ class SliceWriter : public std::enable_shared_from_this<SliceWriter> {
   bool flush_requested_{false};
   std::map<uint32_t, BlockDataUPtr> block_datas_;
 
-  std::shared_ptr<SliceIdState> slice_id_state_{
-      std::make_shared<SliceIdState>()};
+  std::atomic<uint64_t> slice_id_{0};
+  std::atomic<bool> flush_completed_{false};
   std::shared_ptr<FlushBarrier> flush_barrier_{
       std::make_shared<FlushBarrier>(context_.UUID())};
-  std::shared_ptr<FlushCompletionState> flush_completion_state_{
-      std::make_shared<FlushCompletionState>()};
 };
 
 using SliceWriterPtr = std::shared_ptr<SliceWriter>;
