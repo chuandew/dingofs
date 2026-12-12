@@ -17,6 +17,7 @@
 #include "blockcache/object/object.h"
 
 #include <brpc/reloadable_flags.h>
+#include <fmt/format.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
@@ -180,13 +181,31 @@ Future<Status> ObjectStorage::GetOnce(uint64_t fs_id, const std::string& key,
                      });
 }
 
+namespace internal {
+
+Status ObjectCompletionStatus(const blockaccess::GetObjectAsyncContext& ctx) {
+  if (ctx.status.ok() && ctx.actual_len != ctx.len) {
+    return Status::IoError(
+        fmt::format("short read key={}, expected={}, actual={}", ctx.origin_key,
+                    ctx.len, ctx.actual_len));
+  }
+  return ctx.status;
+}
+
+static Status ObjectCompletionStatus(
+    const blockaccess::PutObjectAsyncContext& ctx) {
+  return ctx.status;
+}
+
+}  // namespace internal
+
 template <typename Context, typename Submit>
 Future<Status> ObjectStorage::SubmitAsync(uint64_t fs_id,
                                           std::shared_ptr<Context> context,
                                           Submit submit) {
   ObjectCompletion completion;
   context->cb = [&completion](const std::shared_ptr<Context>& ctx) {
-    completion.Complete(ctx->status);
+    completion.Complete(internal::ObjectCompletionStatus(*ctx));
   };
 
   const Status status = co_await GetGlobalThreadPool()->Submit(

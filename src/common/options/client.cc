@@ -94,6 +94,9 @@ DEFINE_int32(vfs_completion_lane_shards, 0,
              "completion lane workers (0 selects 1-16 based on CPU count)");
 DEFINE_int32(vfs_blocking_lane_threads, 64,
              "number of blocking lane threads for sync RPCs");
+DEFINE_bool(
+    vfs_direct_block_store, false,
+    "bypass CacheBlockStore/bthread and submit directly to BlockAccesser");
 
 DEFINE_int32(vfs_read_executor_thread, 16, "number of read executor threads");
 DEFINE_validator(vfs_read_executor_thread, brpc::PassValidate);

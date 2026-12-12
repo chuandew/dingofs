@@ -21,6 +21,7 @@
 
 #include "client/vfs/common/read_buf_view.h"
 #include "common/block/block_handle.h"
+#include "common/blockaccess/accesser_common.h"
 #include "common/callback.h"
 #include "common/io_buffer.h"
 #include "common/status.h"
@@ -55,6 +56,13 @@ struct DeleteReq {
 class BlockStore {
  public:
   virtual ~BlockStore() = default;
+
+  virtual blockaccess::CallbackDomain GetCallbackDomain() const {
+    return blockaccess::CallbackDomain::kNormalWorker;
+  }
+
+  // A nested GET may wait for throttle capacity held by the PUT callback.
+  virtual bool MayHoldThrottleInCallback() const { return false; }
 
   virtual Status Start() = 0;
   virtual void Shutdown() = 0;

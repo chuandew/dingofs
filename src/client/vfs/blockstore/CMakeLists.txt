@@ -15,10 +15,12 @@
 add_library(vfs_block_store
     block_store_impl.cc
     block_store_access_log.cc
+    direct_block_store.cc
     fake_block_store.cc
 )
 target_compile_features(vfs_block_store PRIVATE cxx_std_20)
 target_link_libraries(vfs_block_store
+    vfs_lanes
     blockcache_api
     blockcache_object
     blockcache_common

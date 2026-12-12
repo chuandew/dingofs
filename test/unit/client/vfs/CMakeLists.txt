@@ -21,6 +21,8 @@ add_subdirectory(service)
 add_subdirectory(metasystem)
 
 add_library(test_vfs_impl
+  blockstore/test_direct_block_store.cc
+  blockstore/test_fake_poller_accesser.cc
   test_vfs_impl.cc
   test_client_session_lifecycle.cc
   test_operation_tracker.cc

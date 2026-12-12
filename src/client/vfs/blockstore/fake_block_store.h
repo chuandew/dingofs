@@ -52,8 +52,6 @@ class FakeBlockStore final : public BlockStore {
   bool EnableCache() const override;
 
  private:
-  void DoRangeAsync(const BlockHandle& handle, uint64_t offset, uint64_t length,
-                    ReadBufView dst, StatusCallback callback);
   VFSHub* hub_;
   const std::string uuid_;
   std::atomic<bool> started_{false};

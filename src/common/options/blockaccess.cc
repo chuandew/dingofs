@@ -60,6 +60,14 @@ DEFINE_int32(s3_sdk_max_retries, 0,
              "aws sdk internal max retries, 0 means disable sdk internal "
              "retry (retry is handled by the upper storage client)");
 
+DEFINE_bool(
+    use_fake_poller_accesser, false,
+    "use fixed-poller FakePollerAccesser simulating DAOS Per-EQ Reactor");
+DEFINE_int32(fake_poller_threads, 4,
+             "number of poller threads in FakePollerAccesser");
+DEFINE_uint32(fake_poller_latency_us, 0,
+              "simulated async completion latency in us for FakePollerAccesser "
+              "(0 = immediate)");
 DEFINE_bool(use_fake_block_access, false, "use fake block access");
 
 // throttle options

@@ -21,10 +21,12 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/blockaccess/accesser_common.h"
@@ -33,6 +35,7 @@
 #include "common/blockaccess/s3/aws/aws_s3_common.h"
 #include "common/blockaccess/s3/s3_accesser.h"
 #include "common/io_buffer.h"
+#include "common/metrics/blockaccess/block_accesser.h"
 #include "common/status.h"
 
 namespace dingofs {
@@ -68,6 +71,30 @@ class BlockAccesserImplTest : public ::testing::Test {
   std::string root_;
   std::unique_ptr<BlockAccesserImpl> accesser_;
 };
+
+TEST_F(BlockAccesserImplTest, StopWaitsUntilDetachedCallbackReturns) {
+  using namespace std::chrono_literals;
+  std::promise<void> entered, release;
+  auto resume = release.get_future();
+  std::atomic<bool> returned{false};
+  auto op = std::make_shared<DeleteObjectAsyncContext>("missing");
+  op->cb = [&](const auto&) {
+    entered.set_value();
+    resume.wait();
+    returned.store(true);
+  };
+  accesser_->AsyncDelete(op->origin_key, op);
+  entered.get_future().wait();
+  auto stop = std::async(std::launch::async, [&] {
+    EXPECT_TRUE(accesser_->Stop().ok());
+    EXPECT_TRUE(returned.load());
+  });
+  // Wait for Stop to actually seal admission before checking the drain.
+  while (accesser_->ContainerExist()) std::this_thread::yield();
+  EXPECT_EQ(stop.wait_for(10ms), std::future_status::timeout);
+  release.set_value();
+  EXPECT_EQ(stop.wait_for(5s), std::future_status::ready);
+}
 
 TEST(PutPayloadTest, SharesImmutableSegmentMetadata) {
   const std::string first = "hello";
@@ -119,6 +146,23 @@ TEST_F(BlockAccesserImplTest, SyncPutAcceptsSegmentedPayload) {
   std::string data;
   ASSERT_TRUE(accesser_->Get("multi_segment", &data).ok());
   EXPECT_EQ(data, first + second);
+}
+
+TEST_F(BlockAccesserImplTest, SyncGetCountsReturnedBytesAndFailedCalls) {
+  auto& metric = metrics::blockaccess::BlockMetric::GetInstance().read_block;
+  const auto errors = metric.eps.count.get_value();
+  const auto successes = metric.qps.count.get_value();
+  const auto bytes = metric.bps.count.get_value();
+  std::string data;
+  EXPECT_FALSE(accesser_->Get("missing", &data).ok());
+  EXPECT_EQ(metric.eps.count.get_value(), errors + 1);
+  EXPECT_EQ(metric.qps.count.get_value(), successes);
+
+  ASSERT_TRUE(accesser_->Put("key", PutPayload::Build({{"abcd", 4}})).ok());
+  ASSERT_TRUE(accesser_->Get("key", &data).ok());
+  EXPECT_EQ(data, "abcd");
+  EXPECT_EQ(metric.bps.count.get_value(), bytes + 4);
+  EXPECT_EQ(metric.qps.count.get_value(), successes + 1);
 }
 
 TEST_F(BlockAccesserImplTest, AsyncPutAcceptsSegmentedPayload) {
@@ -217,6 +261,24 @@ TEST_F(BlockAccesserImplTest, AsyncBatchDeleteFiresOriginCallback) {
 
 // An empty batch must short-circuit to OK and fire the callback synchronously
 // without touching the (unconnected) cluster handle.
+TEST(RadosAccesserTest, CompletionReleasedBeforeUpperCallback) {
+  auto ctx = std::make_shared<GetObjectAsyncContext>("key");
+  RadosAsyncIOUnit unit("key", ctx);
+  ASSERT_EQ(
+      rados_aio_create_completion(nullptr, nullptr, nullptr, &unit.completion),
+      0);
+  ASSERT_NE(unit.completion, nullptr);
+  bool called = false;
+  unit.callback = [&](RadosAsyncIOUnit* completed, int result) {
+    EXPECT_EQ(completed->completion, nullptr);
+    EXPECT_EQ(completed->ioctx, nullptr);
+    EXPECT_EQ(result, -ENOENT);
+    called = true;
+  };
+  unit.Complete(-ENOENT);
+  EXPECT_TRUE(called);
+}
+
 TEST(RadosAccesserTest, AsyncBatchDeleteEmptyKeys) {
   RadosOptions options;  // not connected; empty path must not touch cluster_
   RadosAccesser accesser(options);

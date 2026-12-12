@@ -435,13 +435,23 @@ Status RadosAccesser::BatchDelete(const std::list<std::string>& keys) {
   return s;
 }
 
-RadosAsyncIOUnit::~RadosAsyncIOUnit() {
+RadosAsyncIOUnit::~RadosAsyncIOUnit() { ReleaseRados(); }
+
+void RadosAsyncIOUnit::ReleaseRados() {
   if (completion) {
     rados_aio_release(completion);
+    completion = nullptr;
   }
   if (ioctx) {
     rados_ioctx_destroy(ioctx);
+    ioctx = nullptr;
   }
+}
+
+void RadosAsyncIOUnit::Complete(int result) {
+  // Both submission errors and asynchronous completions can trigger shutdown.
+  ReleaseRados();
+  callback(this, result);
 }
 
 static void CompleteCallback(rados_completion_t cb, void* arg) {
@@ -459,7 +469,7 @@ static void CompleteCallback(rados_completion_t cb, void* arg) {
                  << ", error: " << strerror(-err);
   }
 
-  io_unit->callback(io_unit, err);
+  io_unit->Complete(err);
 
   delete io_unit;
 }
@@ -475,7 +485,7 @@ void RadosAccesser::ExecuteAsyncOperation(
     LOG(ERROR) << "Failed to create ioctx, pool: " << options_.pool_name
                << ", key: " << io_unit->key << ", err: " << strerror(-err);
 
-    io_unit->callback(io_unit, err);
+    io_unit->Complete(err);
     return;
   }
 
@@ -484,7 +494,7 @@ void RadosAccesser::ExecuteAsyncOperation(
   if (err < 0) {
     LOG(ERROR) << "Failed to create completion, key: " << io_unit->key
                << ", err: " << strerror(-err);
-    io_unit->callback(io_unit, err);
+    io_unit->Complete(err);
     return;
   }
 
@@ -492,7 +502,7 @@ void RadosAccesser::ExecuteAsyncOperation(
   if (err < 0) {
     LOG(ERROR) << "Failed to async_op, key: " << io_unit->key
                << ", err: " << strerror(-err);
-    io_unit->callback(io_unit, err);
+    io_unit->Complete(err);
     return;
   }
 
@@ -637,11 +647,12 @@ struct RadosBatchDeleteNode {
 
 void FinalizeBatchDelete(RadosBatchDeleteCtx* agg) {
   int err = agg->first_err.load(std::memory_order_relaxed);
-  agg->user_ctx->status =
+  auto user_ctx = std::move(agg->user_ctx);
+  user_ctx->status =
       (err == 0) ? Status::OK() : Status::IoError(strerror(-err));
-  agg->user_ctx->cb(agg->user_ctx);
   DestroyIoctx(agg->ioctx);
   delete agg;
+  user_ctx->cb(user_ctx);
 }
 
 // remaining's acq_rel ordering carries the happens-before for first_err so the
@@ -688,8 +699,8 @@ void RadosAccesser::AsyncBatchDelete(
     LOG(ERROR) << "Failed to create ioctx for async batch delete, pool: "
                << options_.pool_name << ", err: " << strerror(-rc);
     context->status = Status::IoError("Failed to create ioctx");
-    context->cb(context);
     delete agg;
+    context->cb(context);
     return;
   }
 

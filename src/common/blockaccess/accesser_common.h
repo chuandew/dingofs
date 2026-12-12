@@ -33,7 +33,17 @@
 namespace dingofs {
 namespace blockaccess {
 
+enum class CallbackDomain : uint8_t {
+  kNormalWorker = 0,
+  kPollerSensitive = 1,
+};
+
 struct BlockAccesserThrottleOptions {
+  bool HasRateLimit() const {
+    return iopsTotalLimit || iopsReadLimit || iopsWriteLimit || bpsTotalMB ||
+           bpsReadMB || bpsWriteMB;
+  }
+
   uint64_t maxAsyncRequestInflightBytes{0};
   uint64_t iopsTotalLimit{0};
   uint64_t iopsReadLimit{0};

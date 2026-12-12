@@ -78,6 +78,8 @@ class BlockStoreImpl final : public BlockStore {
 
   ~BlockStoreImpl() override { Shutdown(); }
 
+  bool MayHoldThrottleInCallback() const override { return true; }
+
   Status Start() override;
 
   void Shutdown() override;
@@ -193,8 +195,8 @@ void BlockStoreImpl::Shutdown() {
 
 void BlockStoreImpl::RangeAsync(ContextSPtr ctx, RangeReq req,
                                 StatusCallback callback) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::RangeAsync", ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "BlockStoreImpl::RangeAsync", ctx);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -219,8 +221,8 @@ void BlockStoreImpl::RangeAsync(ContextSPtr ctx, RangeReq req,
 
 void BlockStoreImpl::PutAsync(ContextSPtr ctx, PutReq req,
                               StatusCallback callback) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::PutAsync", ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "BlockStoreImpl::PutAsync", ctx);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -256,8 +258,8 @@ void BlockStoreImpl::PutAsync(ContextSPtr ctx, PutReq req,
 
 void BlockStoreImpl::PrefetchAsync(ContextSPtr ctx, PrefetchReq req,
                                    StatusCallback callback) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::PrefetchAsync", ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "BlockStoreImpl::PrefetchAsync", ctx);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -279,8 +281,8 @@ void BlockStoreImpl::PrefetchAsync(ContextSPtr ctx, PrefetchReq req,
 
 void BlockStoreImpl::DeleteAsync(ContextSPtr ctx, DeleteReq req,
                                  StatusCallback callback) {
-  auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::DeleteAsync", ctx->GetTraceSpan());
+  auto span = hub_->GetTraceManager()->StartChildSpanFromContext(
+      "BlockStoreImpl::DeleteAsync", ctx);
 
   int64_t start_us = butil::cpuwide_time_us();
 

@@ -58,9 +58,13 @@ struct RadosAsyncIOUnit {
         async_context(std::move(CHECK_NOTNULL(delete_context))) {}
 
   ~RadosAsyncIOUnit();
+  void Complete(int result);
 
   RadosAsyncIOUnit(const RadosAsyncIOUnit&) = delete;
   RadosAsyncIOUnit& operator=(const RadosAsyncIOUnit&) = delete;
+
+ private:
+  void ReleaseRados();
 };
 
 class RadosAccesser : public Accesser {

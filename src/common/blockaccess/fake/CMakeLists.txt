@@ -14,6 +14,7 @@
 
 add_library(fake_accesser
     fake_accesser.cc
+    fake_poller_accesser.cc
 )
 
 target_link_libraries(fake_accesser

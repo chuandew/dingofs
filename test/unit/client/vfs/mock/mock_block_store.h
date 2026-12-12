@@ -28,6 +28,9 @@ namespace test {
 
 class MockBlockStore : public BlockStore {
  public:
+  MOCK_METHOD(blockaccess::CallbackDomain, GetCallbackDomain, (),
+              (const, override));
+  MOCK_METHOD(bool, MayHoldThrottleInCallback, (), (const, override));
   MOCK_METHOD(Status, Start, (), (override));
   MOCK_METHOD(void, Shutdown, (), (override));
   MOCK_METHOD(void, RangeAsync,

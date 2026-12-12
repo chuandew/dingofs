@@ -26,6 +26,7 @@
 
 #include "blockcache/api/memory.h"
 #include "client/vfs/blockstore/block_store_impl.h"
+#include "client/vfs/blockstore/direct_block_store.h"
 #include "client/vfs/blockstore/fake_block_store.h"
 #include "client/vfs/common/completion_lane.h"
 #include "client/vfs/common/helper.h"
@@ -48,6 +49,8 @@
 #include "common/blockaccess/prefix_block_accesser.h"
 #include "common/blockaccess/rados/rados_common.h"
 #include "common/directory.h"
+#include "common/options/blockaccess.h"
+#include "common/options/cache.h"
 #include "common/options/client.h"
 #include "common/status.h"
 #include "common/version.h"
@@ -177,9 +180,44 @@ VFSHubImpl::~VFSHubImpl() {
   }
 }
 
+static Status ValidateDirectBlockStore(
+    const blockaccess::BlockAccesserThrottleOptions& limits) {
+  if (FLAGS_vfs_use_fake_block_store)
+    return Status::InvalidParam(
+        "direct block store conflicts with vfs_use_fake_block_store");
+  if (blockaccess::FLAGS_use_fake_block_access)
+    return Status::InvalidParam(
+        "direct block store conflicts with use_fake_block_access");
+  if (blockcache::FLAGS_enable_cache && blockcache::FLAGS_cache_store != "none")
+    return Status::InvalidParam(
+        "direct block store requires enable_cache=false or cache_store=none");
+  if (!blockcache::FLAGS_cache_group.empty())
+    return Status::InvalidParam(
+        "direct block store requires an empty cache_group");
+  if (blockcache::FLAGS_enable_stage)
+    return Status::InvalidParam(
+        "direct block store requires enable_stage=false");
+  if (FLAGS_vfs_data_writeback || !FLAGS_vfs_data_writeback_suffix.empty())
+    return Status::InvalidParam(
+        "direct block store requires vfs_data_writeback=false and an empty "
+        "vfs_data_writeback_suffix");
+  if (limits.HasRateLimit() || limits.maxAsyncRequestInflightBytes)
+    return Status::InvalidParam(
+        "direct block store requires zero IOPS, bandwidth and inflight-byte "
+        "limits");
+  return Status::OK();
+}
+
 Status VFSHubImpl::Start(bool skip_mount) {
   CHECK(started_.load(std::memory_order_relaxed) == false)
       << "unexpected start";
+
+  blockaccess::FillThrottleOptionsFromGFlags(
+      &blockaccess_options_.throttle_options);
+  if (FLAGS_vfs_direct_block_store) {
+    DINGOFS_RETURN_NOT_OK(
+        ValidateDirectBlockStore(blockaccess_options_.throttle_options));
+  }
 
   // Arm teardown before creating any component: if Start() fails half-way, the
   // destructor's Stop() must still quiesce whatever came up.
@@ -331,7 +369,10 @@ Status VFSHubImpl::Start(bool skip_mount) {
 
   // block store
   {
-    if (FLAGS_vfs_use_fake_block_store) {
+    if (FLAGS_vfs_direct_block_store) {
+      block_store_ =
+          std::make_unique<DirectBlockStore>(this, block_accesser_.get());
+    } else if (FLAGS_vfs_use_fake_block_store) {
       block_store_ = std::make_unique<FakeBlockStore>(this, fs_info_.uuid);
     } else {
       block_store_ = NewBlockStore(this, fs_info_.uuid, fs_info_.id,
