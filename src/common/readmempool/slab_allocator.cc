@@ -18,6 +18,9 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <new>
+
 namespace dingofs {
 
 int SlabAllocator::BinIndex(size_t len) {
@@ -32,20 +35,50 @@ int SlabAllocator::BinIndex(size_t len) {
   return i;  // 0..4
 }
 
+size_t SlabAllocator::ShardCount(size_t total) {
+  // Limit the top blocks pinned by one sparse class and the total space
+  // retained by empty blocks across all classes.
+  const size_t top_block_budget = total / (2 * kMaxOrderBytes);
+  const size_t retention_budget =
+      total / 4 / (kNumSlabClasses * kSlabBlockBytes);
+  const size_t budget = std::min(top_block_budget, retention_budget);
+  size_t count = 1;
+  while (count < kMaxShards && count * 2 <= budget) count *= 2;
+  return count;
+}
+
 SlabAllocator::SlabAllocator(BuddyAllocator* buddy, uint8_t* base, size_t total)
-    : buddy_(buddy), base_(base) {
+    : buddy_(buddy),
+      base_(base),
+      shard_count_(ShardCount(total)),
+      shards_(std::make_unique<Shard[]>(shard_count_)),
+      num_blocks_(total >> kSlabBlockShift),
+      slab_owner_(std::make_unique<std::atomic<Slab*>[]>(num_blocks_)) {
   CHECK(buddy != nullptr && base != nullptr);
   CHECK_EQ(total % kSlabBlockBytes, 0u);
-  slab_owner_.assign(total >> kSlabBlockShift, nullptr);
-  for (int i = 0; i < kNumSlabClasses; ++i) {
-    bins_[i].region_bytes = static_cast<uint32_t>(kMinOrderBytes << i);
+  for (size_t i = 0; i < shard_count_; ++i) {
+    for (int bi = 0; bi < kNumSlabClasses; ++bi) {
+      shards_[i].bins[bi].region_bytes =
+          static_cast<uint32_t>(kMinOrderBytes << bi);
+    }
+  }
+  for (size_t i = 0; i < num_blocks_; ++i) {
+    slab_owner_[i].store(nullptr, std::memory_order_relaxed);
   }
 }
 
 SlabAllocator::~SlabAllocator() {
-  // The arena is freed as a whole on destruction; here we only reclaim Slab
-  // metadata to avoid leaks.
-  for (Slab* s : slab_owner_) delete s;
+  for (size_t i = 0; i < num_blocks_; ++i) {
+    delete slab_owner_[i].load(std::memory_order_relaxed);
+  }
+}
+
+size_t SlabAllocator::HomeShard() const {
+  if (shard_count_ == 1) return 0;
+  static std::atomic<uint32_t> next_id{0};
+  thread_local const uint32_t tid =
+      next_id.fetch_add(1, std::memory_order_relaxed);
+  return static_cast<size_t>(tid) & (shard_count_ - 1);
 }
 
 void SlabAllocator::PushPartial(Bin& bin, Slab* s) {
@@ -65,144 +98,159 @@ void SlabAllocator::RemovePartial(Bin& bin, Slab* s) {
   s->prev = s->next = nullptr;
 }
 
-uint64_t SlabAllocator::Allocate(size_t len, size_t* out_cap) {
-  int bi = BinIndex(len);
-  if (bi < 0) return kInvalid;
-  std::lock_guard<std::mutex> lk(mu_);
-  Bin& bin = bins_[bi];
-
-  bool created = false;
-  if (bin.partial == nullptr) {
-    // Take one 2MB block and carve it into regions.
-    uint64_t block_off = buddy_->Allocate(kSlabBlockOrder);
-    if (block_off == BuddyAllocator::kInvalid) return kInvalid;  // buddy full
-
-    Slab* s = new Slab;
-    s->block_off = block_off;
-    s->region_bytes = bin.region_bytes;
-    s->total = static_cast<uint32_t>(kSlabBlockBytes / bin.region_bytes);
-    s->free_cnt = s->total;
-    for (uint32_t i = 0; i < s->total; ++i) {
-      uint64_t roff = block_off + (static_cast<uint64_t>(i) * bin.region_bytes);
-      RegionNext(roff) = (i + 1 < s->total) ? (i + 1) : kRegNil;
-    }
-    s->free_head = 0;
-    slab_owner_[block_off >> kSlabBlockShift] = s;
-    PushPartial(bin, s);
-    created = true;  // a freshly created slab is used immediately, not a "retained empty block"
-  }
-
+uint64_t SlabAllocator::AllocFromBinLocked(Shard& shard, int bi,
+                                           bool just_created, size_t* out_cap) {
+  Bin& bin = shard.bins[bi];
   Slab* s = bin.partial;
-  // Only "reusing an existing retained empty slab" counts as consuming an empty
-  // (a freshly created one does not).
-  bool was_empty = !created && (s->free_cnt == s->total);
-  uint32_t idx = s->free_head;
-  uint64_t roff = s->block_off + (static_cast<uint64_t>(idx) * s->region_bytes);
+  const bool was_empty = s->free_cnt == s->total;
+  const uint64_t roff =
+      s->block_off + static_cast<uint64_t>(s->free_head) * s->region_bytes;
   s->free_head = RegionNext(roff);
   --s->free_cnt;
-  ++used_regions_;
-  if (was_empty) --bin.empty_count;             // no longer fully empty
-  if (s->free_cnt == 0) RemovePartial(bin, s);  // full, remove from partial
+  ++shard.used_regions;
+  shard.used_bytes += s->region_bytes;
+  if (!just_created && was_empty) {
+    --bin.empty_count;
+    --shard.retained_empty_blocks;
+  }
+  if (s->free_cnt == 0) RemovePartial(bin, s);
   *out_cap = s->region_bytes;
   return roff;
 }
 
+uint64_t SlabAllocator::Allocate(size_t len, size_t* out_cap) {
+  const int bi = BinIndex(len);
+  if (bi < 0) return kInvalid;
+
+  const size_t home = HomeShard();
+  {
+    Shard& shard = shards_[home];
+    std::lock_guard<std::mutex> lk(shard.mu);
+    Bin& bin = shard.bins[bi];
+    if (bin.partial != nullptr) {
+      return AllocFromBinLocked(shard, bi, false, out_cap);
+    }
+
+    const uint64_t block_off = buddy_->Allocate(kSlabBlockOrder);
+    if (block_off != BuddyAllocator::kInvalid) {
+      Slab* s = new (std::nothrow)
+          Slab(block_off, bin.region_bytes, static_cast<uint8_t>(home));
+      if (s == nullptr) {
+        buddy_->Free(block_off, kSlabBlockOrder);
+        return kInvalid;
+      }
+      for (uint32_t i = 0; i < s->total; ++i) {
+        const uint64_t roff =
+            block_off + static_cast<uint64_t>(i) * bin.region_bytes;
+        RegionNext(roff) = (i + 1 < s->total) ? i + 1 : kRegNil;
+      }
+      slab_owner_[block_off >> kSlabBlockShift].store(
+          s, std::memory_order_release);
+      ++shard.occupied_blocks;
+      PushPartial(bin, s);
+      return AllocFromBinLocked(shard, bi, true, out_cap);
+    }
+  }
+
+  // Buddy is exhausted. Borrow a region while holding only its owner's lock.
+  for (size_t k = 1; k < shard_count_; ++k) {
+    Shard& other = shards_[(home + k) & (shard_count_ - 1)];
+    std::lock_guard<std::mutex> lk(other.mu);
+    if (other.bins[bi].partial != nullptr) {
+      return AllocFromBinLocked(other, bi, false, out_cap);
+    }
+  }
+  return kInvalid;
+}
+
+void SlabAllocator::ReleaseEmptyBlockLocked(Shard& shard, Bin& bin, Slab* s) {
+  const uint64_t block_off = s->block_off;
+  RemovePartial(bin, s);
+  slab_owner_[block_off >> kSlabBlockShift].store(nullptr,
+                                                  std::memory_order_release);
+  --shard.occupied_blocks;
+  delete s;
+  buddy_->Free(block_off, kSlabBlockOrder);
+}
+
 size_t SlabAllocator::Free(uint64_t off) {
-  uint64_t block_off = off & ~(kSlabBlockBytes - 1);
-  std::lock_guard<std::mutex> lk(mu_);
-  Slab* s = slab_owner_[block_off >> kSlabBlockShift];
+  const uint64_t block_off = off & ~(kSlabBlockBytes - 1);
+  const uint64_t idx = block_off >> kSlabBlockShift;
+  Slab* s = idx < num_blocks_ ? slab_owner_[idx].load(std::memory_order_acquire)
+                              : nullptr;
   DCHECK(s != nullptr) << "Free off not in any slab: " << off;
   if (s == nullptr) return 0;
 
-  size_t region_bytes = s->region_bytes;  // capture before potential slab delete
-  uint32_t idx = static_cast<uint32_t>((off - block_off) / s->region_bytes);
-  bool was_full = (s->free_cnt == 0);
+  // The caller's live region pins the slab until we return it under this lock.
+  Shard& shard = shards_[s->shard_id];
+  std::lock_guard<std::mutex> lk(shard.mu);
+  const size_t region_bytes = s->region_bytes;
+  const bool was_full = s->free_cnt == 0;
   RegionNext(off) = s->free_head;
-  s->free_head = idx;
+  s->free_head = static_cast<uint32_t>((off - block_off) / region_bytes);
   ++s->free_cnt;
-  --used_regions_;
+  --shard.used_regions;
+  shard.used_bytes -= region_bytes;
 
-  Bin& bin = bins_[BinIndex(s->region_bytes)];
-  if (was_full) PushPartial(bin, s);  // recovered from full, re-insert into partial
-
-  if (s->free_cnt == s->total) {  // slab became fully empty
+  Bin& bin = shard.bins[BinIndex(region_bytes)];
+  if (was_full) PushPartial(bin, s);
+  if (s->free_cnt == s->total) {
     ++bin.empty_count;
     if (bin.empty_count > 1) {
-      // Already retain one empty slab -> return this one to buddy
-      // (hysteresis: keep at most 1).
-      RemovePartial(bin, s);
-      uint64_t bo = s->block_off;
-      slab_owner_[bo >> kSlabBlockShift] = nullptr;
-      delete s;
-      buddy_->Free(bo, kSlabBlockOrder);
+      ReleaseEmptyBlockLocked(shard, bin, s);
       --bin.empty_count;
+    } else {
+      ++shard.retained_empty_blocks;
     }
-    // else: retain this empty slab (stays in partial, reused by the next
-    // Allocate without touching buddy)
   }
   return region_bytes;
 }
 
 void SlabAllocator::DrainEmpty() {
-  std::lock_guard<std::mutex> lk(mu_);
-  for (Bin& bin : bins_) {
-    Slab* s = bin.partial;
-    while (s != nullptr) {
-      Slab* next = s->next;
-      if (s->free_cnt == s->total) {  // retained empty slab -> return to buddy
-        RemovePartial(bin, s);
-        uint64_t bo = s->block_off;
-        slab_owner_[bo >> kSlabBlockShift] = nullptr;
-        delete s;
-        buddy_->Free(bo, kSlabBlockOrder);
+  for (size_t i = 0; i < shard_count_; ++i) {
+    Shard& shard = shards_[i];
+    std::lock_guard<std::mutex> lk(shard.mu);
+    for (Bin& bin : shard.bins) {
+      Slab* s = bin.partial;
+      while (s != nullptr) {
+        Slab* next = s->next;
+        if (s->free_cnt == s->total) ReleaseEmptyBlockLocked(shard, bin, s);
+        s = next;
       }
-      s = next;
+      bin.empty_count = 0;
     }
-    bin.empty_count = 0;
+    shard.retained_empty_blocks = 0;
   }
 }
 
 bool SlabAllocator::OwnsBlock(uint64_t off) const {
-  // Lock-free read is safe for a "currently allocated off": the region is out,
-  // so its slab won't be reclaimed/cleared and the owner entry is stable; a
-  // concurrent thread can only write a different idx (a different slab).
-  uint64_t idx = off >> kSlabBlockShift;
-  if (idx >= slab_owner_.size()) return false;
-  return slab_owner_[idx] != nullptr;
+  const uint64_t idx = off >> kSlabBlockShift;
+  return idx < num_blocks_ &&
+         slab_owner_[idx].load(std::memory_order_acquire) != nullptr;
+}
+
+size_t SlabAllocator::SumShards(size_t Shard::*field) const {
+  size_t sum = 0;
+  for (size_t i = 0; i < shard_count_; ++i) {
+    const Shard& shard = shards_[i];
+    std::lock_guard<std::mutex> lk(shard.mu);
+    sum += shard.*field;
+  }
+  return sum;
 }
 
 size_t SlabAllocator::UsedRegions() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  return used_regions_;
+  return SumShards(&Shard::used_regions);
 }
 
 size_t SlabAllocator::OccupiedBytes() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  size_t blocks = 0;
-  for (Slab* s : slab_owner_) {
-    if (s != nullptr) ++blocks;  // one Slab == one 2MB block
-  }
-  return blocks * kSlabBlockBytes;
+  return SumShards(&Shard::occupied_blocks) * kSlabBlockBytes;
 }
 
-size_t SlabAllocator::UsedBytes() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  size_t bytes = 0;
-  for (Slab* s : slab_owner_) {
-    if (s != nullptr) {
-      bytes += static_cast<size_t>(s->total - s->free_cnt) * s->region_bytes;
-    }
-  }
-  return bytes;
-}
+size_t SlabAllocator::UsedBytes() const { return SumShards(&Shard::used_bytes); }
 
 size_t SlabAllocator::RetainedEmptyBytes() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  size_t bytes = 0;
-  for (const Bin& bin : bins_) {
-    bytes += static_cast<size_t>(bin.empty_count) * kSlabBlockBytes;
-  }
-  return bytes;
+  return SumShards(&Shard::retained_empty_blocks) * kSlabBlockBytes;
 }
 
 }  // namespace dingofs

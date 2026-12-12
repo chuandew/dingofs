@@ -81,6 +81,10 @@ DECLARE_uint32(vfs_meta_inode_attr_ttl_s);
 DECLARE_uint32(vfs_meta_dentry_cache_ttl_s);
 
 // vfs read
+DECLARE_bool(vfs_read_waiter_v2);
+DECLARE_uint32(vfs_read_mempool_max_waiters);
+DECLARE_uint32(vfs_read_mempool_wait_timeout_ms);
+
 DECLARE_int32(vfs_read_executor_thread);
 DECLARE_int32(vfs_read_max_retry_block_not_found);
 DECLARE_int64(vfs_read_buffer_total_mb);

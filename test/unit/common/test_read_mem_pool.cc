@@ -19,12 +19,14 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/readmempool/buddy_allocator.h"
@@ -266,6 +268,136 @@ TEST(ReadMemPoolTest, MixedSlabBuddyConservation) {
   EXPECT_EQ(slab->UsedRegions(), 0u);
   EXPECT_EQ(buddy->UsedBytes(), 0u);
   EXPECT_EQ(buddy->CountFree(kMaxOrder), top);
+}
+
+TEST(ReadMemPoolTest, SmallPoolMixedClassNoOom) {
+  ReadMemPool pool(64 * kMiB);
+  ASSERT_TRUE(pool.Valid());
+
+  std::array<ReadBuf, 16> live;
+  std::vector<std::thread> threads;
+  for (auto& buf : live) {
+    threads.emplace_back([&pool, &buf] { buf = pool.Allocate(4 * kKiB); });
+  }
+  for (auto& thread : threads) thread.join();
+  for (const auto& buf : live) ASSERT_TRUE(buf);
+  EXPECT_EQ(pool.SlabOccupiedBytes(), kSlabBlockBytes);
+
+  auto medium = pool.Allocate(8 * kKiB);
+  auto large = pool.Allocate(16 * kKiB);
+  auto direct = pool.Allocate(4 * kMiB);
+  EXPECT_TRUE(medium);
+  EXPECT_TRUE(large);
+  EXPECT_TRUE(direct);
+}
+
+static void CheckTopBlockAcrossThreads(size_t pool_size) {
+  ReadMemPool pool(pool_size);
+  ASSERT_TRUE(pool.Valid());
+  ReadBuf first, second;
+  std::thread([&] { first = pool.Allocate(4 * kKiB); }).join();
+  ASSERT_TRUE(first);
+  std::array<ReadBuf, 31> fillers;
+  for (auto& buf : fillers) {
+    buf = pool.Allocate(2 * kMiB);
+    ASSERT_TRUE(buf);
+  }
+  std::thread([&] { second = pool.Allocate(4 * kKiB); }).join();
+  ASSERT_TRUE(second);
+  for (auto& buf : fillers) buf.Reset();
+  pool.DrainIdle();
+  ASSERT_TRUE(pool.Allocate(64 * kMiB));
+
+  // Visit every potential home shard while the original regions stay live.
+  // A 256 MiB arena can still serve one large request with two pinned blocks.
+  std::array<ReadBuf, 2> more;
+  for (auto& buf : more) {
+    std::thread([&] { buf = pool.Allocate(4 * kKiB); }).join();
+    ASSERT_TRUE(buf);
+  }
+  const size_t expected_shards = pool_size / (2 * kMaxOrderBytes);
+  EXPECT_EQ(pool.SlabOccupiedBytes(), expected_shards * kSlabBlockBytes);
+}
+
+TEST(ReadMemPoolTest, SmallPool128MiBPreserves64MiBTopBlockAcrossThreads) {
+  CheckTopBlockAcrossThreads(128 * kMiB);
+}
+
+TEST(ReadMemPoolTest, Pool256MiBPreserves64MiBTopBlockAcrossShards) {
+  CheckTopBlockAcrossThreads(256 * kMiB);
+}
+
+TEST(ReadMemPoolTest, ShardedCrossShardFallbackAndAccounting) {
+  ReadMemPool pool(256 * kMiB);
+  ASSERT_TRUE(pool.Valid());
+  constexpr size_t kSize = 4 * kKiB;
+  std::array<std::vector<ReadBuf>, 2> live;
+  const size_t per_shard = pool.TotalSize() / live.size() / kSize;
+  std::vector<std::thread> threads;
+  for (auto& buffers : live) {
+    threads.emplace_back([&pool, &buffers, per_shard] {
+      buffers.reserve(per_shard);
+      for (size_t i = 0; i < per_shard; ++i) {
+        ReadBuf buf = pool.Allocate(kSize);
+        if (!buf) break;
+        buffers.push_back(std::move(buf));
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  for (const auto& buffers : live) ASSERT_EQ(buffers.size(), per_shard);
+  ASSERT_EQ(pool.SlabOccupiedBytes(), pool.TotalSize());
+  ASSERT_EQ(pool.BuddyUsedBytes(), pool.TotalSize());
+
+  // Leave exactly one free region at a time. This thread has one home shard,
+  // so refilling the hole in the other shard must use the fallback.
+  for (auto& buffers : live) {
+    auto& slot = buffers.back();
+    auto* address = slot.data();
+    slot.Reset();
+    EXPECT_EQ(pool.SlabRetainedEmptyBytes(), 0u);
+    EXPECT_EQ(pool.SlabUsedBytes(), pool.TotalSize() - kSize);
+    slot = pool.Allocate(kSize);
+    ASSERT_TRUE(slot);
+    EXPECT_EQ(slot.data(), address);
+    EXPECT_EQ(slot.capacity(), kSize);
+    EXPECT_EQ(pool.SlabUsedBytes(), pool.TotalSize());
+  }
+
+  for (auto& buffers : live) buffers.clear();
+  EXPECT_EQ(pool.SlabRetainedEmptyBytes(), live.size() * kSlabBlockBytes);
+  pool.DrainIdle();
+  EXPECT_EQ(pool.slab_for_test()->UsedRegions(), 0u);
+  EXPECT_EQ(pool.SlabOccupiedBytes(), 0u);
+  EXPECT_EQ(pool.BuddyUsedBytes(), 0u);
+}
+
+TEST(ReadMemPoolTest, ShardedMultiThread4KAllocFreeConservation) {
+  ReadMemPool pool(512 * kMiB);
+  ASSERT_TRUE(pool.Valid());
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 16; ++t) {
+    threads.emplace_back([&pool, t] {
+      std::mt19937 rng(1000 + t);
+      std::uniform_int_distribution<int> size_class(0, kNumSlabClasses - 1);
+      std::vector<ReadBuf> live;
+      for (int i = 0; i < 10000; ++i) {
+        if (live.empty() || (live.size() < 128 && (rng() & 1))) {
+          ReadBuf buf = pool.Allocate(kMinOrderBytes << size_class(rng));
+          ASSERT_TRUE(buf);
+          live.push_back(std::move(buf));
+        } else {
+          std::swap(live[rng() % live.size()], live.back());
+          live.pop_back();
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  pool.DrainIdle();
+  EXPECT_EQ(pool.BuddyUsedBytes(), 0u);
+  EXPECT_EQ(pool.SlabOccupiedBytes(), 0u);
+  EXPECT_EQ(pool.slab_for_test()->UsedRegions(), 0u);
 }
 
 // ---------------- P2 TLS ----------------

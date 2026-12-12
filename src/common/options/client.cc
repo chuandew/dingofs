@@ -82,6 +82,15 @@ DEFINE_validator(vfs_meta_dentry_cache_ttl_s, brpc::PassValidate);
 DEFINE_int32(vfs_flush_thread, 4, "number of background flush threads");
 DEFINE_validator(vfs_flush_thread, brpc::PassValidate);
 
+DEFINE_bool(vfs_read_waiter_v2, true,
+            "enable C++17 non-blocking ReadMemPool async backpressure and "
+            "immutable read slots");
+DEFINE_uint32(vfs_read_mempool_max_waiters, 4096,
+              "max queued async waiters when read mempool is above watermark");
+DEFINE_uint32(
+    vfs_read_mempool_wait_timeout_ms, 2000,
+    "absolute deadline in ms for read mempool async backpressure wait");
+
 DEFINE_int32(vfs_read_executor_thread, 16, "number of read executor threads");
 DEFINE_validator(vfs_read_executor_thread, brpc::PassValidate);
 

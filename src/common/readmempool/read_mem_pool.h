@@ -19,19 +19,48 @@
 
 #include <bvar/reducer.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
+#include <mutex>
 
 #include "common/readmempool/arena.h"
 #include "common/readmempool/buddy_allocator.h"
 #include "common/readmempool/read_buf.h"
 #include "common/readmempool/slab_allocator.h"
 #include "common/readmempool/tls_cache.h"
+#include "common/status.h"
 
 namespace dingofs {
+
+struct WaiterTicket {
+  std::atomic<bool> claimed{false};
+  std::chrono::steady_clock::time_point abs_deadline;
+  std::atomic<bool>* cancelled{nullptr};
+  size_t requested_bytes = 0;  // Zero preserves unbudgeted FIFO wakes.
+  std::function<void(Status)> wake_cb;
+
+ private:
+  friend class ReadMemPool;
+  // Protected by the owning pool's waiter_mutex_. Drain detaches the
+  // whole queue, so position is valid only until the pool stops.
+  ReadMemPool* owner = nullptr;
+  double watermark = 0;
+  std::list<std::shared_ptr<WaiterTicket>>::iterator position;
+};
+
+enum class WaitResult : uint8_t {
+  kProceedNow,
+  kEnqueued,
+  kCancelled,
+  kStopping,
+  kQueueFull,
+};
 
 // Read-path memory pool: exposes only Allocate(len) -> contiguous slot.
 // Routing: len <= kSlabMax -> slab (fixed regions, compresses internal frag);
@@ -54,6 +83,21 @@ class ReadMemPool {
   // Returns a contiguous slot with cap>=len, >=4K-aligned; empty ReadBuf on
   // exhaustion/oversize.
   ReadBuf Allocate(size_t len);
+
+  // Only an enqueued ticket waits for a callback. Capacity, cancellation and
+  // shutdown compete for the same claim and deliver outside the queue lock.
+  WaitResult TryEnqueueWaiter(double watermark,
+                              std::shared_ptr<WaiterTicket> ticket,
+                              size_t max_waiters);
+  bool CancelWaiter(const std::shared_ptr<WaiterTicket>& ticket,
+                    const Status& status);
+  void DrainAsyncWaiters(
+      const Status& status = Status::Abort("read mempool stopping"));
+  // Pass unused capacity on after a woken read has prepared its slots.
+  void RelayWaiters() { MaybeWakeWaiters(); }
+  size_t AsyncWaiterCount() const {
+    return waiter_count_.load(std::memory_order_relaxed);
+  }
 
   // External return entry (public, for the IOBuf deleter; frees by address
   // reverse-lookup).
@@ -117,7 +161,8 @@ class ReadMemPool {
   // Bytes the caller currently still holds and has not returned (release-lag
   // signal).
   int64_t OutstandingBytes() const {
-    return outstanding_bytes_.load(std::memory_order_relaxed);
+    return std::max<int64_t>(
+        0, outstanding_bytes_.load(std::memory_order_relaxed));
   }
 
   // Usage ratio for backpressure = outstanding / total. This is the demand the
@@ -176,8 +221,26 @@ class ReadMemPool {
   // Account a free.
   void OnFreed(size_t cap) {
     outstanding_bytes_.fetch_sub(static_cast<int64_t>(cap),
-                                 std::memory_order_relaxed);
+                                 std::memory_order_seq_cst);
+    MaybeWakeWaiters();
   }
+
+  double UsageRatioSeqCst() const {
+    const size_t total = TotalSize();
+    if (total == 0) return 0.0;
+    const int64_t used = outstanding_bytes_.load(std::memory_order_seq_cst);
+    return static_cast<double>(std::max<int64_t>(0, used)) / total;
+  }
+
+  void MaybeWakeWaiters();
+  using Waiters = std::list<std::shared_ptr<WaiterTicket>>;
+  void EraseWaiterLocked(WaiterTicket& ticket);
+
+  std::mutex waiter_mutex_;
+  Waiters waiters_;
+  bool stopping_ = false;
+  alignas(64) std::atomic<size_t> waiter_count_{0};
+  std::atomic<double> wake_watermark_{1.0};
 
   std::unique_ptr<Arena> arena_;
   std::unique_ptr<BuddyAllocator> buddy_;

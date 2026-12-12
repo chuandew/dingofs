@@ -17,10 +17,11 @@
 #ifndef DINGOFS_SRC_COMMON_READMEMPOOL_SLAB_ALLOCATOR_H_
 #define DINGOFS_SRC_COMMON_READMEMPOOL_SLAB_ALLOCATOR_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
-#include <vector>
 
 #include "common/readmempool/buddy_allocator.h"
 
@@ -39,8 +40,8 @@ inline constexpr int kSlabBlockShift = 21;             // log2(2MB)
 // (cross-class flow). The fixed block size makes "region off -> owning slab" an
 // O(1) mask+array lookup (see docs/designs/dingofs-read-mempool-impl.md section 5).
 //
-// P3: guarded by a single mutex (including buddy take/return); lock order is
-// fixed slab->buddy, so there is no deadlock.
+// Each shard protects its bins and counters. Take at most one shard lock at a
+// time, and acquire it before entering buddy.
 class SlabAllocator {
  public:
   static constexpr uint64_t kInvalid = ~0ULL;
@@ -58,9 +59,8 @@ class SlabAllocator {
   // kInvalid when exhausted.
   uint64_t Allocate(size_t len, size_t* out_cap);
 
-  // region off -> owning slab -> return region. When a slab becomes fully empty,
-  // **retain one empty slab** (hysteresis, avoids small-class alloc-then-free
-  // thrashing of 2MB blocks); only the 2nd empty slab returns its block to buddy.
+  // Return the region to its owning shard. Each bin retains one empty slab for
+  // reuse and returns any additional empty blocks to buddy.
   // Returns the freed region's byte size (so the facade can decrement outstanding).
   size_t Free(uint64_t off);
 
@@ -87,12 +87,22 @@ class SlabAllocator {
   static int BinIndex(size_t len);  // 0..4; returns -1 if len>kSlabMax
 
  private:
+  static constexpr size_t kMaxShards = 32;
+
   struct Slab {
+    Slab(uint64_t off, uint32_t size, uint8_t owner)
+        : block_off(off),
+          region_bytes(size),
+          total(static_cast<uint32_t>(kSlabBlockBytes / size)),
+          free_cnt(total),
+          shard_id(owner) {}
+
     uint64_t block_off;     // 2MB block start (2MB-aligned)
     uint32_t region_bytes;
     uint32_t total;         // total region count
     uint32_t free_cnt;
-    uint32_t free_head;     // intrusive free-list head (region index; kRegNil = empty)
+    uint32_t free_head = 0;  // first free region, or kRegNil when full
+    const uint8_t shard_id = 0;
     Slab* prev = nullptr;   // partial doubly-linked list
     Slab* next = nullptr;
   };
@@ -101,6 +111,15 @@ class SlabAllocator {
     uint32_t region_bytes = 0;
     Slab* partial = nullptr;  // list of slabs with free regions (incl. the retained empty slab)
     int empty_count = 0;       // number of fully-empty slabs in this bin (hysteresis keeps <=1)
+  };
+
+  struct alignas(64) Shard {
+    mutable std::mutex mu;
+    Bin bins[kNumSlabClasses];
+    size_t occupied_blocks = 0;
+    size_t used_bytes = 0;
+    size_t used_regions = 0;
+    size_t retained_empty_blocks = 0;
   };
 
   // The first 4 bytes of a region store the "next free region index" (intrusive list).
@@ -112,12 +131,19 @@ class SlabAllocator {
 
   void RemovePartial(Bin& bin, Slab* s);
 
+  static size_t ShardCount(size_t total);
+  size_t HomeShard() const;
+  uint64_t AllocFromBinLocked(Shard& shard, int bi, bool just_created,
+                              size_t* out_cap);
+  void ReleaseEmptyBlockLocked(Shard& shard, Bin& bin, Slab* s);
+  size_t SumShards(size_t Shard::*field) const;
+
   BuddyAllocator* buddy_;
   uint8_t* base_;
-  Bin bins_[kNumSlabClasses];
-  std::vector<Slab*> slab_owner_;  // idx = off>>kSlabBlockShift -> Slab* (null if not a slab block)
-  size_t used_regions_ = 0;
-  mutable std::mutex mu_;
+  const size_t shard_count_;
+  std::unique_ptr<Shard[]> shards_;
+  const size_t num_blocks_;
+  std::unique_ptr<std::atomic<Slab*>[]> slab_owner_;
 };
 
 }  // namespace dingofs

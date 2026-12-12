@@ -18,6 +18,9 @@
 
 #include <glog/logging.h>
 
+#include <utility>
+#include <vector>
+
 namespace dingofs {
 
 // Note: ReadBuf::Reset() is defined in read_buf.cc.
@@ -112,6 +115,107 @@ void ReadMemPool::ReleaseExternal(void* p) {
     int order = buddy_->OrderAt(off);  // capture before FreeBuddy mutates tags
     FreeBuddy(off, order);
     OnFreed(OrderBytes(order));
+  }
+}
+
+WaitResult ReadMemPool::TryEnqueueWaiter(double watermark,
+                                         std::shared_ptr<WaiterTicket> ticket,
+                                         size_t max_waiters) {
+  std::lock_guard<std::mutex> lock(waiter_mutex_);
+  if (stopping_) return WaitResult::kStopping;
+  if (ticket->owner || ticket->claimed.load() ||
+      (ticket->cancelled &&
+       ticket->cancelled->load(std::memory_order_seq_cst))) {
+    return WaitResult::kCancelled;
+  }
+
+  // Publish interest before sampling usage. OnFreed publishes capacity before
+  // sampling interest, so one side always observes the other.
+  waiter_count_.fetch_add(1, std::memory_order_seq_cst);
+  if (UsageRatioSeqCst() <= watermark) {
+    waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+    return WaitResult::kProceedNow;
+  }
+  if (waiters_.size() >= max_waiters) {
+    waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+    return WaitResult::kQueueFull;
+  }
+  if (waiters_.empty()) {
+    wake_watermark_.store(watermark, std::memory_order_seq_cst);
+  }
+  auto pos = waiters_.insert(waiters_.end(), std::move(ticket));
+  (*pos)->position = pos;
+  (*pos)->owner = this;
+  (*pos)->watermark = watermark;
+  return WaitResult::kEnqueued;
+}
+
+void ReadMemPool::EraseWaiterLocked(WaiterTicket& ticket) {
+  ticket.owner = nullptr;
+  waiters_.erase(ticket.position);
+  waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+  wake_watermark_.store(waiters_.empty() ? 1.0 : waiters_.front()->watermark,
+                        std::memory_order_seq_cst);
+}
+
+void ReadMemPool::MaybeWakeWaiters() {
+  if (waiter_count_.load(std::memory_order_seq_cst) == 0 ||
+      UsageRatioSeqCst() > wake_watermark_.load(std::memory_order_seq_cst)) {
+    return;
+  }
+  std::vector<std::shared_ptr<WaiterTicket>> ready;
+  {
+    std::lock_guard<std::mutex> lock(waiter_mutex_);
+    // Allow one read at the watermark, then charge each wake in this batch.
+    size_t reserved = 0;
+    while (!waiters_.empty()) {
+      const double limit =
+          waiters_.front()->watermark * static_cast<double>(TotalSize());
+      const size_t used = outstanding_bytes_.load(std::memory_order_seq_cst);
+      if (static_cast<double>(used) > limit) break;
+      if (reserved > 0 && static_cast<double>(used + reserved) > limit) break;
+      auto ticket = std::move(waiters_.front());
+      const bool claimed =
+          ticket->claimed.exchange(true, std::memory_order_acq_rel);
+      EraseWaiterLocked(*ticket);
+      if (!claimed) {
+        reserved += ticket->requested_bytes;
+        ready.push_back(std::move(ticket));
+      }
+    }
+  }
+  for (auto& ticket : ready) ticket->wake_cb(Status::OK());
+}
+
+bool ReadMemPool::CancelWaiter(const std::shared_ptr<WaiterTicket>& ticket,
+                               const Status& status) {
+  {
+    std::lock_guard<std::mutex> lock(waiter_mutex_);
+    if (stopping_ || !ticket || ticket->owner != this ||
+        ticket->claimed.exchange(true, std::memory_order_acq_rel)) {
+      return false;
+    }
+    EraseWaiterLocked(*ticket);
+  }
+  // Removing the front waiter may expose a higher watermark.
+  MaybeWakeWaiters();
+  ticket->wake_cb(status);
+  return true;
+}
+
+void ReadMemPool::DrainAsyncWaiters(const Status& status) {
+  Waiters drained;
+  {
+    std::lock_guard<std::mutex> lock(waiter_mutex_);
+    stopping_ = true;
+    drained.swap(waiters_);
+    waiter_count_.store(0, std::memory_order_relaxed);
+    wake_watermark_.store(1.0, std::memory_order_seq_cst);
+  }
+  for (auto& ticket : drained) {
+    if (!ticket->claimed.exchange(true, std::memory_order_acq_rel)) {
+      ticket->wake_cb(status);
+    }
   }
 }
 
