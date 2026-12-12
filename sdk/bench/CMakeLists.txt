@@ -70,3 +70,12 @@ target_link_libraries(mdtest_bench
         glog::glog
         Threads::Threads
 )
+
+add_executable(sdk_data_plane_bench sdk_data_plane_bench.cc)
+target_include_directories(sdk_data_plane_bench PRIVATE ${PROJECT_SOURCE_DIR}/sdk)
+target_link_libraries(sdk_data_plane_bench PRIVATE
+    dingofs_c
+    gflags::gflags
+    glog::glog
+    Threads::Threads
+)
