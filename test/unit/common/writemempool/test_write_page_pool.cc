@@ -14,12 +14,17 @@
  * limitations under the License.
  */
 
+#include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <sched.h>
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -41,6 +46,16 @@ class WritePagePoolTestPeer {
 
   static uint32_t OwnerShard(const WritePagePool* pool, const char* page) {
     return pool->OwnerShard(page);
+  }
+
+  static uint32_t Enter(WritePagePool* pool) {
+    return pool->EnterMaterializer();
+  }
+  static void Exit(WritePagePool* pool, uint32_t slot) {
+    pool->ExitMaterializer(slot);
+  }
+  static bool Blocked(WritePagePool* pool) {
+    return pool->materialization_blocked_.load();
   }
 
   static constexpr uint32_t NumShards() { return WritePagePool::kNumShards; }
@@ -340,6 +355,55 @@ TEST(WritePagePoolTest, ExactCrossThreadAllocateAndReleasePreservesInventory) {
 
   EXPECT_FALSE(short_allocation.load(std::memory_order_relaxed));
   EXPECT_EQ(WritePagePoolTestPeer::FreePages(pool.get()), kPageCount);
+}
+
+TEST(WritePagePoolTest, SameSlotEntrantsAcrossQuiesceEpochs) {
+  constexpr size_t kPages = 16;
+  auto pool = WritePagePool::Create(64, kPages);
+  ASSERT_NE(pool, nullptr);
+  const int cpu = sched_getcpu();
+  ASSERT_GE(cpu, 0);
+  std::atomic<bool> overflowed{false};
+  std::array<uint32_t, 2> slots;
+  auto run = std::async(std::launch::async, [&] {
+    std::atomic<int> entered{0};
+    std::vector<std::thread> workers;
+    for (size_t i = 0; i < slots.size(); ++i) {
+      workers.emplace_back([&, i] {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(cpu, &mask);
+        CHECK_EQ(sched_setaffinity(0, sizeof(mask), &mask), 0);
+        slots[i] = WritePagePoolTestPeer::Enter(pool.get());
+        ++entered;
+        while (!WritePagePoolTestPeer::Blocked(pool.get()))
+          std::this_thread::yield();
+        WritePagePoolTestPeer::Exit(pool.get(), slots[i]);
+      });
+    }
+    while (entered.load() != 2) std::this_thread::yield();
+    for (int i = 0; i < 8; ++i) {
+      workers.emplace_back([&] {
+        std::array<char*, kPages + 1> pages;
+        for (int epoch = 0; epoch < 100; ++epoch) {
+          const auto n = pool->RequireBatchExact(pages.data(), pages.size());
+          if (n > kPages) overflowed.store(true);
+          pool->ReleaseBatch(pages.data(), n);
+        }
+      });
+    }
+    for (auto& worker : workers) worker.join();
+  });
+  CHECK(run.wait_for(std::chrono::seconds(15)) == std::future_status::ready)
+      << "quiesce failed to drain";
+  run.get();
+  EXPECT_FALSE(overflowed.load());
+  EXPECT_EQ(slots[0], slots[1]);
+  std::array<char*, kPages> pages;
+  ASSERT_EQ(pool->RequireBatchExact(pages.data(), kPages), kPages);
+  EXPECT_EQ(std::set<char*>(pages.begin(), pages.end()).size(), kPages);
+  pool->ReleaseBatch(pages.data(), kPages);
+  EXPECT_EQ(WritePagePoolTestPeer::FreePages(pool.get()), kPages);
 }
 
 TEST(WritePagePoolTest, ExactReportsStableShortAfterQuiesce) {

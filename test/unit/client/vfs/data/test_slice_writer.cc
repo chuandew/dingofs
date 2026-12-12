@@ -103,10 +103,10 @@ class SliceWriterTest : public test::VFSTestBase {
         static_cast<size_t>(((static_cast<uint64_t>(chunk_offset) % page_size) +
                              static_cast<uint64_t>(size) + page_size - 1) /
                             page_size);
-    WritePageLease lease;
-    Status status = pool->Acquire(page_need, &lease);
+    WriteCredit credit;
+    Status status = pool->Reserve(page_need, &credit);
     if (!status.ok()) return status;
-    writer->Write(ctx_, buf, size, chunk_offset, &lease);
+    writer->Write(ctx_, buf, size, chunk_offset, &credit);
     return Status::OK();
   }
 
@@ -477,10 +477,10 @@ class SliceWriterSliceRelativeTest : public test::VFSTestBase {
         static_cast<size_t>(((static_cast<uint64_t>(chunk_offset) % page_size) +
                              static_cast<uint64_t>(size) + page_size - 1) /
                             page_size);
-    WritePageLease lease;
-    Status status = pool->Acquire(page_need, &lease);
+    WriteCredit credit;
+    Status status = pool->Reserve(page_need, &credit);
     if (!status.ok()) return status;
-    writer->Write(ctx_, buf, size, chunk_offset, &lease);
+    writer->Write(ctx_, buf, size, chunk_offset, &credit);
     return Status::OK();
   }
 
@@ -856,10 +856,10 @@ class SliceWriterStreamingTest : public test::VFSTestBase {
         static_cast<size_t>(((static_cast<uint64_t>(chunk_offset) % page_size) +
                              static_cast<uint64_t>(size) + page_size - 1) /
                             page_size);
-    WritePageLease lease;
-    Status status = pool->Acquire(page_need, &lease);
+    WriteCredit credit;
+    Status status = pool->Reserve(page_need, &credit);
     if (!status.ok()) return status;
-    writer->Write(ctx_, buf, size, chunk_offset, &lease);
+    writer->Write(ctx_, buf, size, chunk_offset, &credit);
     return Status::OK();
   }
 

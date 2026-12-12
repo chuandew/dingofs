@@ -14,9 +14,7 @@
  * limitations under the License.
  */
 
-#include "common/writemempool/write_page_lease.h"
-
-#include <glog/logging.h>
+#include "common/writemempool/write_credit.h"
 
 #include <utility>
 
@@ -24,39 +22,24 @@
 
 namespace dingofs {
 
-WritePageLease::~WritePageLease() { Reset(); }
+WriteCredit::~WriteCredit() { Reset(); }
 
-WritePageLease::WritePageLease(WritePageLease&& other) noexcept
+WriteCredit::WriteCredit(WriteCredit&& other) noexcept
     : pool_(std::exchange(other.pool_, nullptr)),
-      pages_(std::move(other.pages_)) {
-  other.pages_.clear();
-}
+      count_(std::exchange(other.count_, 0)) {}
 
-WritePageLease& WritePageLease::operator=(WritePageLease&& other) noexcept {
+WriteCredit& WriteCredit::operator=(WriteCredit&& other) noexcept {
   if (this == &other) return *this;
   Reset();
   pool_ = std::exchange(other.pool_, nullptr);
-  pages_ = std::move(other.pages_);
-  other.pages_.clear();
+  count_ = std::exchange(other.count_, 0);
   return *this;
 }
 
-void WritePageLease::Take(size_t count, char** pages) {
-  CHECK_LE(count, pages_.size());
-  if (count == 0) return;
-  CHECK_NOTNULL(pages);
-  for (size_t i = 0; i < count; ++i) {
-    pages[i] = pages_.back();
-    pages_.pop_back();
-  }
-}
-
-void WritePageLease::Reset() {
-  if (pool_ != nullptr && !pages_.empty()) {
-    pool_->Release(pages_.data(), pages_.size());
-  }
-  pages_.clear();
-  pool_ = nullptr;
+void WriteCredit::Reset() {
+  auto* pool = std::exchange(pool_, nullptr);
+  const size_t n = std::exchange(count_, 0);
+  if (pool != nullptr && n > 0) pool->ReleaseCredits(n);
 }
 
 }  // namespace dingofs

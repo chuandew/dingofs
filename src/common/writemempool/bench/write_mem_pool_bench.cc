@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -41,6 +42,10 @@ DEFINE_uint32(alloc_batches_per_release, 1,
               "Allocation batches accumulated before one ReleaseBatch; use 4 "
               "to model four 1MiB writes filling one 4MiB block.");
 DEFINE_uint64(page_size, 64 * 1024, "Page size in bytes.");
+DEFINE_double(
+    materialize_ratio, 1.0,
+    "Fraction [0.0, 1.0] of iterations that materialize physical pages "
+    "(e.g. 0.0625 models 4K hits in 64K pages); 1.0 materializes every batch.");
 DEFINE_bool(touch_pages, true, "Memset every acquired page.");
 DEFINE_string(implementation, "write_mem_pool",
               "write_mem_pool, write_page_pool, serialized_write_page_pool, "
@@ -54,7 +59,7 @@ DEFINE_bool(cross_thread_release, false,
 DEFINE_int64(pressure_free_pages, -1,
              "Pre-acquire pages so only this many remain free; -1 disables "
              "the exhaustion-pressure mode.");
-DEFINE_uint32(latency_sample_stride, 100,
+DEFINE_uint32(latency_sample_stride, 101,
               "Record every Nth allocation latency; 0 disables sampling.");
 
 namespace {
@@ -66,6 +71,14 @@ void PinToCpu(uint32_t cpu) {
   const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
   CHECK_EQ(rc, 0) << std::strerror(rc);
 }
+
+struct alignas(64) ThreadStats {
+  uint64_t hit_ops{0};
+  uint64_t materialized_ops{0};
+  uint64_t sampled_hits{0};
+  uint64_t sampled_materializes{0};
+  std::vector<uint64_t> acquire_latencies_ns;
+};
 
 struct alignas(64) TransferSlot {
   // 0: producer may fill pages; 1: callback may release pages.
@@ -80,6 +93,14 @@ int main(int argc, char** argv) {
   google::InitGoogleLogging(argv[0]);
   gflags::ParseCommandLineFlags(&argc, &argv, true);
 
+  if (FLAGS_implementation != "write_mem_pool" &&
+      FLAGS_materialize_ratio != 1.0) {
+    std::cerr << "--materialize_ratio must be 1.0 for --implementation="
+              << FLAGS_implementation << '\n';
+    return 1;
+  }
+  CHECK_GE(FLAGS_materialize_ratio, 0.0);
+  CHECK_LE(FLAGS_materialize_ratio, 1.0);
   CHECK_GT(FLAGS_threads, 0);
   CHECK_GT(FLAGS_iterations, 0);
   CHECK_GT(FLAGS_batch_pages, 0);
@@ -128,18 +149,19 @@ int main(int argc, char** argv) {
       CHECK_GE(static_cast<uint64_t>(FLAGS_pressure_free_pages),
                working_pages * FLAGS_inflight_batches)
           << "blocking WriteMemPool benchmark must leave enough pages for "
-             "every in-flight lease";
+             "every in-flight batch";
     }
     const size_t hold_count =
         static_cast<size_t>(pool_pages - FLAGS_pressure_free_pages);
     pressure_hold.resize(hold_count);
     size_t held = 0;
     if (write_mem_pool != nullptr) {
-      dingofs::WritePageLease lease;
+      dingofs::WriteCredit credit;
       const dingofs::Status status =
-          write_mem_pool->Acquire(hold_count, &lease);
+          write_mem_pool->Reserve(hold_count, &credit);
       CHECK(status.ok()) << status.ToString();
-      lease.Take(hold_count, pressure_hold.data());
+      CHECK(write_mem_pool->Allocate(&credit, pressure_hold.data(), hold_count)
+                .ok());
       held = hold_count;
     } else if (page_pool != nullptr) {
       held = page_pool->RequireBatch(pressure_hold.data(), hold_count);
@@ -156,7 +178,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> start{false};
   std::atomic<uint64_t> failures{0};
   std::atomic<uint64_t> successful_pages{0};
-  std::vector<std::vector<uint64_t>> acquire_latencies_ns(FLAGS_threads);
+  std::vector<ThreadStats> thread_stats(FLAGS_threads);
   std::vector<std::thread> workers;
   workers.reserve(FLAGS_threads * (FLAGS_cross_thread_release ? 2 : 1));
 
@@ -206,22 +228,31 @@ int main(int argc, char** argv) {
       if (FLAGS_pin_threads) {
         PinToCpu(thread);
       }
+      auto& stats = thread_stats[thread];
       uint64_t allocation_index = 0;
+      double materialize_fraction = 0.5;
       auto acquire_pages = [&](char** pages) {
-        const bool sample =
-            FLAGS_latency_sample_stride != 0 &&
-            allocation_index++ % FLAGS_latency_sample_stride == 0;
+        const bool sample = FLAGS_latency_sample_stride != 0 &&
+                            allocation_index % FLAGS_latency_sample_stride == 0;
         const auto begin = sample ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
         size_t acquired = 0;
+        bool hit = false;
         if (write_mem_pool != nullptr) {
-          dingofs::WritePageLease lease;
-          const dingofs::Status status =
-              write_mem_pool->Acquire(FLAGS_batch_pages, &lease);
-          if (status.ok()) {
-            lease.Take(FLAGS_batch_pages, pages);
-            acquired = FLAGS_batch_pages;
+          dingofs::WriteCredit credit;
+          auto status = write_mem_pool->Reserve(FLAGS_batch_pages, &credit);
+          materialize_fraction += FLAGS_materialize_ratio;
+          if (materialize_fraction >= 1.0) {
+            materialize_fraction -= 1.0;
+            if (status.ok()) {
+              status =
+                  write_mem_pool->Allocate(&credit, pages, FLAGS_batch_pages);
+              if (status.ok()) acquired = FLAGS_batch_pages;
+            }
+          } else {
+            hit = status.ok();
           }
+          if (!status.ok()) failures.fetch_add(1, std::memory_order_relaxed);
         } else if (page_pool != nullptr) {
           if (serialize_page_pool) {
             std::lock_guard<std::mutex> lock(page_pool_materialize_mutex);
@@ -237,12 +268,20 @@ int main(int argc, char** argv) {
           }
         }
         if (sample) {
-          acquire_latencies_ns[thread].push_back(
+          stats.acquire_latencies_ns.push_back(
               std::chrono::duration_cast<std::chrono::nanoseconds>(
                   std::chrono::steady_clock::now() - begin)
                   .count());
         }
-        if (acquired != FLAGS_batch_pages) {
+        if (acquired != 0) {
+          ++stats.materialized_ops;
+          stats.sampled_materializes += sample;
+        } else if (hit) {
+          ++stats.hit_ops;
+          stats.sampled_hits += sample;
+        }
+        ++allocation_index;
+        if (write_mem_pool == nullptr && acquired != FLAGS_batch_pages) {
           failures.fetch_add(1, std::memory_order_relaxed);
         }
         return acquired;
@@ -333,10 +372,11 @@ int main(int argc, char** argv) {
   const uint64_t allocation_requests =
       release_groups * FLAGS_alloc_batches_per_release;
   const uint64_t pages = release_groups * pages_per_release;
-  const double gib =
-      static_cast<double>(pages) * FLAGS_page_size / (1024.0 * 1024 * 1024);
   const uint64_t completed_pages =
       successful_pages.load(std::memory_order_relaxed);
+
+  const double gib = static_cast<double>(completed_pages) * FLAGS_page_size /
+                     (1024.0 * 1024 * 1024);
 
   if (write_mem_pool != nullptr) {
     write_mem_pool->Release(pressure_hold.data(), pressure_hold.size());
@@ -350,7 +390,14 @@ int main(int argc, char** argv) {
   }
 
   std::vector<uint64_t> latencies;
-  for (auto& thread_latencies : acquire_latencies_ns) {
+  uint64_t hit_ops = 0, materialized_ops = 0;
+  uint64_t sampled_hits = 0, sampled_materializes = 0;
+  for (const auto& stats : thread_stats) {
+    hit_ops += stats.hit_ops;
+    materialized_ops += stats.materialized_ops;
+    sampled_hits += stats.sampled_hits;
+    sampled_materializes += stats.sampled_materializes;
+    const auto& thread_latencies = stats.acquire_latencies_ns;
     latencies.insert(latencies.end(), thread_latencies.begin(),
                      thread_latencies.end());
   }
@@ -362,7 +409,7 @@ int main(int argc, char** argv) {
     return latencies[index];
   };
 
-  LOG(INFO) << "implementation=" << FLAGS_implementation
+  std::cout << "implementation=" << FLAGS_implementation
             << " threads=" << FLAGS_threads
             << " batch_pages=" << FLAGS_batch_pages
             << " alloc_batches_per_release=" << FLAGS_alloc_batches_per_release
@@ -379,13 +426,21 @@ int main(int argc, char** argv) {
             << " acquire_p95_ns=" << percentile_ns(95)
             << " acquire_p99_ns=" << percentile_ns(99)
             << " acquire_max_ns=" << (latencies.empty() ? 0 : latencies.back())
-            << " allocation_requests_per_sec=" << allocation_requests / seconds
+            << " materialize_ratio=" << FLAGS_materialize_ratio
+            << " hit_ops=" << hit_ops
+            << " materialized_ops=" << materialized_ops
+            << " actual_materialize_ratio="
+            << static_cast<double>(materialized_ops) / allocation_requests
+            << " sampled_hits=" << sampled_hits
+            << " sampled_materializes=" << sampled_materializes
+            << " materialized_pages=" << completed_pages
+            << " logical_ops_per_sec=" << allocation_requests / seconds
             << " release_groups_per_sec=" << release_groups / seconds
             << " ns_per_requested_page=" << seconds * 1e9 / pages
             << " ns_per_successful_page="
             << (completed_pages == 0 ? 0 : seconds * 1e9 / completed_pages)
             << " touched_gib_per_sec="
             << (FLAGS_touch_pages ? gib / seconds : 0)
-            << " allocation_failures=" << failures.load();
+            << " allocation_failures=" << failures.load() << '\n';
   return FLAGS_pressure_free_pages >= 0 || failures.load() == 0 ? 0 : 1;
 }

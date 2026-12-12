@@ -78,15 +78,15 @@ void ChunkWriter::Stop() {
   stopped_.store(true, std::memory_order_relaxed);
 }
 
-void ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
-                        int32_t chunk_offset, WritePageLease* lease) {
+Status ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
+                          int32_t chunk_offset, WriteCredit* credit) {
   CHECK(!stopped_.load(std::memory_order_relaxed));
-  CHECK_NOTNULL(lease);
+  CHECK_NOTNULL(credit);
   auto span = hub_->GetTraceManager()->StartChildSpan("ChunkWriter::Write",
                                                       ctx->GetTraceSpan());
 
   int64_t write_file_offset = chunk_.chunk_start + chunk_offset;
-  ChunkWriteInfo info(buf, size, chunk_offset, write_file_offset, lease);
+  ChunkWriteInfo info(buf, size, chunk_offset, write_file_offset, credit);
   Writer writer;
   writer.write_info = &info;
 
@@ -111,13 +111,13 @@ void ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
       VLOG(4) << fmt::format(
           "{} BufferWrite End, writer already done, writer: {}", UUID(),
           writer.ToString());
-      return;
+      return writer.status;
     }
 
     // only the first writer can go here
     Writer* last_writer = &writer;
 
-    std::vector<ChunkWriteInfo*> write_batch;
+    std::vector<Writer*> write_batch;
     CHECK(!writers_.empty());
 
     VLOG(4) << fmt::format("{} BufferWrite Get write_batch size: {}", UUID(),
@@ -129,7 +129,7 @@ void ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
       Writer* writer = *iter;
       CHECK_NOTNULL(writer);
 
-      write_batch.push_back(writer->write_info);
+      write_batch.push_back(writer);
 
       last_writer = writer;
 
@@ -140,14 +140,16 @@ void ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
 
     // TODO: merge write_batch by chunk_offset
     boost::range::sort(write_batch,
-                       [](const ChunkWriteInfo* a, const ChunkWriteInfo* b) {
-                         return a->chunk_offset < b->chunk_offset;
+                       [](const Writer* a, const Writer* b) {
+                         return a->write_info->chunk_offset <
+                                b->write_info->chunk_offset;
                        });
 
     {
       std::unique_lock<std::mutex> write_flush_lg(slice_mutex_);
 
-      for (const ChunkWriteInfo* write_info : write_batch) {
+      for (Writer* batch_writer : write_batch) {
+        const ChunkWriteInfo* write_info = batch_writer->write_info;
         VLOG(4) << fmt::format("{} BufferWrite batch write_info: {}", UUID(),
                                write_info->ToString());
 
@@ -156,9 +158,17 @@ void ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
 
         CHECK_NOTNULL(slice);
 
-        slice->Write(SpanScope::GetContext(span), write_info->buf,
-                     write_info->size, write_info->chunk_offset,
-                     write_info->lease);
+        const bool created = slice->Len() == 0;
+        batch_writer->status = slice->Write(
+            SpanScope::GetContext(span), write_info->buf, write_info->size,
+            write_info->chunk_offset, write_info->credit);
+        if (!batch_writer->status.ok()) {
+          if (created) {
+            CHECK_EQ(slice->Len(), 0);
+            slices_.erase(slice->Seq());
+          }
+          continue;
+        }
 
         if (slice->Len() == chunk_.chunk_size) {
           has_full = true;
@@ -189,6 +199,7 @@ void ChunkWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
   if (has_full) {
     TriggerFlush();
   }
+  return writer.status;
 }
 
 SliceWriter* ChunkWriter::GetSliceUnlocked(int32_t chunk_pos, int32_t size) {

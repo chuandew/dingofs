@@ -37,8 +37,8 @@ std::string PageData::ToString() const {
 
 void PageData::Write(ContextSPtr ctx, const char* buf, int32_t size,
                      int32_t page_offset) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan("PageData::Write",
-                                                         ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "PageData::Write", ctx);
 
   int32_t write_page_end = page_offset + size;
   VLOG(8) << fmt::format("{} Write Start page_range: [{}-{}], size: {}",

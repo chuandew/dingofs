@@ -16,7 +16,7 @@
 add_library(dingofs_write_mempool
     cpu_local.cc
     write_page_pool.cc
-    write_page_lease.cc
+    write_credit.cc
     write_mem_pool.cc
 )
 target_link_libraries(dingofs_write_mempool
@@ -28,10 +28,12 @@ target_link_libraries(dingofs_write_mempool
 
 add_executable(write_mem_pool_bench EXCLUDE_FROM_ALL
     bench/write_mem_pool_bench.cc
+    # The legacy benchmark uses MemoryPool, which dingofs_common does not build.
+    ${PROJECT_SOURCE_DIR}/src/cache/common/memory_pool.cc
 )
 target_link_libraries(write_mem_pool_bench
     dingofs_write_mempool
-    cache_common
+    dingofs_common
     glog::glog
     gflags::gflags
 )

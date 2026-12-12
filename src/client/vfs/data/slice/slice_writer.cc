@@ -16,6 +16,7 @@
 
 #include "client/vfs/data/slice/slice_writer.h"
 
+#include <absl/container/inlined_vector.h>
 #include <butil/iobuf.h>
 #include <butil/time.h>
 #include <fmt/format.h>
@@ -110,8 +111,8 @@ void SliceWriter::StartPrepareSliceId() {
 
 // --- Write with streaming upload ---
 
-void SliceWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
-                        int32_t chunk_offset, WritePageLease* lease) {
+Status SliceWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
+                          int32_t chunk_offset, WriteCredit* credit) {
   auto span = vfs_hub_->GetTraceManager()->StartChildSpan("SliceWriter::Write",
                                                           ctx->GetTraceSpan());
 
@@ -120,55 +121,83 @@ void SliceWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
                          UUID(), chunk_offset, end_in_chunk, size);
 
   CHECK_GT(size, 0);
-  CHECK_NOTNULL(lease);
+  CHECK_NOTNULL(credit);
   CHECK_EQ(chunk_offset, End()) << fmt::format(
       "{} Unexpected chunk offset: {}, End(): {}, chunk_offset_: {}",
       ToString(), chunk_offset, End(), chunk_offset_);
 
   const int32_t block_size = context_.block_size;
   const int32_t slice_internal_offset = chunk_offset - chunk_offset_;
-  const uint32_t block_index = slice_internal_offset / block_size;
-  const int32_t block_offset = slice_internal_offset % block_size;
-
-  struct BlockApply {
-    BlockData* block;
-    const char* buf;
-    int32_t size;
-    int32_t block_offset;
-  };
+  uint32_t block_index = slice_internal_offset / block_size;
+  int32_t block_offset = slice_internal_offset % block_size;
 
   {
     std::lock_guard<std::mutex> lg(write_flush_mutex_);
     CHECK(!flush_requested_) << fmt::format(
         "{} Write called after FlushAsync closed the write epoch", UUID());
 
-    std::vector<BlockApply> applies;
-    uint32_t bi = block_index;
-    int32_t bo = block_offset;
-    const char* p = buf;
-    int32_t remain_len = size;
-
-    // Admission happened before entering any writer lock. Phase 1 only
-    // transfers already-owned pages from the lease; it cannot wait or fail.
-    while (remain_len > 0) {
-      const int32_t write_size = std::min(remain_len, block_size - bo);
-      BlockData* block = FindBlockDataUnlocked(bi);
-      if (block == nullptr) {
-        block = CreateBlockDataUnlocked(bi, bo);
+    auto write_ctx = SpanScope::GetContext(span, ctx);
+    const auto new_block_pages = [page_size = context_.page_size](
+                                     int32_t n, int32_t offset) {
+      return (static_cast<size_t>(offset % page_size) + n + page_size - 1) /
+             page_size;
+    };
+    if (size <= block_size - block_offset) {
+      auto* block = FindBlockDataUnlocked(block_index);
+      if (block) {
+        DINGOFS_RETURN_NOT_OK(block->ReservePages(size, block_offset, credit));
+      } else {
+        const size_t need = new_block_pages(size, block_offset);
+        CHECK_GT(need, 0);
+        absl::InlinedVector<char*, 64> allocated(need);
+        DINGOFS_RETURN_NOT_OK(vfs_hub_->GetWriteMemPool()->Allocate(
+            credit, allocated.data(), need));
+        block = CreateBlockDataUnlocked(block_index, block_offset);
+        block->AttachPages(size, block_offset, allocated.data(), need);
+      }
+      block->ApplyWrite(write_ctx, buf, size, block_offset);
+    } else {
+      struct BlockSpan {
+        uint32_t index;
+        int32_t offset;
+        const char* buf;
+        int32_t size;
+        BlockData* block;
+        size_t missing;
+      };
+      absl::InlinedVector<BlockSpan, 16> spans;
+      size_t total_missing = 0;
+      for (int32_t remaining = size; remaining > 0; ++block_index) {
+        const int32_t n = std::min(remaining, block_size - block_offset);
+        auto* block = FindBlockDataUnlocked(block_index);
+        const size_t missing = block ? block->CountMissingPages(n, block_offset)
+                                     : new_block_pages(n, block_offset);
+        spans.push_back({block_index, block_offset, buf, n, block, missing});
+        total_missing += missing;
+        remaining -= n;
+        buf += n;
+        block_offset = 0;
       }
 
-      block->ReservePages(write_size, bo, lease);
-      applies.push_back({block, p, write_size, bo});
-
-      remain_len -= write_size;
-      p += write_size;
-      bo = 0;
-      ++bi;
-    }
-
-    for (const auto& apply : applies) {
-      apply.block->ApplyWrite(SpanScope::GetContext(span), apply.buf,
-                              apply.size, apply.block_offset);
+      // Allocate the entire write before changing any existing block.
+      absl::InlinedVector<char*, 64> allocated(total_missing);
+      if (total_missing > 0) {
+        DINGOFS_RETURN_NOT_OK(vfs_hub_->GetWriteMemPool()->Allocate(
+            credit, allocated.data(), total_missing));
+      }
+      char** cursor = allocated.data();
+      for (auto& block_span : spans) {
+        if (!block_span.block)
+          block_span.block =
+              CreateBlockDataUnlocked(block_span.index, block_span.offset);
+        if (block_span.missing > 0) {
+          block_span.block->AttachPages(block_span.size, block_span.offset,
+                                        cursor, block_span.missing);
+          cursor += block_span.missing;
+        }
+        block_span.block->ApplyWrite(write_ctx, block_span.buf, block_span.size,
+                                     block_span.offset);
+      }
     }
 
     const int32_t old_len = len_;
@@ -183,6 +212,7 @@ void SliceWriter::Write(ContextSPtr ctx, const char* buf, int32_t size,
 
   VLOG(4) << fmt::format("{} End writing chunk_range: [{}-{}], len: {}", UUID(),
                          chunk_offset, end_in_chunk, size);
+  return Status::OK();
 }
 
 // --- FlushUpTo: upload all blocks with end <= written_len ---

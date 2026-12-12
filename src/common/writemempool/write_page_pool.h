@@ -62,6 +62,7 @@ class WritePagePool {
 
  private:
   friend class WritePagePoolTestPeer;
+  friend class WriteMemPoolTestPeer;
 
   static constexpr uint32_t kNumShards = 32;
   static constexpr uint32_t kNil = UINT32_MAX;

@@ -28,9 +28,9 @@ namespace vfs {
 
 struct PageData {
   VFSHub* vfs_hub_{nullptr};
-  const uint32_t index{0};
-  const int32_t page_size{0};  // size of the page, used for validation
-  int32_t data_offset{0};      // validate data offset in page
+  uint32_t index{0};
+  int32_t page_size{0};    // size of the page, used for validation
+  int32_t data_offset{0};  // validate data offset in page
   int32_t data_len{0};
   char* page{nullptr};  // not owned, mem managed by page allocator
 
@@ -39,10 +39,8 @@ struct PageData {
       : vfs_hub_(vfs_hub),
         index(p_index),
         page_size(p_page_size),
-        page(p_page),
-        data_offset(p_data_offset) {}
-
-  ~PageData() = default;
+        data_offset(p_data_offset),
+        page(p_page) {}
 
   void Write(ContextSPtr ctx, const char* buf, int32_t size,
              int32_t page_offset);

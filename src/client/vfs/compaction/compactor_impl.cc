@@ -116,11 +116,11 @@ Status CompactorImpl::DoCompact(ContextSPtr ctx, Ino ino, int64_t chunk_index,
   // Reserve before allocating/filling the dense read buffer so a capacity miss
   // does not add heap pressure or backend read work.
   WriteMemPool* write_pool = vfs_hub_->GetWriteMemPool();
-  WritePageLease lease;
+  WriteCredit credit;
   DINGOFS_RETURN_NOT_OK(
-      write_pool->TryAcquire(CompactionPageNeed(offset_in_chunk, file_range.len,
+      write_pool->TryReserve(CompactionPageNeed(offset_in_chunk, file_range.len,
                                                 write_pool->GetPageSize()),
-                             &lease));
+                             &credit));
 
   ChunkReq req(ino, chunk_index, offset_in_chunk, file_range);
 
@@ -165,9 +165,10 @@ Status CompactorImpl::DoCompact(ContextSPtr ctx, Ino ino, int64_t chunk_index,
 
     auto writer = std::make_shared<SliceWriter>(ctx, vfs_hub_, offset_in_chunk);
 
-    writer->Write(SpanScope::GetContext(span),
-                  reinterpret_cast<const char*>(to_write.data()),
-                  static_cast<int32_t>(to_write_len), offset_in_chunk, &lease);
+    DINGOFS_RETURN_NOT_OK(writer->Write(
+        SpanScope::GetContext(span),
+        reinterpret_cast<const char*>(to_write.data()),
+        static_cast<int32_t>(to_write_len), offset_in_chunk, &credit));
     // Write copied everything into write-pool pages: hand the slot back before
     // the upload so another compaction can proceed.
     to_write.Reset();

@@ -17,12 +17,11 @@
 #ifndef DINGOFS_CLIENT_VFS_DATA_SLICE_BLOCK_DATA_H_
 #define DINGOFS_CLIENT_VFS_DATA_SLICE_BLOCK_DATA_H_
 
+#include <absl/container/inlined_vector.h>
 #include <fmt/format.h>
 
 #include <cstdint>
-#include <map>
 #include <memory>
-#include <vector>
 
 #include "client/vfs/data/slice/common.h"
 #include "client/vfs/data/slice/page_data.h"
@@ -48,20 +47,23 @@ class BlockData {
         block_index_(block_index),
         block_offset_(block_offset) {}
 
+  BlockData(const BlockData&) = delete;
+  BlockData& operator=(const BlockData&) = delete;
+
   ~BlockData() { FreePageData(); }
 
-  // Phase 1: ensure every page this write needs exists; allocate only, no
-  // memcpy, no len_ bump. Missing pages transfer from the caller's admitted
-  // lease, so this operation cannot fail after successful pool admission.
-  void ReservePages(int32_t size, int32_t block_offset, WritePageLease* lease);
+  size_t CountMissingPages(int32_t size, int32_t block_offset) const;
+  void AttachPages(int32_t size, int32_t block_offset, char* const* pages,
+                   size_t count);
+  [[nodiscard]] Status ReservePages(int32_t size, int32_t block_offset,
+                                    WriteCredit* credit);
 
-  // Phase 2: memcpy buf into already-reserved pages and bump
-  // block_offset_/len_. Precondition: ReservePages covering this range already
-  // succeeded -- this never allocates (CHECK-fails if a page is missing).
   void ApplyWrite(ContextSPtr ctx, const char* buf, int32_t size,
                   int32_t block_offset);
 
   IOBuffer ToIOBuffer() const;
+
+  const SliceDataContext& GetSliceContext() const { return context_; }
 
   uint32_t BlockIndex() const { return block_index_; }
 
@@ -86,10 +88,16 @@ class BlockData {
   }
 
  private:
+  friend class SliceWriterTestPeer;
+
   void FreePageData();
 
   // Lookup only -- never allocates. Returns nullptr if the page is absent.
   PageData* FindPageData(uint32_t page_index);
+
+  const PageData* FindPageData(uint32_t page_index) const;
+
+  void InsertPageData(PageData&& page);
 
   const SliceDataContext context_;
   VFSHub* vfs_hub_{nullptr};
@@ -97,7 +105,7 @@ class BlockData {
   const uint32_t block_index_;
   int32_t block_offset_{0};
   int32_t len_{0};
-  std::map<uint32_t, PageDataUPtr> pages_;  // page_index -> PageData
+  absl::InlinedVector<PageData, 4> pages_;  // sorted by page index
 };
 
 using BlockDataUPtr = std::unique_ptr<BlockData>;

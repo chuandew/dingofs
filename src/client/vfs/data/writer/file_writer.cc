@@ -147,11 +147,11 @@ Status FileWriter::Write(ContextSPtr ctx, const char* buf, uint64_t size,
     // Capacity admission is the only blocking point and happens before any
     // ChunkWriter/SliceWriter lock. One extra page covers worst-case
     // unaligned boundaries; unused pages return through the lease.
-    WritePageLease lease;
-    s = pool->Acquire(PageNeed(static_cast<uint64_t>(chunk_offset),
+    WriteCredit credit;
+    s = pool->Reserve(PageNeed(static_cast<uint64_t>(chunk_offset),
                                static_cast<uint64_t>(write_size),
                                static_cast<uint64_t>(pool->GetPageSize())),
-                      &lease);
+                      &credit);
     if (!s.ok()) break;
 
     // Acquire may have waited while flush or shutdown changed writer state.
@@ -166,8 +166,9 @@ Status FileWriter::Write(ContextSPtr ctx, const char* buf, uint64_t size,
     if (!s.ok()) break;
 
     ChunkWriter* chunk = GetOrCreateChunkWriter(chunk_index);
-    chunk->Write(SpanScope::GetContext(span), pos, write_size, chunk_offset,
-                 &lease);
+    s = chunk->Write(SpanScope::GetContext(span), pos, write_size,
+                     chunk_offset, &credit);
+    if (!s.ok()) break;
 
     // Publish every independently flushable chunk before the next Acquire can
     // block. Pressure flush uses these generations as its dirty predicate.

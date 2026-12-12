@@ -31,7 +31,7 @@
 #include "bvar/reducer.h"
 #include "bvar/status.h"
 #include "common/status.h"
-#include "common/writemempool/write_page_lease.h"
+#include "common/writemempool/write_credit.h"
 #include "common/writemempool/write_page_pool.h"
 #include "common/writemempool/write_pressure_observer.h"
 
@@ -48,18 +48,18 @@ class WriteMemPool {
   // FIFO, exact-capacity admission. The caller blocks without holding any
   // FileWriter/ChunkWriter/SliceWriter lock until all requested pages can be
   // granted, the pool closes, or an internal allocator invariant breaks.
-  Status Acquire(size_t count, WritePageLease* lease);
+  [[nodiscard]] Status Reserve(size_t count, WriteCredit* credit);
 
   // Non-blocking exact admission for best-effort work such as compaction.
   // It never bypasses queued FIFO waiters.
-  Status TryAcquire(size_t count, WritePageLease* lease);
+  [[nodiscard]] Status TryReserve(size_t count, WriteCredit* credit);
 
-  // Returns exactly count pairwise-distinct pages previously transferred from
-  // a lease. Valid leases may still call Release after Close.
+  [[nodiscard]] Status Allocate(WriteCredit* credit, char** pages,
+                                size_t count);
   void Release(char* const* pages, size_t count);
+  bool Owns(const WriteCredit& credit) const { return credit.pool_ == this; }
 
-  // Stops admission and wakes every ungranted Acquire with Status::Stop.
-  // Existing leases and page owners remain valid and must release normally.
+  // Existing credits and allocated pages remain valid after admission closes.
   void Close();
 
   // Registering requires no observer to be installed. Clearing prevents new
@@ -82,6 +82,7 @@ class WriteMemPool {
 
  private:
   friend class WriteMemPoolTestPeer;
+  friend class WriteCredit;
   enum class AdmissionResult : uint8_t {
     kGranted,
     kUnavailable,
@@ -109,9 +110,10 @@ class WriteMemPool {
   bool ReserveContendedLocked(size_t count);
   void ClearContendedLocked();
   bool GrantWaitersLocked();
-  Status AcquireSlow(size_t count, WritePageLease* lease);
-  Status MaterializeLease(size_t count, WritePageLease* lease);
-  void BreakPool(size_t reserved_count);
+  [[nodiscard]] Status ReserveSlow(size_t count, WriteCredit* credit);
+  void ReleaseCredits(size_t count) { ReleaseAdmission(count); }
+  void ReleaseAdmission(size_t count);
+  void BreakPool();
   void NotifyPressure();
   static size_t AvailablePages(uint64_t state) {
     return static_cast<size_t>(state & kAvailableMask);

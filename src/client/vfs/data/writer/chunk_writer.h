@@ -48,18 +48,18 @@ struct ChunkWriteInfo {
   const int32_t end_chunk_offset{0};
   const int64_t file_offset{0};
   const int64_t end_file_offset{0};
-  WritePageLease* lease{nullptr};
+  WriteCredit* credit{nullptr};
 
   explicit ChunkWriteInfo(const char* _buf, int32_t _size,
                           int32_t _chunk_offset, int64_t _file_offset,
-                          WritePageLease* _lease)
+                          WriteCredit* _credit)
       : buf(_buf),
         size(_size),
         chunk_offset(_chunk_offset),
         end_chunk_offset(_chunk_offset + size),
         file_offset(_file_offset),
         end_file_offset(_file_offset + size),
-        lease(_lease) {}
+        credit(_credit) {}
 
   std::string ToString() const {
     return fmt::format(
@@ -81,8 +81,8 @@ class ChunkWriter {
 
   // chunk_offset is relative to the chunk. The caller must admit sufficient
   // pages and must not call after Stop(); contract violations CHECK-fail.
-  void Write(ContextSPtr ctx, const char* buf, int32_t size,
-             int32_t chunk_offset, WritePageLease* lease);
+  Status Write(ContextSPtr ctx, const char* buf, int32_t size,
+               int32_t chunk_offset, WriteCredit* credit);
 
   // All slice data can be flushed in concurrent, but commit must be in order.
   // If slice data is empty, the empty flush task must be submitted
@@ -117,6 +117,7 @@ class ChunkWriter {
     ChunkWriteInfo* write_info{nullptr};
     std::condition_variable cv;
     bool done{false};
+  Status status;
 
     std::string ToString() const {
       return fmt::format("(write_info: {}, done: {})", write_info->ToString(),

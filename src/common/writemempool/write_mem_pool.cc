@@ -104,25 +104,34 @@ void WriteMemPool::ClearContendedLocked() {
   }
 }
 
-Status WriteMemPool::MaterializeLease(size_t count, WritePageLease* lease) {
-  WritePageLease::Pages pages;
-  pages.resize(count);
-  const size_t allocated = page_pool_->RequireBatchExact(pages.data(), count);
-  if (allocated != count) {
-    if (allocated != 0) {
-      page_pool_->ReleaseBatch(pages.data(), allocated);
-    }
-    BreakPool(count);
-    return Status::Internal(
-        "write page allocator violated exact admission reservation");
+Status WriteMemPool::Allocate(WriteCredit* credit, char** pages, size_t count) {
+  CHECK_NOTNULL(credit);
+  if (count == 0) {
+    DCHECK(credit->Empty() || credit->pool_ == this);
+    return Status::OK();
   }
-  *lease = WritePageLease(this, std::move(pages));
-  return Status::OK();
+  CHECK_EQ(credit->pool_, this);
+  CHECK_LE(count, credit->count_);
+  CHECK_NOTNULL(pages);
+  if ((admission_state_.load(std::memory_order_acquire) & kBroken) != 0) {
+    return Status::Internal("write page pool broken");
+  }
+
+  const size_t allocated = page_pool_->RequireBatchExact(pages, count);
+  if (allocated == count) {
+    credit->count_ -= count;
+    if (credit->Empty()) credit->pool_ = nullptr;
+    return Status::OK();
+  }
+  if (allocated != 0) page_pool_->ReleaseBatch(pages, allocated);
+  BreakPool();
+  return Status::Internal(
+      "write page allocator violated exact admission reservation");
 }
 
-Status WriteMemPool::Acquire(size_t count, WritePageLease* lease) {
-  CHECK_NOTNULL(lease);
-  CHECK(lease->Empty());
+Status WriteMemPool::Reserve(size_t count, WriteCredit* credit) {
+  CHECK_NOTNULL(credit);
+  CHECK(credit->Empty());
   if (count == 0) return Status::OK();
   if (count > capacity_pages_) {
     return Status::NoSpace("write request exceeds page pool capacity");
@@ -130,40 +139,40 @@ Status WriteMemPool::Acquire(size_t count, WritePageLease* lease) {
 
   switch (TryReserveFast(count)) {
     case AdmissionResult::kGranted:
-      return MaterializeLease(count, lease);
+      *credit = WriteCredit(this, count);
+      return Status::OK();
     case AdmissionResult::kClosed:
       acquire_stop_num_ << 1;
       return Status::Stop("write page pool closed");
     case AdmissionResult::kBroken:
       return Status::Internal("write page pool broken");
     case AdmissionResult::kUnavailable:
-      return AcquireSlow(count, lease);
+      return ReserveSlow(count, credit);
   }
   LOG(FATAL) << "unreachable admission result";
   return Status::Internal("unreachable admission result");
 }
 
-Status WriteMemPool::AcquireSlow(size_t count, WritePageLease* lease) {
+Status WriteMemPool::ReserveSlow(size_t count, WriteCredit* credit) {
   Waiter waiter(count);
   bool notify_first_waiter = false;
   std::unique_lock<std::mutex> lock(waiter_mutex_);
-  admission_state_.fetch_or(kContended, std::memory_order_acq_rel);
-
+  // BreakPool and Close publish terminal states under waiter_mutex_.
   const uint64_t state = admission_state_.load(std::memory_order_acquire);
   if ((state & kBroken) != 0) {
-    ClearContendedLocked();
     return Status::Internal("write page pool broken");
   }
   if ((state & kClosed) != 0) {
-    ClearContendedLocked();
     acquire_stop_num_ << 1;
     return Status::Stop("write page pool closed");
   }
 
+  admission_state_.fetch_or(kContended, std::memory_order_acq_rel);
   if (waiters_.empty() && ReserveContendedLocked(count)) {
     ClearContendedLocked();
     lock.unlock();
-    return MaterializeLease(count, lease);
+    *credit = WriteCredit(this, count);
+    return Status::OK();
   }
 
   notify_first_waiter = waiters_.empty();
@@ -188,12 +197,13 @@ Status WriteMemPool::AcquireSlow(size_t count, WritePageLease* lease) {
   }
   CHECK(waiter.result == Waiter::Result::kGranted);
   lock.unlock();
-  return MaterializeLease(count, lease);
+  *credit = WriteCredit(this, count);
+  return Status::OK();
 }
 
-Status WriteMemPool::TryAcquire(size_t count, WritePageLease* lease) {
-  CHECK_NOTNULL(lease);
-  CHECK(lease->Empty());
+Status WriteMemPool::TryReserve(size_t count, WriteCredit* credit) {
+  CHECK_NOTNULL(credit);
+  CHECK(credit->Empty());
   if (count == 0) return Status::OK();
   if (count > capacity_pages_) {
     return Status::NotFit("write request exceeds page pool capacity");
@@ -201,7 +211,8 @@ Status WriteMemPool::TryAcquire(size_t count, WritePageLease* lease) {
 
   switch (TryReserveFast(count)) {
     case AdmissionResult::kGranted:
-      return MaterializeLease(count, lease);
+      *credit = WriteCredit(this, count);
+      return Status::OK();
     case AdmissionResult::kClosed:
       return Status::Stop("write page pool closed");
     case AdmissionResult::kBroken:
@@ -235,6 +246,10 @@ void WriteMemPool::Release(char* const* pages, size_t count) {
 
   // Physical pages become reusable before admission capacity is published.
   page_pool_->ReleaseBatch(pages, count);
+  ReleaseAdmission(count);
+}
+
+void WriteMemPool::ReleaseAdmission(size_t count) {
   const uint64_t old =
       admission_state_.fetch_add(count, std::memory_order_acq_rel);
   CHECK_LE(AvailablePages(old) + count, capacity_pages_);
@@ -253,12 +268,12 @@ void WriteMemPool::Release(char* const* pages, size_t count) {
   }
 }
 
-void WriteMemPool::BreakPool(size_t reserved_count) {
+void WriteMemPool::BreakPool() {
   std::lock_guard<std::mutex> lock(waiter_mutex_);
   uint64_t state = admission_state_.load(std::memory_order_acquire);
   for (;;) {
-    CHECK_LE(AvailablePages(state) + reserved_count, capacity_pages_);
-    const uint64_t desired = (state + reserved_count) | kBroken | kContended;
+    if ((state & kBroken) != 0) return;
+    const uint64_t desired = state | kBroken | kContended;
     if (admission_state_.compare_exchange_weak(state, desired,
                                                std::memory_order_acq_rel,
                                                std::memory_order_acquire)) {

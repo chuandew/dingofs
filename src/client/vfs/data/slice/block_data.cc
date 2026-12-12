@@ -16,42 +16,61 @@
 
 #include "client/vfs/data/slice/block_data.h"
 
+#include <absl/container/inlined_vector.h>
 #include <butil/iobuf.h>
 #include <butil/time.h>
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstdint>
-#include <vector>
+#include <utility>
 
 namespace dingofs {
 namespace client {
 namespace vfs {
 
-#define METHOD_NAME() ("BlockData::" + std::string(__FUNCTION__))
+namespace {
+bool PageBeforeIndex(const PageData& page, uint32_t index) {
+  return page.index < index;
+}
+
+}  // namespace
 
 void BlockData::FreePageData() {
-  VLOG(6) << fmt::format("{} FreePageData, block_data: {}", UUID(), ToString());
-
-  std::vector<char*> pages;
+  absl::InlinedVector<char*, 64> pages;
   pages.reserve(pages_.size());
-  for (const auto& [page_index, page_data] : pages_) {
-    CHECK_NOTNULL(page_data->page);
-    pages.push_back(page_data->page);
-    VLOG(16) << fmt::format("{} Deallocating page at: {}", UUID(),
-                            Helper::Char2Addr(page_data->page));
+  for (const auto& page : pages_) {
+    pages.push_back(CHECK_NOTNULL(page.page));
   }
   pages_.clear();
   write_buffer_manager_->Release(pages.data(), pages.size());
 }
 
 PageData* BlockData::FindPageData(uint32_t page_index) {
-  auto iter = pages_.find(page_index);
-  return iter == pages_.end() ? nullptr : iter->second.get();
+  return const_cast<PageData*>(std::as_const(*this).FindPageData(page_index));
 }
 
-void BlockData::ReservePages(int32_t size, int32_t block_offset,
-                             WritePageLease* lease) {
+const PageData* BlockData::FindPageData(uint32_t page_index) const {
+  if (pages_.empty() || page_index > pages_.back().index) return nullptr;
+  if (page_index == pages_.back().index) return &pages_.back();
+  auto it = std::lower_bound(pages_.begin(), pages_.end(), page_index,
+                             PageBeforeIndex);
+  return it->index == page_index ? &*it : nullptr;
+}
+
+void BlockData::InsertPageData(PageData&& page) {
+  if (pages_.empty() || page.index > pages_.back().index) {
+    pages_.push_back(std::move(page));
+    return;
+  }
+  auto it = std::lower_bound(pages_.begin(), pages_.end(), page.index,
+                             PageBeforeIndex);
+  CHECK_NE(it->index, page.index);
+  pages_.insert(it, std::move(page));
+}
+
+size_t BlockData::CountMissingPages(int32_t size, int32_t block_offset) const {
   CHECK_GT(size, 0);
   CHECK_GE(block_offset, 0);
   CHECK_LE(block_offset + size, context_.block_size);
@@ -62,49 +81,53 @@ void BlockData::ReservePages(int32_t size, int32_t block_offset,
              "{} Reserve Illegal block_offset: {}, size: {}, block_data: {}",
              UUID(), block_offset, size, ToString());
 
-  int32_t page_size = context_.page_size;
-  uint32_t page_index = block_offset / page_size;
-  int32_t page_offset = block_offset % page_size;
-  int32_t remain_len = size;
-  std::vector<uint32_t> missing_indexes;
-  while (remain_len > 0) {
-    int32_t write_size = std::min(remain_len, page_size - page_offset);
-    if (FindPageData(page_index) == nullptr) {
-      missing_indexes.push_back(page_index);
-    }
-    remain_len -= write_size;
-    page_offset = 0;
-    ++page_index;
+  const int32_t page_size = context_.page_size;
+  const uint32_t first = block_offset / page_size;
+  const uint32_t last = (block_offset + size - 1) / page_size;
+  size_t missing = 0;
+  for (uint32_t index = first; index <= last; ++index) {
+    if (!FindPageData(index)) ++missing;
   }
-
-  if (missing_indexes.empty()) return;
-  std::vector<char*> allocated(missing_indexes.size());
-  lease->Take(allocated.size(), allocated.data());
-  const uint32_t first_page_index =
-      static_cast<uint32_t>(block_offset / page_size);
-  const int32_t first_page_offset = block_offset % page_size;
-  for (size_t i = 0; i < allocated.size(); ++i) {
-    const uint32_t new_page_index = missing_indexes[i];
-    auto [iter, inserted] = pages_.emplace(
-        new_page_index,
-        std::make_unique<PageData>(
-            vfs_hub_, new_page_index, context_.page_size, allocated[i],
-            new_page_index == first_page_index ? first_page_offset : 0));
-    CHECK(inserted);
-    VLOG(12) << fmt::format("{} Reserved new page_data: {} for page index: {}",
-                            UUID(), iter->second->ToString(), new_page_index);
-  }
+  return missing;
 }
 
-// INVARIANT: ApplyWrite must be infallible. All capacity admission happens
-// before writer locks, and ReservePages only transfers owned pages. This split
-// remains safe because writes are append-only (SliceWriter gates on
-// CHECK_EQ(chunk_offset, End())). If random overwrite is added, revisit the
-// PageData contiguity contract before allowing a partial phase-2 apply.
+void BlockData::AttachPages(int32_t size, int32_t block_offset,
+                            char* const* pages, size_t count) {
+  CHECK_GT(size, 0);
+  CHECK_GE(block_offset, 0);
+  CHECK_LE(block_offset + size, context_.block_size);
+  const int32_t page_size = context_.page_size;
+  const uint32_t first = block_offset / page_size;
+  const uint32_t last = (block_offset + size - 1) / page_size;
+  size_t attached = 0;
+  for (uint32_t index = first; index <= last; ++index) {
+    if (FindPageData(index)) continue;
+    CHECK_LT(attached, count);
+    InsertPageData(PageData(vfs_hub_, index, page_size, pages[attached++],
+                            index == first ? block_offset % page_size : 0));
+  }
+  CHECK_EQ(attached, count);
+}
+
+Status BlockData::ReservePages(int32_t size, int32_t block_offset,
+                               WriteCredit* credit) {
+  CHECK_NOTNULL(credit);
+  const size_t missing = CountMissingPages(size, block_offset);
+  if (missing == 0) {
+    DCHECK(credit->Empty() || write_buffer_manager_->Owns(*credit));
+    return Status::OK();
+  }
+  absl::InlinedVector<char*, 64> allocated(missing);
+  DINGOFS_RETURN_NOT_OK(
+      write_buffer_manager_->Allocate(credit, allocated.data(), missing));
+  AttachPages(size, block_offset, allocated.data(), missing);
+  return Status::OK();
+}
+
 void BlockData::ApplyWrite(ContextSPtr ctx, const char* buf, int32_t size,
                            int32_t block_offset) {
-  auto span = vfs_hub_->GetTraceManager()->StartChildSpan(
-      "BlockData::ApplyWrite", ctx->GetTraceSpan());
+  auto span = vfs_hub_->GetTraceManager()->StartChildSpanFromContext(
+      "BlockData::ApplyWrite", ctx);
 
   CHECK_GT(size, 0);
   CHECK_GE(block_offset, 0);
@@ -122,14 +145,14 @@ void BlockData::ApplyWrite(ContextSPtr ctx, const char* buf, int32_t size,
   const char* buf_pos = buf;
   int32_t remain_len = size;
 
+  auto page_ctx = SpanScope::GetContext(span, ctx);
   // Every page was reserved already -- FindPageData must hit. No allocation.
   while (remain_len > 0) {
     int32_t write_size = std::min(remain_len, page_size - page_offset);
     PageData* page_data = FindPageData(page_index);
     CHECK_NOTNULL(page_data);
 
-    page_data->Write(SpanScope::GetContext(span), buf_pos, write_size,
-                     page_offset);
+    page_data->Write(page_ctx, buf_pos, write_size, page_offset);
 
     remain_len -= write_size;
     buf_pos += write_size;
@@ -154,18 +177,18 @@ IOBuffer BlockData::ToIOBuffer() const {
 
   int32_t remain_len = len_;
 
-  for (const auto& [page_index, page_data_ptr] : pages_) {
-    CHECK_NOTNULL(page_data_ptr->page);
+  for (const auto& page_data : pages_) {
+    CHECK_NOTNULL(page_data.page);
 
-    int32_t data_size = page_data_ptr->data_len;
-    char* data_ptr = page_data_ptr->page + page_data_ptr->data_offset;
+    int32_t data_size = page_data.data_len;
+    char* data_ptr = page_data.page + page_data.data_offset;
 
     iobuf.append_user_data(data_ptr, data_size, NoopDeleter);
 
     remain_len -= data_size;
 
     VLOG(12) << fmt::format("{} Add page_data: {}, data_ptr: {} to IOBuffer",
-                            UUID(), page_data_ptr->ToString(),
+                            UUID(), page_data.ToString(),
                             Helper::Char2Addr(data_ptr));
   }
 
