@@ -31,6 +31,7 @@
 
 #include "common/block/block_key.h"
 #include "common/block/tensor_key.h"
+#include "common/blockaccess/bench/block_access_bench.h"
 #include "common/blockaccess/block_accesser.h"
 #include "common/blockaccess/daos/daos_accesser.h"
 #include "common/blockaccess/daos/daos_common.h"
@@ -680,6 +681,42 @@ TEST(DaosAccesserUnitTest, ReportsPollerSensitiveCallbackDomain) {
   DaosOptions opts;
   DaosAccesser accesser(opts);
   EXPECT_EQ(accesser.GetCallbackDomain(), CallbackDomain::kPollerSensitive);
+}
+
+TEST(DaosAccesserUnitTest, HistogramDistinguishesQuarterOctaves) {
+  LatencyHistogram histogram;
+  for (uint64_t us : {16, 20, 24, 28}) histogram.addLatency(us);
+  EXPECT_NEAR(histogram.getPercentile(25), std::pow(2, 4.25), 1e-9);
+  EXPECT_NEAR(histogram.getPercentile(50), std::pow(2, 4.5), 1e-9);
+  EXPECT_NEAR(histogram.getPercentile(75), std::pow(2, 4.75), 1e-9);
+  EXPECT_DOUBLE_EQ(histogram.getPercentile(100), 32.0);
+  histogram.addLatency(0);
+  histogram.addLatency(UINT64_MAX);
+  EXPECT_TRUE(histogram.getHistogramExceeded());
+}
+
+TEST(DaosAccesserUnitTest, BenchSlotsRecycleAcrossConcurrentCompletions) {
+  for (uint32_t depth : {1u, 63u, 64u, 65u, 257u}) {
+    detail::FreeSlots slots(depth);
+    uint32_t index;
+    for (int round = 0; round < 3; ++round) {
+      std::vector<bool> seen(depth);
+      for (uint32_t i = 0; i < depth; ++i) {
+        ASSERT_TRUE(slots.TryPop(&index));
+        ASSERT_LT(index, depth);
+        EXPECT_FALSE(seen[index]);
+        seen[index] = true;
+      }
+      EXPECT_FALSE(slots.TryPop(&index));
+      std::vector<std::thread> callbacks;
+      for (uint32_t t = 0; t < 4; ++t) {
+        callbacks.emplace_back([&, t] {
+          for (uint32_t i = t; i < depth; i += 4) slots.Push(i);
+        });
+      }
+      for (auto& thread : callbacks) thread.join();
+    }
+  }
 }
 
 TEST(DaosAccesserUnitTest, NonBlockingFastPathPredicateRespectsFlagsAndThrottles) {

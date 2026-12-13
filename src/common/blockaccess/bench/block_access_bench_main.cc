@@ -40,9 +40,12 @@ Command:
   get             Run GET benchmark
   async_get       Run ASYNC GET benchmark
   range           Run RANGE benchmark
+  verify_lifecycle Verify DAOS v2 writes, reads, overwrites and deletes.
+                   Use --daos_provision with a disposable base label, or
+                   supply both UUIDs and resolved classes for attach.
 
 Options:
-  --access_type        Access type: file, s3, rados (default: file)
+  --access_type        Access type: file, s3, rados, daos (default: file)
   --data_path          Local file path (default: /tmp/block_bench)
   --s3_bucket          S3 bucket name
   --s3_endpoint        S3 endpoint
@@ -57,44 +60,59 @@ Options:
   --rados_user_name    Rados user name
   --rados_key          Rados key
 
+  --daos_pool          DAOS pool label or UUID
+  --daos_cont          DAOS container label or UUID
+  --daos_sys           DAOS system name (default: library default)
+  --daos_oclass        Object class, e.g. SX (default: container property)
+  --daos_fs_layout     Use the DingoFS v2 layout (default: false)
+  --daos_provision     Provision before mount (implies filesystem layout)
+  --daos_recycle_on_exit  Destroy exclusive containers or recycle shared FS data
+  --daos_pool_uuid, --daos_cont_uuid  Pre-resolved pool and anchor UUIDs
+  --daos_fs_id, --daos_fs_name  Filesystem identity (10001, bench_fs)
+  --daos_exclusive     Use exclusive containers (default: true)
+  --daos_rp_oclass, --daos_ec_oclass  RP_2GX and AUTO, use resolved values on attach
+  --daos_ec_cell_sz    EC cell size in bytes (default: 65536)
+  --daos_fs_shards, --daos_fs_buckets  Shards and buckets per shard (128, 128)
+  --daos_csum, --daos_rd_fac, --daos_rd_lvl  Container properties (off, -1 = auto, 2)
+  --daos_fs_key_format Use BlockKey paths (automatic with FS layout and block_ prefix)
+  --daos_slice_id_base First slice ID for this client (default: 1)
+  --daos_event_queues  DAOS event queues / poller threads (default: 0 = auto: clamp(cpus/4, 4, 16))
+  --daos_idle_spin_us  Idle busy-spin microseconds before sleeping when --daos_poll_busy=true (default: 100)
+  --daos_array_chunk_size
+                       Array chunk size in bytes (default: 1048576)
+  --daos_put_truncate  set_size after put so a shorter write truncates (default: false)
+  --daos_mode          Mode: array, sharded_obj, indep_array, indep_single,
+                       bucket_array, bucket_single (default: array)
+  --daos_dkey_mode     sharded_obj dkey layout: independent, bucket (default: independent)
+  --daos_dkey_buckets  dkey buckets per shard object in bucket mode (default: 256)
+  --daos_iod_type      sharded_obj IOD type: array, single (default: array)
+  --daos_dkey_slice_bytes
+                       Max bytes per slice in sharded_obj, 0 disables (default: 0)
+  --daos_obj_shards    Pre-opened shard objects in sharded_obj mode (default: 256)
+  --daos_otype         sharded_obj object type: multi_hashed, multi_uint64,
+                       dkey_uint64, akey_uint64 (default: multi_hashed)
+  --daos_akey_encoding sharded_obj bucket akey encoding: string, u64_seq,
+                       u64_splitmix64 (default: string)
+
   --threads            Number of threads (default: 1)
+  --warmup_ops         Unmeasured operations per thread (default: 0)
   --num_ops            Number of operations per thread (default: 10000)
   --block_size         Block size in bytes (default: 4194304)
+  --key_prefix         Key prefix for generated keys (default: block_)
+  --key_suffix         Optional key suffix appended to generated keys (default: empty)
+  --range_offset       Byte offset for range command (default: 0)
+  --range_size         Byte length for range command, 0 uses block_size (default: 0)
+  --start_at_epoch_ms  Synchronized wall-clock start timestamp in epoch ms (default: 0)
 
 Performance Options:
+  --noblock_access_logging  Enable lightweight completions for unthrottled inline DAOS I/O
   --bind_to_cpu        Bind threads to specific CPU cores for better cache locality (default: false)
   --skip_prefill       Skip data prefill for GET benchmarks (use when data already exists)
   --log_dir            Log directory (default: /tmp)
-
-Example:
-  # 1. Write data first
-  )" << prog
-      << R"( put --access_type=file --num_ops=10000
-
-  # 2. Read existing data (avoid re-writing)
-  )" << prog
-      << R"( get --access_type=file --num_ops=10000 --skip_prefill
-
-  # Or combine in single run (no prefill needed)
-  )" << prog
-      << R"( put get --access_type=file --num_ops=10000
-
-Other Examples:
-  # File PUT benchmark
-  )" << prog
-      << R"( put --access_type=file --data_path=/tmp/bench_test --num_ops=10000
-
-  # S3 GET benchmark
-  )" << prog
-      << R"( get --access_type=s3 --s3_bucket=test --s3_endpoint=http://localhost:9000
-
-  # S3 async benchmark with thread pool
-  )" << prog
-      << R"( async_put --access_type=s3 --s3_bucket=test --s3_endpoint=http://localhost:9000 --s3_use_thread_pool --s3_async_thread_num=32
 )";
 }
 
-DEFINE_string(access_type, "file", "Access type: file, s3, rados, fake");
+DEFINE_string(access_type, "file", "Access type: file, s3, rados, daos, fake");
 DEFINE_string(data_path, "/tmp/block_bench", "Local file path or rados pool");
 DEFINE_string(s3_bucket, "", "S3 bucket name");
 DEFINE_string(s3_endpoint, "", "S3 endpoint");
@@ -107,8 +125,48 @@ DEFINE_string(rados_cluster_name, "ceph", "Rados cluster name");
 DEFINE_string(rados_user_name, "", "Rados user name");
 DEFINE_string(rados_key, "", "Rados key");
 
+DEFINE_string(daos_pool, "", "DAOS pool label or UUID");
+DEFINE_string(daos_cont, "", "DAOS container label or UUID");
+DEFINE_string(daos_sys, "", "DAOS system name, empty uses the library default");
+DEFINE_string(daos_oclass, "",
+              "DAOS object class name (SX, RP_3GX, ...). Empty uses the "
+              "container property");
+
+DEFINE_bool(daos_fs_layout, false, "Use the DingoFS dual-container v2 layout");
+DEFINE_bool(daos_provision, false,
+            "Provision the DAOS filesystem before mounting");
+DEFINE_bool(daos_recycle_on_exit, false,
+            "Recycle filesystem data after stopping the accesser");
+DEFINE_string(daos_pool_uuid, "", "Resolved DAOS pool UUID for attach");
+DEFINE_string(daos_cont_uuid, "",
+              "Resolved DAOS anchor container UUID for attach");
+DEFINE_uint32(daos_fs_id, 10001, "DAOS filesystem ID");
+DEFINE_string(daos_fs_name, "bench_fs", "DAOS filesystem name");
+DEFINE_bool(daos_exclusive, true, "Use exclusive DAOS containers");
+DEFINE_string(daos_rp_oclass, "RP_2GX", "DAOS RP object class");
+DEFINE_string(daos_ec_oclass, "AUTO",
+              "DAOS EC object class (use the resolved class on attach)");
+DEFINE_uint32(daos_ec_cell_sz, 65536, "DAOS EC cell size in bytes");
+DEFINE_uint32(daos_fs_shards, 128, "DAOS filesystem object shards");
+DEFINE_uint32(daos_fs_buckets, 128, "DAOS filesystem dkey buckets per shard");
+DEFINE_string(daos_csum, "off", "DAOS checksum type");
+DEFINE_int32(daos_rd_fac, -1, "DAOS rd_fac (<0 derives it per container)");
+DEFINE_uint32(daos_rd_lvl, 2, "DAOS redundancy level");
+DEFINE_bool(daos_fs_key_format, false, "Generate DingoFS BlockKey paths");
+DEFINE_uint64(daos_slice_id_base, 1, "First slice ID for DingoFS keys");
+
 DEFINE_uint32(threads, 1, "Number of threads");
+DEFINE_uint32(iodepth, 1, "Max in-flight async ops per thread (async_put/async_get)");
+DEFINE_bool(verify, false, "Verify read data matches written pattern");
+DEFINE_uint32(warmup_ops, 0, "Unmeasured warmup operations per thread");
 DEFINE_uint32(num_ops, 10000, "Number of operations per thread");
+DEFINE_string(key_prefix, "block_", "Key prefix for generated block keys");
+DEFINE_string(key_suffix, "", "Optional suffix appended to generated block keys");
+DEFINE_uint64(range_offset, 0, "Byte offset for range command");
+DEFINE_uint32(range_size, 0,
+              "Read length in bytes for range command (0 uses --block_size)");
+DEFINE_uint64(start_at_epoch_ms, 0,
+              "Optional epoch-millisecond timestamp for synchronized multi-client I/O start");
 DEFINE_uint32(block_size, 4194304, "Block size in bytes (default: 4MB)");
 DEFINE_validator(block_size, [](const char* /*name*/, uint32_t value) {
   return value > 0;
@@ -146,8 +204,8 @@ class BlockAccessBenchTool {
 
     std::string command = argv[1];
     bool valid_command = false;
-    std::vector<std::string> valid_commands = {"put", "async_put", "get",
-                                               "async_get", "range"};
+    std::vector<std::string> valid_commands = {
+        "put", "async_put", "get", "async_get", "range", "verify_lifecycle"};
     for (const auto& cmd : valid_commands) {
       if (command == cmd) {
         valid_command = true;
@@ -168,6 +226,7 @@ class BlockAccessBenchTool {
     google::InitGoogleLogging(argv[0]);
 
     BenchOptions opts;
+    opts.verify_lifecycle = command == "verify_lifecycle";
 
     if (FLAGS_access_type == "file") {
       opts.accesser_type = AccesserType::kLocalFile;
@@ -188,6 +247,28 @@ class BlockAccessBenchTool {
       opts.rados_cluster_name = FLAGS_rados_cluster_name;
       opts.rados_user_name = FLAGS_rados_user_name;
       opts.rados_key = FLAGS_rados_key;
+    } else if (FLAGS_access_type == "daos") {
+      opts.accesser_type = AccesserType::kDaos;
+      opts.daos_pool = FLAGS_daos_pool;
+      opts.daos_container = FLAGS_daos_cont;
+      opts.daos_sys = FLAGS_daos_sys;
+      opts.daos_oclass = FLAGS_daos_oclass;
+      opts.daos_fs_layout = FLAGS_daos_fs_layout;
+      opts.daos_provision = FLAGS_daos_provision;
+      opts.daos_recycle_on_exit = FLAGS_daos_recycle_on_exit;
+      opts.daos_pool_uuid = FLAGS_daos_pool_uuid;
+      opts.daos_cont_uuid = FLAGS_daos_cont_uuid;
+      opts.daos_fs_id = FLAGS_daos_fs_id;
+      opts.daos_fs_name = FLAGS_daos_fs_name;
+      opts.daos_exclusive = FLAGS_daos_exclusive;
+      opts.daos_rp_oclass = FLAGS_daos_rp_oclass;
+      opts.daos_ec_oclass = FLAGS_daos_ec_oclass;
+      opts.daos_ec_cell_sz = FLAGS_daos_ec_cell_sz;
+      opts.daos_fs_shards = FLAGS_daos_fs_shards;
+      opts.daos_fs_buckets = FLAGS_daos_fs_buckets;
+      opts.daos_csum = FLAGS_daos_csum;
+      opts.daos_rd_fac = FLAGS_daos_rd_fac;
+      opts.daos_rd_lvl = FLAGS_daos_rd_lvl;
     } else if (FLAGS_access_type == "fake") {
       opts.accesser_type = AccesserType::kLocalFile;
     } else {
@@ -197,11 +278,21 @@ class BlockAccessBenchTool {
 
     opts.num_ops = FLAGS_num_ops * FLAGS_threads;
     opts.num_ops_per_thread = FLAGS_num_ops;
+    opts.warmup_ops = FLAGS_warmup_ops;
     opts.threads = FLAGS_threads;
+    opts.iodepth = FLAGS_iodepth;
     opts.block_size = FLAGS_block_size;
+    opts.verify = FLAGS_verify;
 
     // Performance options
     opts.bind_to_cpu = FLAGS_bind_to_cpu;
+    opts.daos_fs_key_format = FLAGS_daos_fs_key_format;
+    opts.daos_slice_id_base = FLAGS_daos_slice_id_base;
+    opts.key_prefix = FLAGS_key_prefix;
+    opts.key_suffix = FLAGS_key_suffix;
+    opts.range_offset = FLAGS_range_offset;
+    opts.range_size = FLAGS_range_size;
+    opts.start_at_epoch_ms = FLAGS_start_at_epoch_ms;
     opts.skip_prefill = FLAGS_skip_prefill;
     opts.prefill_delay_sec = FLAGS_prefill_delay_sec;
 
@@ -214,25 +305,32 @@ class BlockAccessBenchTool {
     std::cout << "=== Benchmark Options ===" << '\n';
     std::cout << "  command: " << command << '\n';
     std::cout << "  access_type: " << FLAGS_access_type << '\n';
-    std::cout << "  threads: " << FLAGS_threads << '\n';
-    std::cout << "  num_ops_per_thread: " << FLAGS_num_ops << '\n';
-    std::cout << "  total_ops: " << opts.num_ops << '\n';
-    std::cout << "  block_size: " << opts.block_size << '\n';
-    std::cout << "  bind_to_cpu: " << (opts.bind_to_cpu ? "true" : "false")
-              << '\n';
+    if (!opts.verify_lifecycle) {
+      std::cout << "  threads: " << FLAGS_threads << '\n';
+      std::cout << "  iodepth: " << FLAGS_iodepth << '\n';
+      std::cout << "  num_ops_per_thread: " << FLAGS_num_ops << '\n';
+      std::cout << "  total_ops: " << opts.num_ops << '\n';
+      std::cout << "  block_size: " << opts.block_size << '\n';
+      std::cout << "  bind_to_cpu: " << (opts.bind_to_cpu ? "true" : "false")
+                << '\n';
+    }
     std::cout << "=========================" << '\n';
 
     BlockAccessBench bench(opts);
     auto status = bench.Init();
     if (!status.ok()) {
       std::cerr << "Init failed: " << status.ToString() << '\n';
-      return -1;
+      google::ShutdownGoogleLogging();
+      return 1;
     }
 
     bench.Run();
-
+    int exit_code = 0;
+    for (const auto& result : bench.GetResults()) {
+      if (result.error_ops > 0) exit_code = 1;
+    }
     google::ShutdownGoogleLogging();
-    return 0;
+    return exit_code;
   }
 };
 

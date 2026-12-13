@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -43,6 +44,64 @@
 
 namespace dingofs {
 namespace blockaccess {
+
+namespace detail {
+
+// One worker takes slots. Any number of completion threads can return them.
+// For the stack only the single consumer can remove its head, so the head
+// cannot be popped and reinserted during a pending pop.
+class FreeSlots {
+ public:
+  explicit FreeSlots(uint32_t depth)
+      : mask_(depth >= 64 ? UINT64_MAX : (1ULL << depth) - 1),
+        next_(depth > 64 ? depth : 0) {
+    for (uint32_t i = 0; i < next_.size(); ++i) next_[i] = i + 1;
+  }
+
+  bool TryPop(uint32_t* slot) {
+    if (next_.empty()) {
+      auto mask = mask_.load(std::memory_order_acquire);
+      while (mask) {
+        const auto index = __builtin_ctzll(mask);
+        if (mask_.compare_exchange_weak(mask, mask & (mask - 1),
+                                        std::memory_order_acquire)) {
+          *slot = index;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    auto head = head_.load(std::memory_order_acquire);
+    while (head < next_.size()) {
+      if (head_.compare_exchange_weak(head, next_[head],
+                                      std::memory_order_acquire)) {
+        *slot = head;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void Push(uint32_t slot) {
+    if (next_.empty()) {
+      mask_.fetch_or(1ULL << slot, std::memory_order_release);
+    } else {
+      auto head = head_.load(std::memory_order_relaxed);
+      do {
+        next_[slot] = head;
+      } while (!head_.compare_exchange_weak(
+          head, slot, std::memory_order_release, std::memory_order_relaxed));
+    }
+  }
+
+ private:
+  std::atomic<uint64_t> mask_;
+  std::atomic<uint32_t> head_{0};
+  std::vector<uint32_t> next_;
+};
+
+}  // namespace detail
 
 class LatencyHistogram {
  public:
@@ -70,8 +129,9 @@ class LatencyHistogram {
     // log2(0) does not exist, so special case
     IF_UNLIKELY(!latencyMicroSec) { bucketIndex = 0; }
     else {
-      bucketIndex = static_cast<size_t>(std::log2(latencyMicroSec)) *
-                    LATHISTO_BUCKETFRACTION;
+      bucketIndex =
+          static_cast<size_t>(std::log2(static_cast<double>(latencyMicroSec)) *
+                              LATHISTO_BUCKETFRACTION);
     }
 
     IF_UNLIKELY(bucketIndex >= LATHISTO_NUMBUCKETS) {
@@ -180,16 +240,48 @@ struct BenchOptions {
   std::string rados_user_name;
   std::string rados_key;
 
+  std::string daos_pool;
+  std::string daos_container;
+  std::string daos_sys;
+  std::string daos_oclass;
+  bool daos_fs_layout{false};
+  bool daos_provision{false};
+  bool daos_recycle_on_exit{false};
+  std::string daos_pool_uuid;
+  std::string daos_cont_uuid;
+  uint32_t daos_fs_id{10001};
+  std::string daos_fs_name{"bench_fs"};
+  bool daos_exclusive{true};
+  std::string daos_rp_oclass{"RP_2GX"};
+  std::string daos_ec_oclass{"AUTO"};
+  uint32_t daos_ec_cell_sz{65536};
+  uint32_t daos_fs_shards{128};
+  uint32_t daos_fs_buckets{128};
+  std::string daos_csum{"off"};
+  int32_t daos_rd_fac{-1};
+  uint32_t daos_rd_lvl{2};
+  bool daos_fs_key_format{false};
+  uint64_t daos_slice_id_base{1};
+
   uint32_t num_ops{10000};
   uint32_t num_ops_per_thread{10000};
+  uint32_t warmup_ops{0};
   uint32_t threads{1};
+  uint32_t iodepth{1};
   uint32_t block_size{4194304};
+  std::string key_prefix{"block_"};
+  std::string key_suffix;
+  uint64_t range_offset{0};
+  uint32_t range_size{0};
+  uint64_t start_at_epoch_ms{0};
+  bool verify{false};
 
   bool run_put{false};
   bool run_async_put{false};
   bool run_get{false};
   bool run_async_get{false};
   bool run_range{false};
+  bool verify_lifecycle{false};
 
   // Performance options
   bool bind_to_cpu{false};   // Enable CPU affinity binding
@@ -200,7 +292,8 @@ struct BenchOptions {
 
 struct BenchResult {
   std::string op_name;
-  uint32_t total_ops;
+  uint32_t total_ops{0};
+  uint32_t error_ops{0};
   uint64_t total_bytes;
   double total_time_ms;
   double avg_latency_us;
@@ -224,8 +317,14 @@ class BlockAccessBench {
   const std::vector<BenchResult>& GetResults() const { return results_; }
 
  private:
+  Status PrepareDaos();
+  Status InitAccesser();
+  void RunBenchmarks();
+  void Finish();
   void RunPutBench();
   void RunAsyncPutBench();
+  template <typename Slot>
+  void RunAsyncBench(const char* name);
   void RunGetBench();
   void RunAsyncGetBench();
   void RunRangeBench();
@@ -240,10 +339,14 @@ class BlockAccessBench {
 
   BenchOptions options_;
   BlockAccesserSPtr accesser_;
+  DaosOptions daos_options_;
+  bool recycle_pending_{false};
   // Per-thread buffers to avoid false sharing in multi-threaded scenarios
   std::vector<std::vector<char>> test_data_pool_;
   std::vector<std::string> keys_;
   std::vector<BenchResult> results_;
+  double init_time_ms_{0.0};
+  double avg_key_bytes_{0.0};
 
   std::atomic<uint32_t> pending_ops_{0};
   std::mutex mtx_;
