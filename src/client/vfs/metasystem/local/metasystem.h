@@ -188,10 +188,11 @@ class LocalMetaSystem : public vfs::MetaSystem {
   bool GetSummary(Json::Value&) override { return true; }
 
  private:
+  struct DaosProvision;
   Status SetFsStorageInfo(mds::FsInfoEntry& fs_info,
-                          const std::string& storage_info);
+                          const std::string& storage_info, DaosProvision& daos);
 
-  Status GenFsInfo(mds::FsInfoEntry* fs_info);
+  Status GenFsInfo(mds::FsInfoEntry* fs_info, DaosProvision& daos);
 
   Status InitFsInfo();
   Status InitFsQuota();

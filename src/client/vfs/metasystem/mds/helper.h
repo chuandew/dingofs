@@ -42,6 +42,9 @@ class Helper {
       case pb::mds::FsType::LOCALFILE:
         return StoreType::kLocalFile;
 
+      case pb::mds::FsType::DAOS:
+        return StoreType::kDaos;
+
       default:
         CHECK(false) << "unknown fs type: " << pb::mds::FsType_Name(fs_type);
     }
@@ -214,6 +217,81 @@ class Helper {
     LocalFileInfo result;
     result.path = local_file_info.path();
     return result;
+  }
+
+  static void SetDaosInfo(const blockaccess::DaosOptions& opts,
+                          pb::mds::DaosInfo* d) {
+    d->set_sys_name(opts.sys);
+    d->set_pool(opts.pool);
+    d->set_pool_uuid(opts.pool_uuid);
+    d->set_container(opts.container);
+    d->set_container_uuid(opts.container_uuid);
+    d->set_exclusive_container(opts.exclusive_container);
+    d->set_layout_version(opts.layout_version);
+    d->set_otype(opts.otype);
+    d->set_obj_shards(opts.obj_shards);
+    d->set_dkey_buckets(opts.dkey_buckets);
+    d->set_rp_oclass(opts.rp_oclass);
+    d->set_ec_oclass(opts.ec_oclass);
+    d->set_ec_cell_sz(opts.ec_cell_sz);
+    d->set_full_stripe_bytes(opts.full_stripe_bytes);
+    if (opts.rd_fac_set) {
+      d->set_rd_fac(opts.rd_fac);
+    } else {
+      d->clear_rd_fac();
+    }
+    d->set_rd_lvl(opts.rd_lvl);
+    d->set_csum(opts.csum);
+    d->set_csum_chunk_size(opts.csum_chunk_size);
+    d->set_csum_server_verify(opts.csum_server_verify);
+  }
+
+  static DaosInfo ToDaosInfo(const pb::mds::DaosInfo& d) {
+    DaosInfo r;
+    r.sys_name = d.sys_name();
+    r.pool = d.pool();
+    r.pool_uuid = d.pool_uuid();
+    r.container = d.container();
+    r.container_uuid = d.container_uuid();
+    if (d.has_exclusive_container())
+      r.exclusive_container = d.exclusive_container();
+    if (d.layout_version() > 0) r.layout_version = d.layout_version();
+    if (!d.otype().empty()) r.otype = d.otype();
+    if (d.obj_shards() > 0) r.obj_shards = d.obj_shards();
+    if (d.dkey_buckets() > 0) r.dkey_buckets = d.dkey_buckets();
+    if (!d.rp_oclass().empty()) r.rp_oclass = d.rp_oclass();
+    if (!d.ec_oclass().empty()) r.ec_oclass = d.ec_oclass();
+    if (d.ec_cell_sz() > 0) r.ec_cell_sz = d.ec_cell_sz();
+    r.full_stripe_bytes = d.full_stripe_bytes();
+    r.rd_fac_set = d.has_rd_fac();
+    if (r.rd_fac_set) r.rd_fac = d.rd_fac();
+    if (d.rd_lvl() > 0) r.rd_lvl = d.rd_lvl();
+    if (!d.csum().empty()) r.csum = d.csum();
+    if (d.csum_chunk_size() > 0) r.csum_chunk_size = d.csum_chunk_size();
+    if (d.has_csum_server_verify())
+      r.csum_server_verify = d.csum_server_verify();
+    return r;
+  }
+
+  // Cap FsStat.max_bytes using physical backend available bytes (e.g. DAOS
+  // SCM/NVMe pool space) so StatFs / `df -h` reflects min(quota, physical).
+  // Clamps empty+exhausted (phys_max == 0) to 1 byte so MDSMetaSystem::StatFs
+  // does not interpret 0 as "unlimited (INT64_MAX)".
+  static void ApplyBackendAvailToFsStat(uint64_t backend_avail_bytes,
+                                        FsStat* fs_stat) {
+    if (fs_stat == nullptr) return;
+    constexpr int64_t kMaxSafeStatBytes = (1LL << 60);
+    const int64_t used = std::max<int64_t>(0, fs_stat->used_bytes);
+    const int64_t phys_avail =
+        backend_avail_bytes > static_cast<uint64_t>(kMaxSafeStatBytes)
+            ? kMaxSafeStatBytes
+            : static_cast<int64_t>(backend_avail_bytes);
+    const int64_t phys_max =
+        (phys_avail > kMaxSafeStatBytes - used) ? kMaxSafeStatBytes
+                                                : (used + phys_avail);
+    if (fs_stat->max_bytes <= 0 || fs_stat->max_bytes > phys_max) {
+      fs_stat->max_bytes = std::max<int64_t>(1, phys_max);
+    }
   }
 
   static mds::DeltaSliceEntry ToDeltaSliceEntry(

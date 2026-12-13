@@ -22,6 +22,7 @@ add_library(vfs_metasystem_memory_lib ${VFS_METASYSTEM_DUMMY_LIB_SRC})
 target_link_libraries(vfs_metasystem_memory_lib
     PROTO_OBJS
     dingofs_common
+    daos_accesser
     gflags::gflags
     glog::glog
     fmt::fmt

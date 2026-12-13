@@ -15,6 +15,7 @@
 #include "client/vfs/metasystem/memory/metasystem.h"
 
 #include <fcntl.h>
+#include <uuid/uuid.h>
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +33,7 @@
 #include "client/vfs/common/helper.h"
 #include "client/vfs/metasystem/mds/helper.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/blockaccess/daos/daos_accesser.h"
 #include "common/status.h"
 #include "common/trace/context.h"
 #include "dingofs/error.pb.h"
@@ -42,10 +44,38 @@
 #include "json/value.h"
 #include "utils/uuid.h"
 
-// MemoryMetaSystem keeps metadata (inodes/dentries/chunks/slices) in-process
-// but client byte data still flows through block_accesser → S3 (see
-// vfs_hub.cc:182). These flags fill the FsInfo that block_accesser consumes
-// at startup.
+// Metadata stays in process. The mounted filesystem selects the data backend.
+DEFINE_string(vfs_memory_fs_storage_type, "s3",
+              "Memory FS backend: s3 or daos");
+DEFINE_uint32(vfs_memory_fs_id, 10000, "Filesystem ID for memory metadata");
+DEFINE_string(vfs_memory_fs_daos_sys, "", "DAOS system name");
+DEFINE_string(vfs_memory_fs_daos_pool, "", "DAOS pool label or UUID");
+DEFINE_string(vfs_memory_fs_daos_pool_uuid, "", "DAOS pool UUID");
+DEFINE_string(vfs_memory_fs_daos_container, "", "DAOS container base label");
+DEFINE_string(vfs_memory_fs_daos_container_uuid, "",
+              "DAOS anchor container UUID");
+DEFINE_string(vfs_memory_fs_daos_rp_oclass,
+              dingofs::blockaccess::kDefaultDaosRpOclass, "DAOS replica class");
+DEFINE_string(vfs_memory_fs_daos_ec_oclass,
+              dingofs::blockaccess::kDaosEcOclassAuto, "DAOS EC class");
+DEFINE_uint32(vfs_memory_fs_daos_ec_cell_sz,
+              dingofs::blockaccess::kDefaultDaosEcCellSz, "DAOS EC cell bytes");
+DEFINE_uint32(vfs_memory_fs_daos_shards,
+              dingofs::blockaccess::kDefaultDaosObjShards,
+              "DAOS object shards");
+DEFINE_uint32(vfs_memory_fs_daos_buckets,
+              dingofs::blockaccess::kDefaultDaosDkeyBuckets,
+              "DAOS dkey buckets");
+DEFINE_bool(vfs_memory_fs_daos_exclusive, true,
+            "Use dedicated DAOS containers");
+DEFINE_bool(vfs_memory_fs_daos_provision, true,
+            "Provision DAOS containers or attach by UUID when false");
+DEFINE_int32(vfs_memory_fs_daos_rd_fac, -1,
+             "DAOS redundancy factor (-1 = auto)");
+DEFINE_uint32(vfs_memory_fs_daos_rd_lvl,
+              dingofs::blockaccess::kDefaultDaosRdLvl, "DAOS redundancy level");
+DEFINE_string(vfs_memory_fs_daos_csum, dingofs::blockaccess::kDefaultDaosCsum,
+              "DAOS checksum algorithm");
 DEFINE_string(vfs_memory_fs_name, "dummy_fs",
               "Filesystem name reported in MemoryMetaSystem FsInfo");
 DEFINE_string(vfs_memory_fs_s3_ak, "UAJ1WIVF3NM5XRIL0OU2",
@@ -57,7 +87,6 @@ DEFINE_string(vfs_memory_fs_s3_endpoint, "http://10.220.68.19:80",
 DEFINE_string(vfs_memory_fs_s3_bucket, "dummy-fs",
               "S3 bucket name reported in MemoryMetaSystem FsInfo");
 
-static const uint32_t kFsID = 10000;
 static const uint64_t kRootIno = 1;
 static const uint64_t kDefaultBlockSize = 4 * 1024 * 1024;
 static const uint64_t kDefaultChunkSize = 64 * 1024 * 1024;
@@ -288,14 +317,60 @@ MemoryMetaSystem::~MemoryMetaSystem() {
   CHECK(bthread_mutex_destroy(&mutex_) == 0) << "destroy mutex fail.";
 }
 
-static pb::mds::FsInfo GenFsInfo(const std::string& fs_name) {
-  pb::mds::FsInfo fs_info;
+static Status SetDaosStorageInfo(pb::mds::FsInfo& fs_info) {
+  blockaccess::DaosOptions opts;
+  opts.fs_id = fs_info.fs_id();
+  opts.fs_name = fs_info.fs_name();
+  opts.sys = FLAGS_vfs_memory_fs_daos_sys;
+  opts.pool = FLAGS_vfs_memory_fs_daos_pool;
+  opts.pool_uuid = FLAGS_vfs_memory_fs_daos_pool_uuid;
+  opts.container = FLAGS_vfs_memory_fs_daos_container;
+  opts.container_uuid = FLAGS_vfs_memory_fs_daos_container_uuid;
+  opts.rp_oclass = FLAGS_vfs_memory_fs_daos_rp_oclass;
+  opts.ec_oclass = FLAGS_vfs_memory_fs_daos_ec_oclass;
+  opts.ec_cell_sz = FLAGS_vfs_memory_fs_daos_ec_cell_sz;
+  opts.obj_shards = FLAGS_vfs_memory_fs_daos_shards;
+  opts.dkey_buckets = FLAGS_vfs_memory_fs_daos_buckets;
+  opts.exclusive_container = FLAGS_vfs_memory_fs_daos_exclusive;
+  opts.rd_lvl = FLAGS_vfs_memory_fs_daos_rd_lvl;
+  opts.csum = FLAGS_vfs_memory_fs_daos_csum;
+  if (opts.fs_id == 0 || FLAGS_vfs_memory_fs_daos_rd_fac < -1) {
+    return Status::InvalidParam("invalid DAOS fs_id or rd_fac");
+  }
+  if (FLAGS_vfs_memory_fs_daos_rd_fac >= 0) {
+    opts.rd_fac = FLAGS_vfs_memory_fs_daos_rd_fac;
+    opts.rd_fac_set = true;
+  }
 
-  fs_info.set_fs_id(kFsID);
+  if (FLAGS_vfs_memory_fs_daos_provision) {
+    DINGOFS_RETURN_NOT_OK(
+        blockaccess::ProvisionDaosContainerForCreateFs(&opts, nullptr));
+  } else {
+    uuid_t uuid;
+    if (uuid_parse(opts.container_uuid.c_str(), uuid) != 0 ||
+        (!opts.pool_uuid.empty() &&
+         uuid_parse(opts.pool_uuid.c_str(), uuid) != 0)) {
+      return Status::InvalidParam("invalid DAOS container or pool UUID");
+    }
+    std::string error;
+    if (!blockaccess::NormalizeAndValidateDaosLayout(&opts, &error)) {
+      return Status::InvalidParam(error);
+    }
+    // Only provisioning can resolve AUTO against the pool topology.
+    if (blockaccess::IsDaosEcOclassAuto(opts.ec_oclass)) {
+      return Status::InvalidParam("DAOS attach requires an EC class or NONE");
+    }
+  }
+  fs_info.set_fs_type(pb::mds::FsType::DAOS);
+  meta::Helper::SetDaosInfo(opts, fs_info.mutable_extra()->mutable_daos_info());
+  return Status::OK();
+}
+
+static Status GenFsInfo(const std::string& fs_name, pb::mds::FsInfo& fs_info) {
+  fs_info.set_fs_id(FLAGS_vfs_memory_fs_id);
   fs_info.set_fs_name(!fs_name.empty() ? fs_name : FLAGS_vfs_memory_fs_name);
   fs_info.set_block_size(kDefaultBlockSize);
   fs_info.set_chunk_size(kDefaultChunkSize);
-  fs_info.set_fs_type(pb::mds::FsType::S3);
   fs_info.set_owner("dengzihui");
   fs_info.set_capacity(INT64_MAX);
   fs_info.set_recycle_time_hour(24);
@@ -303,14 +378,20 @@ static pb::mds::FsInfo GenFsInfo(const std::string& fs_name) {
 
   fs_info.set_status(pb::mds::FsStatus::NORMAL);
 
+  if (FLAGS_vfs_memory_fs_storage_type == "daos") {
+    return SetDaosStorageInfo(fs_info);
+  }
+  if (FLAGS_vfs_memory_fs_storage_type != "s3") {
+    return Status::InvalidParam("vfs_memory_fs_storage_type must be s3 or daos");
+  }
+  fs_info.set_fs_type(pb::mds::FsType::S3);
   auto* s3_info = fs_info.mutable_extra()->mutable_s3_info();
   s3_info->set_ak(FLAGS_vfs_memory_fs_s3_ak);
   s3_info->set_sk(FLAGS_vfs_memory_fs_s3_sk);
   s3_info->set_endpoint(FLAGS_vfs_memory_fs_s3_endpoint);
   s3_info->set_bucketname(FLAGS_vfs_memory_fs_s3_bucket);
 
-  LOG(INFO) << fmt::format("gen fs info: {}", fs_info.ShortDebugString());
-  return fs_info;
+  return Status::OK();
 }
 
 // root inode mode: S_IFDIR | 01777
@@ -358,7 +439,9 @@ static MemoryMetaSystem::PBDentry GenDentry(uint32_t fs_id, Ino parent_ino,
 
 Status MemoryMetaSystem::Init(bool /*skip_mount*/) {
   // create fs
-  fs_info_ = GenFsInfo(fs_name_);
+  pb::mds::FsInfo info;
+  DINGOFS_RETURN_NOT_OK(GenFsInfo(fs_name_, info));
+  fs_info_ = std::move(info);
 
   // create root inode
   auto inode =
@@ -990,6 +1073,9 @@ static StoreType ToStoreType(pb::mds::FsType fs_type) {
     case pb::mds::FsType::LOCALFILE:
       return StoreType::kLocalFile;
 
+    case pb::mds::FsType::DAOS:
+      return StoreType::kDaos;
+
     default:
       CHECK(false) << "unknown fs type: " << pb::mds::FsType_Name(fs_type);
   }
@@ -1043,9 +1129,14 @@ Status MemoryMetaSystem::GetFsInfo(ContextSPtr, FsInfo* fs_info) {
 
     fs_info->storage_info.file_info.path = fs_info_.extra().file_info().path();
 
-  }
+  } else if (fs_info->storage_info.store_type == StoreType::kDaos) {
+    CHECK(fs_info_.extra().has_daos_info())
+        << "fs type is Daos, but daos info is not set";
 
-  else {
+    fs_info->storage_info.daos_info =
+        meta::Helper::ToDaosInfo(fs_info_.extra().daos_info());
+
+  } else {
     LOG(ERROR) << fmt::format("unknown fs type: {}.",
                               pb::mds::FsType_Name(fs_info_.fs_type()));
 

@@ -21,6 +21,7 @@
 #include <functional>
 #include <string>
 
+#include "common/blockaccess/daos/daos_common.h"
 #include "common/meta.h"
 #include "common/status.h"
 #include "fmt/format.h"
@@ -94,6 +95,7 @@ enum StoreType : uint8_t {
   kS3 = 1,
   kRados = 2,
   kLocalFile = 3,
+  kDaos = 4,
 };
 
 inline std::string StoreType2Str(const StoreType& store_type) {
@@ -104,6 +106,8 @@ inline std::string StoreType2Str(const StoreType& store_type) {
       return "Rados";
     case kLocalFile:
       return "LocalFile";
+    case kDaos:
+      return "Daos";
     default:
       return "Unknown";
   }
@@ -128,11 +132,38 @@ struct LocalFileInfo {
   std::string path;
 };
 
+struct DaosInfo {
+  std::string sys_name;
+  std::string pool;
+  std::string pool_uuid;
+  std::string container;
+  std::string container_uuid;
+  bool exclusive_container{true};
+
+  uint32_t layout_version{blockaccess::kDaosLayoutVersion};
+  std::string otype{blockaccess::kDefaultDaosOtype};
+  uint32_t obj_shards{blockaccess::kDefaultDaosObjShards};
+  uint32_t dkey_buckets{blockaccess::kDefaultDaosDkeyBuckets};
+  std::string rp_oclass{blockaccess::kDefaultDaosRpOclass};
+  std::string ec_oclass{blockaccess::kDaosEcOclassAuto};
+  uint32_t ec_cell_sz{blockaccess::kDefaultDaosEcCellSz};
+  uint32_t full_stripe_bytes{
+      static_cast<uint32_t>(blockaccess::kDaosEcThresholdBytes)};
+
+  uint32_t rd_fac{blockaccess::kDefaultDaosRdFac};
+  bool rd_fac_set{false};
+  uint32_t rd_lvl{blockaccess::kDefaultDaosRdLvl};
+  std::string csum{blockaccess::kDefaultDaosCsum};
+  uint32_t csum_chunk_size{blockaccess::kDefaultDaosCsumChunkSize};
+  bool csum_server_verify{blockaccess::kDefaultDaosCsumServerVerify};
+};
+
 struct StorageInfo {
   StoreType store_type;
   S3Info s3_info;
   RadosInfo rados_info;
   LocalFileInfo file_info;
+  DaosInfo daos_info;
 };
 
 struct FsInfo {

@@ -52,7 +52,7 @@ struct DirectBlockStore::DirectContext : Base {
     const auto& s = ctx->status;
     const bool missing = s.IsNotFound();
     const uint32_t attempt = missing ? ++notfound_tried : ++ctx->retry;
-    if (s.IsNotSupport() || s.IsAbort() || s.IsStop() ||
+    if ((!missing && !blockaccess::IsRetriableStorageStatus(s)) ||
         attempt >= (missing ? notfound_max_tries : max_tries)) {
       return Finish(s);
     }

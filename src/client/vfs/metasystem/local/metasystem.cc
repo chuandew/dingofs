@@ -18,6 +18,7 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -26,6 +27,7 @@
 
 #include "bthread/mutex.h"
 #include "client/vfs/metasystem/mds/helper.h"
+#include "common/blockaccess/daos/daos_accesser.h"
 #include "common/directory.h"
 #include "common/helper.h"
 #include "fmt/format.h"
@@ -1718,6 +1720,12 @@ Status LocalMetaSystem::GetFsInfo(ContextSPtr, FsInfo* fs_info) {
     fs_info->storage_info.file_info =
         meta::Helper::ToLocalFileInfo(fs_info_.extra().file_info());
 
+  } else if (fs_info->storage_info.store_type == StoreType::kDaos) {
+    if (!fs_info_.extra().has_daos_info()) {
+      return Status::InvalidParam("missing DAOS storage info");
+    }
+    fs_info->storage_info.daos_info =
+        meta::Helper::ToDaosInfo(fs_info_.extra().daos_info());
   } else {
     return Status::InvalidParam("unknown fs type");
   }
@@ -1747,13 +1755,27 @@ bool LocalMetaSystem::GetDescription(Json::Value& value) {
   fs_info["rados_cluster_name"] =
       fs_info_entry.extra().rados_info().cluster_name();
 
+  if (fs_info_entry.extra().has_daos_info()) {
+    const auto& d = fs_info_entry.extra().daos_info();
+    fs_info["daos_pool"] = d.pool();
+    fs_info["daos_pool_uuid"] = d.pool_uuid();
+    fs_info["daos_container"] = d.container();
+    fs_info["daos_container_uuid"] = d.container_uuid();
+  }
+
   value["fs_info"] = fs_info;
 
   return true;
 }
 
+struct LocalMetaSystem::DaosProvision {
+  blockaccess::DaosOptions opts;
+  blockaccess::DaosProvisionState state;
+};
+
 Status LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
-                                         const std::string& storage_info) {
+                                         const std::string& storage_info,
+                                         DaosProvision& daos) {
   LOG(INFO) << "generate storage info from: " << storage_info;
 
   auto storage_info_map = ParseStorageInfo(storage_info);
@@ -1820,13 +1842,62 @@ Status LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
     rados_info->set_mon_host(storage_info_map["mon"]);
     rados_info->set_pool_name(storage_info_map["pool"]);
     rados_info->set_cluster_name(storage_info_map["cluster"]);
+  } else if (storage_it->second == "daos") {
+    auto& opts = daos.opts;
+    opts.fs_id = fs_info.fs_id();
+    opts.fs_name = fs_info.fs_name();
+    opts.pool = storage_info_map["pool"];
+    if (opts.pool.empty()) {
+      return Status::InvalidParam("DAOS storage missing required param: pool");
+    }
+    opts.sys = storage_info_map["sys"];
+    opts.container = storage_info_map["container"];
+    const auto& exclusive = storage_info_map["exclusive"];
+    opts.exclusive_container = exclusive != "false" && exclusive != "0";
+    if (opts.container.empty() && opts.exclusive_container) {
+      opts.container = "dingofs_local_" + opts.fs_name;
+    }
+    if (storage_info_map.count("rp_oclass")) {
+      opts.rp_oclass = storage_info_map["rp_oclass"];
+    }
+    if (storage_info_map.count("ec_oclass")) {
+      opts.ec_oclass = storage_info_map["ec_oclass"];
+    }
+    if (storage_info_map.count("csum")) opts.csum = storage_info_map["csum"];
+
+    // Inherit existing containers' cell size, or use 65536 for a new one.
+    opts.ec_cell_sz = 0;
+    opts.rd_fac_set = storage_info_map.count("rd_fac") != 0;
+    auto parse = [&](const char* name, uint32_t& out) -> Status {
+      auto it = storage_info_map.find(name);
+      if (it == storage_info_map.end()) return Status::OK();
+      const auto& value = it->second;
+      auto end = value.data() + value.size();
+      auto result = std::from_chars(value.data(), end, out);
+      if (result.ec != std::errc{} || result.ptr != end) {
+        return Status::InvalidParam(std::string("invalid DAOS ") + name);
+      }
+      return Status::OK();
+    };
+    DINGOFS_RETURN_NOT_OK(parse("shards", opts.obj_shards));
+    DINGOFS_RETURN_NOT_OK(parse("buckets", opts.dkey_buckets));
+    DINGOFS_RETURN_NOT_OK(parse("ec_cell_sz", opts.ec_cell_sz));
+    DINGOFS_RETURN_NOT_OK(parse("rd_fac", opts.rd_fac));
+    DINGOFS_RETURN_NOT_OK(parse("rd_lvl", opts.rd_lvl));
+    DINGOFS_RETURN_NOT_OK(
+        blockaccess::ProvisionDaosContainerForCreateFs(&opts, &daos.state));
+
+    fs_info.set_fs_type(pb::mds::FsType::DAOS);
+    meta::Helper::SetDaosInfo(opts,
+                              fs_info.mutable_extra()->mutable_daos_info());
   } else {
     return Status::InvalidParam("unknown storage type: " + storage_it->second);
   }
   return Status::OK();
 }
 
-Status LocalMetaSystem::GenFsInfo(mds::FsInfoEntry* fs_info) {
+Status LocalMetaSystem::GenFsInfo(mds::FsInfoEntry* fs_info,
+                                  DaosProvision& daos) {
   fs_info->set_fs_id(kFsId);
   fs_info->set_fs_name(fs_name_);
   fs_info->set_root_ino(kRootIno);
@@ -1846,7 +1917,7 @@ Status LocalMetaSystem::GenFsInfo(mds::FsInfoEntry* fs_info) {
 
   fs_info->set_status(pb::mds::FsStatus::NORMAL);
 
-  return SetFsStorageInfo(*fs_info, storage_info_);
+  return SetFsStorageInfo(*fs_info, storage_info_, daos);
 }
 
 Status LocalMetaSystem::InitFsInfo() {
@@ -1862,7 +1933,8 @@ Status LocalMetaSystem::InitFsInfo() {
   }
 
   // not found, create new fs_info
-  status = GenFsInfo(&fs_info_);
+  DaosProvision daos;
+  status = GenFsInfo(&fs_info_, daos);
   if (!status.ok()) return status;
 
   // write to leveldb
@@ -1872,9 +1944,14 @@ Status LocalMetaSystem::InitFsInfo() {
   };
 
   status = Put(kvs);
-  if (!status.ok()) return status;
-
-  return Status::OK();
+  if (!status.ok() && fs_info_.fs_type() == pb::mds::FsType::DAOS) {
+    auto rollback =
+        blockaccess::RollbackDaosContainerForCreateFs(daos.opts, daos.state);
+    if (!rollback.ok()) {
+      LOG(ERROR) << "DAOS rollback failed: " << rollback.ToString();
+    }
+  }
+  return status;
 }
 
 Status LocalMetaSystem::InitFsQuota() {

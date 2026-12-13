@@ -81,6 +81,83 @@ class RetryTimer final : public Executor {
   bool reject = false;
 };
 
+// Inject one failed submission. Successful retries go through the real
+// BlockAccesserImpl completion wrapper on a fake poller, without a DAOS pool.
+class DaosFaultAccesser final : public blockaccess::BlockAccesserImpl {
+ public:
+  using BlockAccesserImpl::BlockAccesserImpl;
+
+  void AsyncGet(const std::string& key,
+                blockaccess::GetObjectAsyncContextSPtr op) override {
+    if (!FailFirst(op)) BlockAccesserImpl::AsyncGet(key, std::move(op));
+  }
+
+  void AsyncPut(const std::string& key,
+                blockaccess::PutObjectAsyncContextSPtr op) override {
+    if (!FailFirst(op)) BlockAccesserImpl::AsyncPut(key, std::move(op));
+  }
+
+  Status error;
+  int attempts = 0;
+
+ private:
+  template <typename Op>
+  bool FailFirst(const Op& op) {
+    EXPECT_EQ(op->max_retries, 0u);
+    EXPECT_FALSE(op->backend_retried);
+    if (++attempts != 1) return false;
+    op->status = error;
+    op->cb(op);
+    return true;
+  }
+};
+
+TEST_F(DirectBlockStoreTest, DaosRetryOwnershipAndFatalErrors) {
+  gflags::FlagSaver flags;
+  blockaccess::FLAGS_use_fake_poller_accesser = true;
+  blockcache::FLAGS_storage_put_max_tries = 2;
+  blockcache::FLAGS_storage_get_max_tries = 2;
+  blockcache::FLAGS_storage_get_notfound_max_tries = 2;
+  blockaccess::BlockAccessOptions options{};
+  options.type = blockaccess::AccesserType::kDaos;
+  DaosFaultAccesser accesser(options);
+  ASSERT_TRUE(accesser.Init().ok());
+  DirectBlockStore direct(&hub, &accesser);
+  ASSERT_TRUE(direct.Start().ok());
+  EXPECT_EQ(direct.GetCallbackDomain(),
+            blockaccess::CallbackDomain::kPollerSensitive);
+  RetryTimer timer;
+  ON_CALL(hub, GetReadCleanupExecutor()).WillByDefault(Return(&timer));
+
+  auto check = [&](Status error, bool put, bool retry) {
+    SCOPED_TRACE(error.ToString());
+    accesser.error = error;
+    accesser.attempts = 0;
+    std::promise<Status> done;
+    auto cb = [&](Status s) { done.set_value(std::move(s)); };
+    uint8_t byte = 0;
+    if (put) {
+      direct.PutAsync(nullptr, {block, IOBuffer("abc", 3)}, cb);
+    } else {
+      direct.RangeAsync(nullptr, {block, 0, 1, {&byte, 0, 1}}, cb);
+    }
+    EXPECT_EQ(timer.TaskNum(), retry ? 1 : 0);
+    if (timer.pending) timer.Fire();
+    auto result = done.get_future().get();
+    EXPECT_EQ(accesser.attempts, retry ? 2 : 1);
+    EXPECT_EQ(result.ToString(), (retry ? Status::OK() : error).ToString());
+  };
+  for (bool put : {false, true}) {
+    check(Status::NoSpace("full"), put, false);
+    check(Status::NoPermission("denied"), put, false);
+    check(Status::NoPermitted("forbidden"), put, false);
+    check(Status::InvalidParam("invalid"), put, false);
+    check(Status::Timeout("transient"), put, true);
+    check(Status::NotFound("missing"), put, !put);
+  }
+  direct.Shutdown();
+}
+
 TEST_F(DirectBlockStoreTest, RetriesGetAndPutWithoutLosingPayload) {
   gflags::FlagSaver flags;
   blockcache::FLAGS_storage_put_max_tries = 2;
