@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -342,6 +343,7 @@ class GcProcessor {
   OperationProcessorSPtr operation_processor_;
 
   // fs_id -> data accessor
+  std::mutex block_accessers_mu_;
   std::map<uint32_t, blockaccess::BlockAccesserSPtr> block_accessers_;
 
   FileSystemSetSPtr file_system_set_;

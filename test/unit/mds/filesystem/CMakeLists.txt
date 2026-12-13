@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-file(GLOB TEST_DINGOFS_MDS_FILESYSTEM_SRCS
+file(GLOB TEST_DINGOFS_MDS_FILESYSTEM_SRCS CONFIGURE_DEPENDS
   "*.cc"
 )
 

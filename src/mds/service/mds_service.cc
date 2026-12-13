@@ -2850,6 +2850,13 @@ void MDSServiceImpl::DoGetFsQuota(google::protobuf::RpcController*, const pb::md
   }
 
   response->mutable_quota()->Swap(&quota);
+
+  uint64_t backend_avail = 0;
+  blockaccess::DaosPoolSpaceInfo daos_space;
+  const auto fs_info = file_system->GetFsInfo();
+  if (file_system_set_->QueryCachedDaosPoolSpace(fs_info, &daos_space, &backend_avail)) {
+    response->set_backend_avail_bytes(backend_avail);
+  }
 }
 
 void MDSServiceImpl::GetFsQuota(google::protobuf::RpcController* controller, const pb::mds::GetFsQuotaRequest* request,
@@ -2958,6 +2965,15 @@ void MDSServiceImpl::DoGetDirQuota(google::protobuf::RpcController*, const pb::m
   }
 
   response->mutable_quota()->Swap(&quota);
+
+  if (!request->not_use_fs_quota()) {
+    uint64_t backend_avail = 0;
+    blockaccess::DaosPoolSpaceInfo daos_space;
+    const auto fs_info = file_system->GetFsInfo();
+    if (file_system_set_->QueryCachedDaosPoolSpace(fs_info, &daos_space, &backend_avail)) {
+      response->set_backend_avail_bytes(backend_avail);
+    }
+  }
 }
 
 void MDSServiceImpl::GetDirQuota(google::protobuf::RpcController* controller,
