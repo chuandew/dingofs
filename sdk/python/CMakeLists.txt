@@ -46,6 +46,16 @@ target_link_options(_dingofs_core PRIVATE
     "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/librados_version.map"
 )
 
+if(WITH_LIBDAOS AND DINGOFS_DAOS_RUNTIME_LIB_DIRS)
+    target_link_options(_dingofs_core PRIVATE "$<BUILD_INTERFACE:-Wl,--disable-new-dtags>")
+    foreach(_dir IN LISTS DINGOFS_DAOS_RUNTIME_LIB_DIRS)
+        target_link_options(_dingofs_core PRIVATE
+            "$<BUILD_INTERFACE:-Wl,-rpath-link,${_dir}>"
+            "$<BUILD_INTERFACE:-Wl,-rpath,${_dir}>"
+        )
+    endforeach()
+endif()
+
 # scikit-build-core 通过 cmake install 收集产物打入 wheel。
 # DESTINATION 使用 scikit-build-core 约定的 skbuild 相对路径：
 #   - 安装到 dingofs/ 包目录，与 wheel.packages = ["dingofs"] 对齐。

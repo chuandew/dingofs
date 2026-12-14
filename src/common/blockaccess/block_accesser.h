@@ -45,6 +45,8 @@ class BlockAccesser {
     return CallbackDomain::kNormalWorker;
   }
 
+  virtual bool IsNonBlockingAsync() const { return false; }
+
   virtual Status Init() = 0;
 
   virtual Status Stop() = 0;
@@ -108,6 +110,7 @@ class BlockAccesserImpl : public BlockAccesser {
   ~BlockAccesserImpl() override { Stop(); }
 
   CallbackDomain GetCallbackDomain() const override { return domain_.load(); }
+  bool IsNonBlockingAsync() const override;
 
   Status Init() override;
 

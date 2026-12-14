@@ -17,12 +17,14 @@
 #ifndef DINGOFS_COMMON_BLOCK_ACCESS_ACCESSER_COMMON_H_
 #define DINGOFS_COMMON_BLOCK_ACCESS_ACCESSER_COMMON_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <list>
 #include <memory>
 #include <string>
 
+#include "common/blockaccess/daos/daos_common.h"
 #include "common/blockaccess/files/file_common.h"
 #include "common/blockaccess/put_payload.h"
 #include "common/blockaccess/rados/rados_common.h"
@@ -70,6 +72,7 @@ enum AccesserType : uint8_t {
   kS3 = 0,
   kRados = 1,
   kLocalFile = 2,
+  kDaos = 3,
 };
 
 inline std::string AccesserType2Str(const AccesserType& type) {
@@ -78,6 +81,8 @@ inline std::string AccesserType2Str(const AccesserType& type) {
       return "S3";
     case kRados:
       return "Rados";
+    case kDaos:
+      return "Daos";
     case kLocalFile:
       return "LocalFile";
     default:
@@ -90,6 +95,7 @@ struct BlockAccessOptions {
   S3Options s3_options;
   RadosOptions rados_options;
   LocalFileOptions file_options;
+  DaosOptions daos_options;
   BlockAccesserThrottleOptions throttle_options;
 };
 
@@ -130,6 +136,11 @@ struct PutObjectAsyncContext {
   Status status;
 
   uint32_t retry{0};
+  // When > 0, non-blocking backends (e.g. DaosAccesser Reactor) retry
+  // transient/stale failures in-place without blocking threads. Leave 0 when
+  // an outer layer (such as blockcache::ObjectStorage) owns retries.
+  uint32_t max_retries{0};
+  bool backend_retried{false};
   PutObjectAsyncCallBack cb;
 };
 
@@ -151,6 +162,8 @@ struct GetObjectAsyncContext {
   size_t actual_len{0};
 
   uint32_t retry{0};
+  uint32_t max_retries{0};
+  bool backend_retried{false};
   GetObjectAsyncCallBack cb;
 };
 
@@ -167,8 +180,29 @@ struct DeleteObjectAsyncContext {
   Status status;
 
   uint32_t retry{0};
+  uint32_t max_retries{0};
+  bool backend_retried{false};
   DeleteObjectAsyncCallBack cb;
 };
+
+// Matches ObjectStorage::IsRetriable: fatal errors (ENOSPC, EACCES, EINVAL,
+// ENOENT, EOPNOTSUPP, Abort) fast-fail with zero retries; transient network,
+// timeout, I/O, and stale-handle errors are eligible for backoff retry.
+inline bool IsRetriableStorageStatus(const Status& status) {
+  return !status.ok() && !status.IsNotFound() && !status.IsNotSupport() &&
+         !status.IsAbort() && !status.IsStop() && !status.IsNoSpace() &&
+         !status.IsNoPermission() && !status.IsNoPermitted() &&
+         !status.IsInvalidParam();
+}
+
+inline uint64_t ComputeDirectRetryBackoffNs(uint32_t retry_attempt,
+                                            bool is_put) {
+  // Cap before squaring to avoid overflowing large retry counts.
+  const uint64_t attempt = std::clamp(retry_attempt, 1u, 50u);
+  const uint64_t ms = is_put ? std::min<uint64_t>(20 * attempt * attempt, 1000)
+                             : 10 * attempt;
+  return ms * 1000000ULL;
+}
 
 struct BatchDeleteObjectAsyncContext {
   // `origin_keys` is caller-side correlation/log only; backends MUST use the

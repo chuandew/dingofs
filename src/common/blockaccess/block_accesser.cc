@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "common/blockaccess/block_access_log.h"
+#include "common/blockaccess/daos/daos_accesser.h"
 #include "common/blockaccess/fake/fake_accesser.h"
 #include "common/blockaccess/fake/fake_poller_accesser.h"
 #include "common/blockaccess/files/file_accesser.h"
@@ -87,6 +88,13 @@ void BlockAccesserImpl::AsyncRequestInflightBytesThrottle::OnComplete(
   bthread::futex_wake_private(&generation_, INT_MAX);
 }
 
+bool BlockAccesserImpl::IsNonBlockingAsync() const {
+  return options_.type == AccesserType::kDaos && !FLAGS_use_fake_block_access &&
+         !FLAGS_use_fake_poller_accesser && FLAGS_daos_inline_submit &&
+         !options_.throttle_options.HasRateLimit() &&
+         options_.throttle_options.maxAsyncRequestInflightBytes == 0;
+}
+
 Status BlockAccesserImpl::Init() {
   std::lock_guard<std::mutex> lock(lifecycle_mu_);
   if (data_accesser_) return Status::OK();
@@ -109,6 +117,10 @@ Status BlockAccesserImpl::Init() {
       data_accesser_ =
           std::make_unique<FileAccesser>(options_.file_options.path);
       container_name_ = options_.file_options.path;
+    } else if (options_.type == AccesserType::kDaos) {
+      data_accesser_ = std::make_unique<DaosAccesser>(options_.daos_options);
+      container_name_ = options_.daos_options.EffectivePool() + "/" +
+                        options_.daos_options.EffectiveContainer();
     } else {
       return Status::InvalidParam("unsupported accesser type");
     }
@@ -394,7 +406,8 @@ Status BlockAccesserImpl::Delete(const std::string& key) {
     });
 
     s = data_accesser_->Delete(key);
-    if (s.ok() || !data_accesser_->BlockExist(key)) {
+    if (!s.ok() && options_.type != AccesserType::kDaos &&
+        !data_accesser_->BlockExist(key)) {
       s = Status::OK();
     }
   }

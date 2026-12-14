@@ -53,7 +53,7 @@ struct FlagsInfo {
 // Used by both dingo-client --help and DingofsClient::ListOptions/PrintOptions.
 static const std::vector<std::string> kSdkFlagPatterns = {
     "src/client",     "src/blockcache", "options/blockaccess",
-    "options/client", "options/common",
+    "options/client", "options/common", "blockaccess/daos",
 };
 
 static FlagsInfo g_flags;
