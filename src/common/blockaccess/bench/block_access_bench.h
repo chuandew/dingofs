@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/blockaccess/block_accesser.h"
+#include "common/blockaccess/daos/daos_common.h"
 #include "common/status.h"
 
 // Performance optimization macros from elbencho
@@ -255,8 +256,8 @@ struct BenchOptions {
   std::string daos_rp_oclass{"RP_2GX"};
   std::string daos_ec_oclass{"AUTO"};
   uint32_t daos_ec_cell_sz{65536};
-  uint32_t daos_fs_shards{128};
-  uint32_t daos_fs_buckets{128};
+  uint32_t daos_fs_shards{kDefaultDaosObjShards};
+  uint32_t daos_fs_buckets{kDefaultDaosDkeyBuckets};
   std::string daos_csum{"off"};
   int32_t daos_rd_fac{-1};
   uint32_t daos_rd_lvl{2};

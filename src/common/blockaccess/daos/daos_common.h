@@ -36,8 +36,8 @@ inline constexpr uint32_t kDaosLayoutVersion = 2;
 inline constexpr size_t kDaosSmallBucketThresholdBytes = 64 * 1024;
 inline constexpr size_t kDaosEcThresholdBytes = 256 * 1024;
 inline constexpr uint32_t kDaosSmallBucketWaveDepth = 1024;
-inline constexpr uint32_t kDefaultDaosObjShards = 128;
-inline constexpr uint32_t kDefaultDaosDkeyBuckets = 128;
+inline constexpr uint32_t kDefaultDaosObjShards = 512;
+inline constexpr uint32_t kDefaultDaosDkeyBuckets = 32;
 inline constexpr char kDefaultDaosOtype[] = "DAOS_OT_MULTI_UINT64";
 inline constexpr char kDefaultDaosRpOclass[] = "RP_2GX";
 inline constexpr char kDaosEcOclassAuto[] = "AUTO";
@@ -50,6 +50,14 @@ inline constexpr uint32_t kDefaultDaosCsumChunkSize = 32768;
 inline constexpr bool kDefaultDaosCsumServerVerify = false;
 inline constexpr size_t kDaosMaxLabelLen = 127;
 inline constexpr uint64_t kDaosBucketDkeyFlag = 1ULL << 63;
+inline constexpr uint32_t kDaosInlineBlockIndexBits = 14;
+inline constexpr uint32_t kDaosInlineSliceIdBits =
+    63 - kDaosInlineBlockIndexBits;
+inline constexpr uint32_t kDaosMaxInlineBlockIndex =
+    (1U << kDaosInlineBlockIndexBits) - 1;
+inline constexpr uint64_t kDaosMaxInlineSliceId =
+    (1ULL << kDaosInlineSliceIdBits) - 1;
+static_assert(kDaosInlineBlockIndexBits + kDaosInlineSliceIdBits == 63);
 inline constexpr uint64_t kDaosIndepDataAkeyU64 = 1ULL;
 inline constexpr uint64_t kDaosIndepHashedDataAkeyU64 = 2ULL;
 inline constexpr uint64_t kDaosMinRxmBufferSize = 32768;
@@ -230,8 +238,8 @@ void DaosMurmurHash3_128(const void* data, size_t len, uint64_t seed,
 
 // Parsed DingoFS StoreKey ("blocks/<d1>/<d2>/<id>_<idx>_<sz>" or
 // "<id>_<idx>_<sz>"). Domain-separated 64-bit integer akey:
-// - Bit 63 == 0: inline [0][43-bit slice_id][20-bit block_index], strictly
-//   injective for slice_id < 2^43 and block_index < 2^20;
+// - Bit 63 == 0: inline [0][49-bit slice_id][14-bit block_index], strictly
+//   injective for slice_id < 2^49 and block_index < 2^14;
 // - Bit 63 == 1: hashed key for overflow slice_id/index or non-BlockKey keys
 //   (e.g. TensorKey), guaranteed disjoint from all inline BlockKeys.
 struct ParsedDingoBlockKey {
@@ -253,6 +261,7 @@ struct DaosKeyRoute {
   uint64_t dkey_u64{0};
   uint64_t akey_u64{0};
   bool use_ec{false};
+  bool can_punch_dkey{false};
   uint32_t block_size{0};
   bool has_intrinsic_size{false};
 };
@@ -261,6 +270,13 @@ struct DaosKeyRoute {
 // DingoFS filesystem layout mode (opts must already be normalized).
 DaosKeyRoute RouteDaosBlockKey(std::string_view key, uint64_t fallback_size,
                                const DaosOptions& opts);
+
+inline bool ShouldPunchDaosDkey(bool use_fs_layout, bool is_integer_keys,
+                                bool has_ec_table, const DaosKeyRoute& route) {
+  if (route.is_bucketed) return false;
+  if (!use_fs_layout || !is_integer_keys) return true;
+  return has_ec_table && route.use_ec && route.can_punch_dkey;
+}
 
 // Fill defaults and validate power-of-two shards/buckets, otype, and stripe
 // parameters. Returns true if valid, false with human-readable *err otherwise.

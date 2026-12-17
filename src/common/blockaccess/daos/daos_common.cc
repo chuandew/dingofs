@@ -506,13 +506,12 @@ ParsedDingoBlockKey ParseDingoBlockKey(std::string_view key,
       if (ParseUintSv(head.substr(0, u1), &slice_id) &&
           ParseUintSv(head.substr(u1 + 1), &block_index) &&
           ParseUintSv(base.substr(u2 + 1), &block_size)) {
-        constexpr uint32_t kIndexBits = 20;
-        constexpr uint64_t kIndexMask = (1ULL << kIndexBits) - 1;
-        constexpr uint64_t kMaxInlineSliceId = (1ULL << 43) - 1;
         uint64_t packed = 0;
-        if (slice_id <= kMaxInlineSliceId && block_index <= kIndexMask) {
-          packed = (slice_id << kIndexBits) |
-                   (static_cast<uint64_t>(block_index) & kIndexMask);
+        if (slice_id <= kDaosMaxInlineSliceId &&
+            block_index <= kDaosMaxInlineBlockIndex) {
+          packed =
+              (slice_id << kDaosInlineBlockIndexBits) |
+              (static_cast<uint64_t>(block_index) & kDaosMaxInlineBlockIndex);
         } else {
           uint64_t h1 = 0, h2 = 0;
           DaosMurmurHash3_128(base.data(), base.size(), 0x5536344bULL, &h1,
@@ -562,14 +561,23 @@ DaosKeyRoute RouteDaosBlockKey(std::string_view key, uint64_t fallback_size,
                       &h1, &h2);
   route.shard_index =
       IsPowerOfTwoU32(nshards) ? h1 & (nshards - 1) : h1 % nshards;
-  route.dkey_u64 = parsed.akey_u64 & ~kDaosBucketDkeyFlag;
-  // The dkey reserves bit 63 for buckets. Preserve the domain in the akey.
-  route.akey_u64 =
-      parsed.is_hashed ? kDaosIndepHashedDataAkeyU64 : kDaosIndepDataAkeyU64;
   route.use_ec = HasConcreteDaosEcOclass(opts.ec_oclass) &&
                  opts.full_stripe_bytes > 0 &&
                  (!parsed.has_intrinsic_size ||
                   parsed.block_size >= opts.full_stripe_bytes);
+  if (route.use_ec) {
+    // _ec has no buckets, so bit 63 separates inline and hashed dkeys.
+    route.dkey_u64 = parsed.akey_u64;
+    route.akey_u64 = kDaosIndepDataAkeyU64;
+    route.can_punch_dkey = true;
+  } else {
+    // _rp reserves bit 63 for buckets. Independent keys can share a dkey
+    // across domains, so deletes must target the individual akey.
+    route.dkey_u64 = parsed.akey_u64 & ~kDaosBucketDkeyFlag;
+    route.akey_u64 =
+        parsed.is_hashed ? kDaosIndepHashedDataAkeyU64 : kDaosIndepDataAkeyU64;
+    route.can_punch_dkey = false;
+  }
   return route;
 }
 

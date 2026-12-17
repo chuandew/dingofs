@@ -1543,7 +1543,7 @@ struct DaosAccesser::Impl {
     daos_key_t akey{};
     uint64_t dkey_u64{0};
     uint64_t akey_u64{0};
-    bool is_bucketed{false};
+    bool punch_dkey{false};
     bool prerouted{false};
     bool prerouted_use_ec{false};
     size_t prerouted_shard{0};
@@ -1605,7 +1605,7 @@ struct DaosAccesser::Impl {
       key_ptr = key_inline;
       dkey_u64 = 0;
       akey_u64 = 0;
-      is_bucketed = false;
+      punch_dkey = false;
       prerouted = false;
       prerouted_use_ec = false;
       prerouted_shard = 0;
@@ -1886,10 +1886,12 @@ struct DaosAccesser::Impl {
     if (use_fs_layout && mode == DaosMode::kShardedObj &&
         otype == DAOS_OT_MULTI_UINT64 && dkey_slice == 0) {
       const auto route = RouteDaosBlockKey(key, op->known_block_size, options);
+      const bool use_ec = has_ec_table && route.use_ec;
       op->prerouted = true;
-      op->prerouted_use_ec = route.use_ec;
+      op->prerouted_use_ec = use_ec;
       op->prerouted_shard = route.shard_index;
-      op->is_bucketed = route.is_bucketed;
+      op->punch_dkey = ShouldPunchDaosDkey(
+          use_fs_layout, /*is_integer_keys=*/true, has_ec_table, route);
       op->dkey_u64 = route.dkey_u64;
       op->akey_u64 = route.akey_u64;
     } else {
@@ -1901,7 +1903,7 @@ struct DaosAccesser::Impl {
                        std::string_view piece_key, uint64_t fallback_size,
                        daos_handle_t* out_oh, daos_key_t* out_dkey,
                        daos_key_t* out_akey, uint64_t* out_dkey_u64,
-                       uint64_t* out_akey_u64, bool* out_is_bucketed,
+                       uint64_t* out_akey_u64, bool* out_punch_dkey,
                        char* out_dkey_str_buf, size_t out_dkey_str_cap) const {
     const auto& shard_ohs = snap.rp_ohs;
     if (use_fs_layout) {
@@ -1911,7 +1913,10 @@ struct DaosAccesser::Impl {
       const auto& table = use_ec ? snap.ec_ohs : shard_ohs;
       *out_oh = route.shard_index < table.size() ? table[route.shard_index]
                                                  : DAOS_HDL_INVAL;
-      *out_is_bucketed = route.is_bucketed;
+      if (out_punch_dkey != nullptr) {
+        *out_punch_dkey = ShouldPunchDaosDkey(
+            true, otype == DAOS_OT_MULTI_UINT64, has_ec_table, route);
+      }
       if (otype == DAOS_OT_MULTI_UINT64) {
         *out_dkey_u64 = route.dkey_u64;
         *out_akey_u64 = route.akey_u64;
@@ -1933,8 +1938,9 @@ struct DaosAccesser::Impl {
       return;
     }
 
-    *out_is_bucketed = dkey_mode == DaosDkeyMode::kBucket;
-    if (!*out_is_bucketed) {
+    const bool bucketed = dkey_mode == DaosDkeyMode::kBucket;
+    if (out_punch_dkey != nullptr) *out_punch_dkey = !bucketed;
+    if (!bucketed) {
       uint64_t h1 = 0, h2 = 0;
       MurmurHash3_128(piece_key.data(), piece_key.size(), 0x53485244ULL, &h1,
                       &h2);
@@ -2754,12 +2760,10 @@ Status DaosAccesser::Impl::Put(const std::string& key,
       daos_handle_t oh = DAOS_HDL_INVAL;
       daos_key_t dkey{}, akey{};
       uint64_t dkey_u64 = 0, akey_u64 = 0;
-      bool is_bucketed = false;
       char dkey_inline[48];
       const auto snap = ShardSnapshot();
       BindShardedKeys(*snap, piece_key, size, &oh, &dkey, &akey, &dkey_u64,
-                      &akey_u64, &is_bucketed, dkey_inline,
-                      sizeof(dkey_inline));
+                      &akey_u64, nullptr, dkey_inline, sizeof(dkey_inline));
       daos_recx_t recx{0, n};
       daos_iod_t iod{};
       iod.iod_name = akey;
@@ -2822,14 +2826,12 @@ Status DaosAccesser::Impl::Get(const std::string& key, std::string* data) {
       daos_handle_t oh = DAOS_HDL_INVAL;
       daos_key_t dkey{}, akey{};
       uint64_t dkey_u64 = 0, akey_u64 = 0;
-      bool is_bucketed = false;
       char dkey_inline[48];
       const auto snap = ShardSnapshot();
       uint64_t size = 0;
       int rc = 0;
       BindShardedKeys(*snap, piece_key, 0, &oh, &dkey, &akey, &dkey_u64,
-                      &akey_u64, &is_bucketed, dkey_inline,
-                      sizeof(dkey_inline));
+                      &akey_u64, nullptr, dkey_inline, sizeof(dkey_inline));
       if (iod_type == DaosIodType::kArray) {
         daos_recx_t max_recx{};
         rc = daos_obj_query_key(oh, DAOS_TX_NONE, DAOS_GET_MAX | DAOS_GET_RECX,
@@ -2975,12 +2977,10 @@ Status DaosAccesser::Impl::Range(const std::string& key, off_t offset,
       daos_handle_t oh = DAOS_HDL_INVAL;
       daos_key_t dkey{}, akey{};
       uint64_t dkey_u64 = 0, akey_u64 = 0;
-      bool is_bucketed = false;
       char dkey_inline[48];
       const auto snap = ShardSnapshot();
       BindShardedKeys(*snap, piece_key, 0, &oh, &dkey, &akey, &dkey_u64,
-                      &akey_u64, &is_bucketed, dkey_inline,
-                      sizeof(dkey_inline));
+                      &akey_u64, nullptr, dkey_inline, sizeof(dkey_inline));
       if (iod_type == DaosIodType::kArray) {
         daos_recx_t recx{local_off, n};
         daos_iod_t iod{};
@@ -3115,13 +3115,13 @@ Status DaosAccesser::Impl::Delete(const std::string& key) {
       daos_handle_t oh = DAOS_HDL_INVAL;
       daos_key_t dkey{}, akey{};
       uint64_t dkey_u64 = 0, akey_u64 = 0;
-      bool is_bucketed = false;
+      bool punch_dkey = false;
       char dkey_inline[48];
       const auto snap = ShardSnapshot();
       BindShardedKeys(*snap, piece_key, 0, &oh, &dkey, &akey, &dkey_u64,
-                      &akey_u64, &is_bucketed, dkey_inline,
+                      &akey_u64, &punch_dkey, dkey_inline,
                       sizeof(dkey_inline));
-      if (!use_fs_layout && !is_bucketed) {
+      if (punch_dkey) {
         rc = daos_obj_punch_dkeys(oh, DAOS_TX_NONE, 0, 1, &dkey, nullptr);
       } else {
         rc =
@@ -3164,10 +3164,9 @@ bool DaosAccesser::Impl::BlockExist(const std::string& key) {
     daos_handle_t oh = DAOS_HDL_INVAL;
     daos_key_t dkey{}, akey{};
     uint64_t dkey_u64 = 0, akey_u64 = 0;
-    bool is_bucketed = false;
     char dkey_inline[48];
     BindShardedKeys(*snap, key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64,
-                    &is_bucketed, dkey_inline, sizeof(dkey_inline));
+                    nullptr, dkey_inline, sizeof(dkey_inline));
     if (iod_type == DaosIodType::kArray) {
       daos_recx_t recx{};
       int rc =
@@ -3454,7 +3453,7 @@ int DaosAccesser::Impl::Launch(Queue* queue, Op* op) {
               static_cast<unsigned>(group.akey_iovs.size()),
               group.akey_iovs.data(), &op->ev);
         }
-        if (!use_fs_layout && !op->is_bucketed) {
+        if (op->punch_dkey) {
           return daos_obj_punch_dkeys(op->oh, DAOS_TX_NONE, 0, 1, &op->dkey,
                                       &op->ev);
         }
@@ -3520,7 +3519,7 @@ void DaosAccesser::Impl::StartOpOnReactor(Queue* queue, Op* op) {
     } else {
       BindShardedKeys(*snap, op->KeyView(), op->known_block_size, &op->oh,
                       &op->dkey, &op->akey, &op->dkey_u64, &op->akey_u64,
-                      &op->is_bucketed, op->dkey_inline,
+                      &op->punch_dkey, op->dkey_inline,
                       sizeof(op->dkey_inline));
     }
     if (op->kind == OpKind::kPut) {
@@ -4185,15 +4184,25 @@ void DaosAccesser::AsyncBatchDelete(
   batch->ctx = std::move(context);
 
   auto enqueue = [&](std::string_view key,
-                     std::unique_ptr<Impl::BatchPunchGroup> group) {
+                     std::unique_ptr<Impl::BatchPunchGroup> group,
+                     const DaosKeyRoute* preroute = nullptr) {
     batch->remaining.fetch_add(1, std::memory_order_relaxed);
     auto* queue = impl_->PickQueue();
     auto* op = impl_->AcquireOp(queue);
     op->kind = Impl::OpKind::kBatchDeleteShard;
     op->phase = Impl::Phase::kDestroy;
     if (group) {
-      op->is_bucketed = true;
+      op->punch_dkey = false;
       op->batch_punch = std::move(group);
+    } else if (preroute) {
+      op->prerouted = true;
+      op->prerouted_use_ec = impl_->has_ec_table && preroute->use_ec;
+      op->prerouted_shard = preroute->shard_index;
+      op->punch_dkey = ShouldPunchDaosDkey(impl_->use_fs_layout,
+                                           /*is_integer_keys=*/true,
+                                           impl_->has_ec_table, *preroute);
+      op->dkey_u64 = preroute->dkey_u64;
+      op->akey_u64 = preroute->akey_u64;
     } else {
       op->SetKey(key);
     }
@@ -4209,9 +4218,9 @@ void DaosAccesser::AsyncBatchDelete(
     const bool integer_keys = impl_->otype == DAOS_OT_MULTI_UINT64;
     for (const auto& key : keys) {
       const auto route = RouteDaosBlockKey(key, 0, impl_->options);
-      // Independent string dkeys are the original keys, not bucket names.
-      if (!integer_keys && !route.is_bucketed) {
-        enqueue(key, nullptr);
+      if (ShouldPunchDaosDkey(/*use_fs_layout=*/true, integer_keys,
+                              impl_->has_ec_table, route)) {
+        enqueue(key, nullptr, integer_keys ? &route : nullptr);
         continue;
       }
       const bool use_ec = impl_->has_ec_table && route.use_ec;

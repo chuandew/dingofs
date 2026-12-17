@@ -100,8 +100,8 @@ TEST(DaosVfsMetaHelperTest, ConvertsStoreTypeAndDaosLayoutFieldsFaithfully) {
   EXPECT_TRUE(pb_d.has_rd_fac());
   EXPECT_EQ(pb_d.rd_fac(), 0u);
   EXPECT_EQ(def.layout_version, 2u);
-  EXPECT_EQ(def.obj_shards, 128u);
-  EXPECT_EQ(def.dkey_buckets, 128u);
+  EXPECT_EQ(def.obj_shards, 512u);
+  EXPECT_EQ(def.dkey_buckets, 32u);
   EXPECT_EQ(def.rp_oclass, "RP_2GX");
   EXPECT_EQ(def.ec_cell_sz, 65536u);
   EXPECT_EQ(def.rd_lvl, 2u);

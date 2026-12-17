@@ -46,6 +46,7 @@
 
 #include "common/block/block_key.h"
 #include "common/blockaccess/daos/daos_accesser.h"
+#include "common/blockaccess/daos/daos_common.h"
 
 // Helper function to set CPU affinity for a thread
 static void SetThreadAffinity(uint32_t thread_id) {
@@ -556,8 +557,10 @@ Status BlockAccessBench::InitAccesser() {
   if (options_.daos_fs_layout && options_.key_prefix == "block_") {
     options_.daos_fs_key_format = true;
   }
+  constexpr uint64_t kInlineSliceCount = kDaosMaxInlineSliceId + 1;
   if (options_.daos_fs_key_format && !options_.verify_lifecycle &&
-      options_.daos_slice_id_base > (1ULL << 43) - options_.num_ops) {
+      (options_.daos_slice_id_base > kInlineSliceCount ||
+       options_.num_ops > kInlineSliceCount - options_.daos_slice_id_base)) {
     return Status::InvalidParam("Slice IDs exceed the inline BlockKey limit");
   }
   const auto init_t0 = Timer::now();
@@ -1159,8 +1162,8 @@ struct LifecycleBlock {
   std::string Pattern() const {
     // The inline BlockKey uses 63 bits. Reserve the high bit for overwrites
     // and mix each word independently with the SplitMix64 permutation.
-    const uint64_t seed =
-        (uint64_t{overwritten} << 63) | (key.id << 20) | key.index;
+    const uint64_t seed = (uint64_t{overwritten} << 63) |
+                          (key.id << kDaosInlineBlockIndexBits) | key.index;
     std::string bytes(key.size, '\0');
     for (size_t offset = 0; offset < bytes.size(); offset += sizeof(uint64_t)) {
       uint64_t x = seed + (offset / 8 + 1) * 0x9e3779b97f4a7c15ULL;
@@ -1182,8 +1185,7 @@ class DaosLifecycleVerifier {
   void Run(const DaosOptions& opts, uint64_t base) {
     const uint64_t stride = uint64_t{opts.obj_shards} * opts.dkey_buckets;
     constexpr size_t kBurst = 1200;
-    constexpr uint64_t kMaxSlice = (1ULL << 43) - 1;
-    if (!Check(base <= kMaxSlice - (kBurst - 1) * stride,
+    if (!Check(base <= kDaosMaxInlineSliceId - (kBurst - 1) * stride,
                "Slice IDs exceed the inline BlockKey limit"))
       return;
 
@@ -1203,7 +1205,7 @@ class DaosLifecycleVerifier {
       const auto& key = block.key;
       const auto store_key = key.StoreKey();
       const auto route = RouteDaosBlockKey(store_key, 0, opts);
-      const uint64_t packed = (key.id << 20) | key.index;
+      const uint64_t packed = (key.id << kDaosInlineBlockIndexBits) | key.index;
       const bool small = key.size < kDaosSmallBucketThresholdBytes;
       bool valid = route.has_intrinsic_size && route.block_size == key.size &&
                    route.use_ec == (key.size >= kDaosEcThresholdBytes) &&

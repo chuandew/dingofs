@@ -20,6 +20,7 @@
 #include <iostream>
 
 #include "common/blockaccess/bench/block_access_bench.h"
+#include "common/blockaccess/daos/daos_common.h"
 
 DECLARE_bool(s3_use_crt_client);
 DECLARE_bool(s3_use_thread_pool);
@@ -72,7 +73,7 @@ Options:
   --daos_exclusive     Use exclusive containers (default: true)
   --daos_rp_oclass, --daos_ec_oclass  RP_2GX and AUTO, use resolved values on attach
   --daos_ec_cell_sz    EC cell size in bytes (default: 65536)
-  --daos_fs_shards, --daos_fs_buckets  Shards and buckets per shard (128, 128)
+  --daos_fs_shards, --daos_fs_buckets  Shards and buckets per shard (512, 32)
   --daos_csum, --daos_rd_fac, --daos_rd_lvl  Container properties (off, -1 = auto, 2)
   --daos_fs_key_format Use BlockKey paths (automatic with FS layout and block_ prefix)
   --daos_slice_id_base First slice ID for this client (default: 1)
@@ -147,8 +148,10 @@ DEFINE_string(daos_rp_oclass, "RP_2GX", "DAOS RP object class");
 DEFINE_string(daos_ec_oclass, "AUTO",
               "DAOS EC object class (use the resolved class on attach)");
 DEFINE_uint32(daos_ec_cell_sz, 65536, "DAOS EC cell size in bytes");
-DEFINE_uint32(daos_fs_shards, 128, "DAOS filesystem object shards");
-DEFINE_uint32(daos_fs_buckets, 128, "DAOS filesystem dkey buckets per shard");
+DEFINE_uint32(daos_fs_shards, dingofs::blockaccess::kDefaultDaosObjShards,
+              "DAOS filesystem object shards");
+DEFINE_uint32(daos_fs_buckets, dingofs::blockaccess::kDefaultDaosDkeyBuckets,
+              "DAOS filesystem dkey buckets per shard");
 DEFINE_string(daos_csum, "off", "DAOS checksum type");
 DEFINE_int32(daos_rd_fac, -1, "DAOS rd_fac (<0 derives it per container)");
 DEFINE_uint32(daos_rd_lvl, 2, "DAOS redundancy level");

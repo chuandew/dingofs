@@ -72,8 +72,8 @@ TEST(DaosLayoutTest, NormalizesDefaultsAndComputesFullStripeBytes) {
   ASSERT_TRUE(NormalizeAndValidateDaosLayout(&opts, &err)) << err;
   EXPECT_EQ(opts.layout_version, 2u);
   EXPECT_EQ(opts.otype, "DAOS_OT_MULTI_UINT64");
-  EXPECT_EQ(opts.obj_shards, 128u);
-  EXPECT_EQ(opts.dkey_buckets, 128u);
+  EXPECT_EQ(opts.obj_shards, 512u);
+  EXPECT_EQ(opts.dkey_buckets, 32u);
   EXPECT_EQ(opts.rp_oclass, "RP_2GX");
   EXPECT_EQ(opts.ec_oclass, "AUTO");
   EXPECT_EQ(opts.ec_cell_sz, 65536u);
@@ -261,8 +261,8 @@ TEST(DaosLayoutTest, SerializesAndVerifiesContainerAttrDetectingAnyDrift) {
   expect_drift([](DaosOptions* o) { o->fs_id = 102; });
   expect_drift([](DaosOptions* o) { o->layout_version = 1; });
   expect_drift([](DaosOptions* o) { o->otype = "DAOS_OT_MULTI_HASHED"; });
-  expect_drift([](DaosOptions* o) { o->obj_shards = 512; });
-  expect_drift([](DaosOptions* o) { o->dkey_buckets = 32; });
+  expect_drift([](DaosOptions* o) { o->obj_shards = 128; });
+  expect_drift([](DaosOptions* o) { o->dkey_buckets = 128; });
   expect_drift([](DaosOptions* o) { o->rp_oclass = "RP_3G1"; });
   expect_drift([](DaosOptions* o) { o->ec_oclass = "EC_4P2G1"; });
   expect_drift([](DaosOptions* o) { o->ec_cell_sz = 131072; });
@@ -302,7 +302,8 @@ TEST(DaosAddressingTest, BitPacks64BitAkeyWithDomainSeparationAndZeroCollision) 
   const auto p_file = ParseDingoBlockKey(bk.Filename(), 0);
   const auto p_prefixed = ParseDingoBlockKey("myfs/" + bk.StoreKey(), 0);
 
-  const uint64_t expected_akey = (123456789ULL << 20) | 3ULL;
+  const uint64_t expected_akey =
+      (123456789ULL << kDaosInlineBlockIndexBits) | 3ULL;
   EXPECT_EQ(p_store.akey_u64, expected_akey);
   EXPECT_EQ(p_file.akey_u64, expected_akey);
   EXPECT_EQ(p_prefixed.akey_u64, expected_akey);
@@ -317,27 +318,33 @@ TEST(DaosAddressingTest, BitPacks64BitAkeyWithDomainSeparationAndZeroCollision) 
   const auto p10 = ParseDingoBlockKey("1_0_4096");
   EXPECT_EQ(p00.akey_u64, 0ULL);
   EXPECT_EQ(p01.akey_u64, 1ULL);
-  EXPECT_EQ(p10.akey_u64, 1ULL << 20);
+  EXPECT_EQ(p10.akey_u64, 1ULL << kDaosInlineBlockIndexBits);
   EXPECT_NE(p00.akey_u64, p01.akey_u64);
 
-  // Max inline boundary: slice_id = 2^43 - 1, index = 2^20 - 1.
-  const uint64_t max_inline_slice = (1ULL << 43) - 1;
-  const uint32_t max_inline_idx = (1U << 20) - 1;
-  const std::string max_key = std::to_string(max_inline_slice) + "_" +
-                              std::to_string(max_inline_idx) + "_262144";
-  const auto p_max = ParseDingoBlockKey(max_key);
+  const BlockKey max_key(kDaosMaxInlineSliceId, kDaosMaxInlineBlockIndex,
+                         262144);
+  const auto p_max = ParseDingoBlockKey(max_key.Filename());
   EXPECT_EQ(p_max.akey_u64, 0x7FFFFFFFFFFFFFFFULL);
+  EXPECT_FALSE(p_max.is_hashed);
   EXPECT_TRUE(p_max.has_intrinsic_size);
   EXPECT_EQ(p_max.block_size, 262144u);
 
-  // Overflow slice_id = 2^43 switches to Domain 1 (bit 63 == 1), still keeps size.
-  const std::string ovf_key =
-      std::to_string(1ULL << 43) + "_0_4194304";
-  const auto p_ovf = ParseDingoBlockKey(ovf_key);
-  EXPECT_EQ(p_ovf.slice_id, 1ULL << 43);
+  // Overflow in either field hashes the key while preserving its metadata.
+  const auto p_ovf = ParseDingoBlockKey(
+      BlockKey(kDaosMaxInlineSliceId + 1, 0, 4194304).Filename());
+  EXPECT_EQ(p_ovf.slice_id, kDaosMaxInlineSliceId + 1);
   EXPECT_EQ(p_ovf.akey_u64 >> 63, 1u);
+  EXPECT_TRUE(p_ovf.is_hashed);
   EXPECT_TRUE(p_ovf.has_intrinsic_size);
   EXPECT_EQ(p_ovf.block_size, 4194304u);
+
+  const auto p_index_ovf = ParseDingoBlockKey(
+      BlockKey(123ULL, kDaosMaxInlineBlockIndex + 1, 262144).Filename());
+  EXPECT_EQ(p_index_ovf.slice_id, 123ULL);
+  EXPECT_EQ(p_index_ovf.akey_u64 >> 63, 1u);
+  EXPECT_TRUE(p_index_ovf.is_hashed);
+  EXPECT_TRUE(p_index_ovf.has_intrinsic_size);
+  EXPECT_EQ(p_index_ovf.block_size, 262144u);
 
   // Non-BlockKey (TensorKey) uses Domain 1 (bit 63 == 1) and has_intrinsic_size=false.
   TensorKey tk("llama", 1, 0, "abcdef0123456789", "bfloat16");
@@ -373,6 +380,7 @@ TEST(DaosAddressingTest, DualRedundancyAndPutGetDeleteRoutingConsistency) {
   auto expect_same_address = [](const DaosKeyRoute& a, const DaosKeyRoute& b) {
     EXPECT_EQ(a.is_bucketed, b.is_bucketed);
     EXPECT_EQ(a.use_ec, b.use_ec);
+    EXPECT_EQ(a.can_punch_dkey, b.can_punch_dkey);
     EXPECT_EQ(a.wave, b.wave);
     EXPECT_EQ(a.shard_index, b.shard_index);
     EXPECT_EQ(a.bucket_index, b.bucket_index);
@@ -389,12 +397,14 @@ TEST(DaosAddressingTest, DualRedundancyAndPutGetDeleteRoutingConsistency) {
       const auto route = RouteDaosBlockKey(key, size, opts);
       EXPECT_TRUE(route.is_bucketed);
       EXPECT_FALSE(route.use_ec);
-      EXPECT_EQ(route.shard_index, slice % 128);
-      EXPECT_EQ(route.bucket_index, (slice / 128) % 128);
+      EXPECT_FALSE(route.can_punch_dkey);
+      EXPECT_EQ(route.shard_index, slice % opts.obj_shards);
+      EXPECT_EQ(route.bucket_index,
+                (slice / opts.obj_shards) % opts.dkey_buckets);
       EXPECT_EQ(route.wave, slice / wave_length);
       EXPECT_EQ(route.dkey_u64,
                 (1ULL << 63) | (route.wave << 16) | route.bucket_index);
-      EXPECT_EQ(route.akey_u64, (slice << 20) | 3);
+      EXPECT_EQ(route.akey_u64, (slice << kDaosInlineBlockIndexBits) | 3);
       expect_same_address(route, RouteDaosBlockKey(key, 0, opts));
     }
   }
@@ -404,7 +414,8 @@ TEST(DaosAddressingTest, DualRedundancyAndPutGetDeleteRoutingConsistency) {
     const auto route = RouteDaosBlockKey(key, 0, opts);
     EXPECT_FALSE(route.is_bucketed);
     EXPECT_EQ(route.use_ec, size >= 262144);
-    EXPECT_EQ(route.dkey_u64, (5002ULL << 20) | 7);
+    EXPECT_EQ(route.can_punch_dkey, size >= 262144);
+    EXPECT_EQ(route.dkey_u64, (5002ULL << kDaosInlineBlockIndexBits) | 7);
     EXPECT_EQ(route.akey_u64, 1u);
     EXPECT_EQ(route.bucket_index, 0u);
     EXPECT_EQ(route.wave, 0u);
@@ -423,8 +434,15 @@ TEST(DaosAddressingTest, DualRedundancyAndPutGetDeleteRoutingConsistency) {
     const auto lookup = RouteDaosBlockKey(tensor, 0, opts);
     EXPECT_FALSE(lookup.is_bucketed);
     EXPECT_EQ(lookup.use_ec, opts.ec_oclass == "EC_4P2GX");
-    EXPECT_EQ(lookup.dkey_u64 >> 63, 0u);
-    EXPECT_EQ(lookup.akey_u64, kDaosIndepHashedDataAkeyU64);
+    if (lookup.use_ec) {
+      EXPECT_EQ(lookup.dkey_u64 >> 63, 1u);
+      EXPECT_EQ(lookup.akey_u64, kDaosIndepDataAkeyU64);
+      EXPECT_TRUE(lookup.can_punch_dkey);
+    } else {
+      EXPECT_EQ(lookup.dkey_u64 >> 63, 0u);
+      EXPECT_EQ(lookup.akey_u64, kDaosIndepHashedDataAkeyU64);
+      EXPECT_FALSE(lookup.can_punch_dkey);
+    }
     for (uint64_t fallback : {4096, 4194304}) {
       expect_same_address(lookup, RouteDaosBlockKey(tensor, fallback, opts));
     }
@@ -432,15 +450,84 @@ TEST(DaosAddressingTest, DualRedundancyAndPutGetDeleteRoutingConsistency) {
 }
 
 TEST(DaosAddressingTest, IndependentOverflowAndInlineKeysAreDisjoint) {
+  // 105 is the first overflow offset whose low 63 bits route to the same
+  // default shard with or without the domain bit.
+  const auto hashed_key =
+      BlockKey(kDaosMaxInlineSliceId + 105, 0, 262144).Filename();
+  const uint64_t low63 =
+      ParseDingoBlockKey(hashed_key).akey_u64 & ~kDaosBucketDkeyFlag;
+  const auto packed_key = BlockKey(low63 >> kDaosInlineBlockIndexBits,
+                                   low63 & kDaosMaxInlineBlockIndex, 262144)
+                              .Filename();
+
   DaosOptions opts;
-  const auto hashed = RouteDaosBlockKey("8796093445749_0_262144", 0, opts);
-  const auto packed = RouteDaosBlockKey("8115556225114_136_262144", 0, opts);
-  ASSERT_EQ(hashed.shard_index, packed.shard_index);
-  ASSERT_EQ(hashed.dkey_u64, packed.dkey_u64);
-  EXPECT_EQ(hashed.akey_u64, kDaosIndepHashedDataAkeyU64);
-  EXPECT_EQ(packed.akey_u64, kDaosIndepDataAkeyU64);
-  EXPECT_NE(std::tie(hashed.shard_index, hashed.dkey_u64, hashed.akey_u64),
-            std::tie(packed.shard_index, packed.dkey_u64, packed.akey_u64));
+  opts.pool = "tank";
+  std::string err;
+  for (const char* ec_class : {"AUTO", "NONE", "EC_4P2GX"}) {
+    SCOPED_TRACE(ec_class);
+    opts.ec_oclass = ec_class;
+    ASSERT_TRUE(NormalizeAndValidateDaosLayout(&opts, &err)) << err;
+    const auto hashed = RouteDaosBlockKey(hashed_key, 0, opts);
+    const auto packed = RouteDaosBlockKey(packed_key, 0, opts);
+    ASSERT_EQ(hashed.shard_index, packed.shard_index);
+    EXPECT_EQ(packed.dkey_u64 >> 63, 0u);
+    EXPECT_EQ(packed.akey_u64, kDaosIndepDataAkeyU64);
+    if (opts.ec_oclass == "EC_4P2GX") {
+      EXPECT_EQ(hashed.dkey_u64 >> 63, 1u);
+      EXPECT_EQ(hashed.dkey_u64, packed.dkey_u64 | kDaosBucketDkeyFlag);
+      EXPECT_EQ(hashed.akey_u64, kDaosIndepDataAkeyU64);
+      EXPECT_TRUE(hashed.can_punch_dkey);
+      EXPECT_TRUE(packed.can_punch_dkey);
+    } else {
+      EXPECT_EQ(hashed.dkey_u64, packed.dkey_u64);
+      EXPECT_EQ(hashed.akey_u64, kDaosIndepHashedDataAkeyU64);
+      EXPECT_FALSE(hashed.can_punch_dkey);
+      EXPECT_FALSE(packed.can_punch_dkey);
+    }
+    EXPECT_NE(std::tie(hashed.shard_index, hashed.dkey_u64, hashed.akey_u64),
+              std::tie(packed.shard_index, packed.dkey_u64, packed.akey_u64));
+  }
+}
+
+TEST(DaosAddressingTest, ShouldPunchDaosDkeyByLayoutAndKeyType) {
+  DaosOptions opts;
+  opts.pool = "tank";
+  opts.ec_oclass = "EC_4P2GX";
+  std::string err;
+  ASSERT_TRUE(NormalizeAndValidateDaosLayout(&opts, &err)) << err;
+
+  auto check = [](const DaosKeyRoute& route, bool integer_punch,
+                  bool string_punch) {
+    for (bool has_ec_table : {false, true}) {
+      SCOPED_TRACE(has_ec_table);
+      EXPECT_EQ(ShouldPunchDaosDkey(true, true, has_ec_table, route),
+                integer_punch && has_ec_table);
+      EXPECT_EQ(ShouldPunchDaosDkey(true, false, has_ec_table, route),
+                string_punch);
+      for (bool integer_keys : {false, true}) {
+        EXPECT_EQ(ShouldPunchDaosDkey(false, integer_keys, has_ec_table, route),
+                  !route.is_bucketed);
+      }
+    }
+  };
+  for (uint32_t size : {4096, 65535, 65536, 131072, 262144, 4194304}) {
+    SCOPED_TRACE(size);
+    const auto key = BlockKey(5002, 7, size).StoreKey();
+    check(RouteDaosBlockKey(key, 0, opts), size >= 262144, size >= 65536);
+  }
+  const auto tensor =
+      TensorKey("model", 2, 0, "deadbeefcafe1234", "float16").StoreKey();
+  auto ec = RouteDaosBlockKey(tensor, 0, opts);
+  check(ec, true, true);
+  ec.can_punch_dkey = false;
+  EXPECT_FALSE(ShouldPunchDaosDkey(true, true, true, ec));
+
+  opts.ec_oclass = "NONE";
+  ASSERT_TRUE(NormalizeAndValidateDaosLayout(&opts, &err)) << err;
+  auto rp = RouteDaosBlockKey(tensor, 0, opts);
+  check(rp, false, true);
+  rp.can_punch_dkey = true;
+  EXPECT_FALSE(ShouldPunchDaosDkey(true, true, true, rp));
 }
 
 TEST(DaosAddressingTest, WaveUses64BitBucketCountAtMaximumFanout) {

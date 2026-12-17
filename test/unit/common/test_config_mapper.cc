@@ -125,8 +125,8 @@ TEST(ConfigMapperTest, FillsDaosOptionsFromDaosFsInfoExclusiveAndShared) {
   d->set_exclusive_container(false);
   d->set_layout_version(1);
   d->set_otype("DAOS_OT_MULTI_UINT64");
-  d->set_obj_shards(512);
-  d->set_dkey_buckets(32);
+  d->set_obj_shards(256);
+  d->set_dkey_buckets(64);
   d->set_rp_oclass("S1");
   d->set_ec_oclass("EC_4P2G1");
   d->set_ec_cell_sz(65536);
@@ -151,8 +151,8 @@ TEST(ConfigMapperTest, FillsDaosOptionsFromDaosFsInfoExclusiveAndShared) {
   EXPECT_EQ(out.EffectivePool(), "11111111-2222-3333-4444-555555555555");
   EXPECT_EQ(out.EffectiveContainer(), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
   EXPECT_FALSE(out.exclusive_container);
-  EXPECT_EQ(out.obj_shards, 512u);
-  EXPECT_EQ(out.dkey_buckets, 32u);
+  EXPECT_EQ(out.obj_shards, 256u);
+  EXPECT_EQ(out.dkey_buckets, 64u);
   EXPECT_EQ(out.rp_oclass, "S1");
   EXPECT_EQ(out.ec_oclass, "EC_4P2G1");
   EXPECT_EQ(out.ec_cell_sz, 65536u);
@@ -183,8 +183,8 @@ TEST(ConfigMapperTest, FillsDaosOptionsFromDaosFsInfoExclusiveAndShared) {
   EXPECT_TRUE(min_opts.daos_options.ec_oclass.empty());
   EXPECT_EQ(min_opts.daos_options.ec_cell_sz, 65536u);
   EXPECT_EQ(min_opts.daos_options.csum, "off");
-  EXPECT_EQ(min_opts.daos_options.obj_shards, 128u);
-  EXPECT_EQ(min_opts.daos_options.dkey_buckets, 128u);
+  EXPECT_EQ(min_opts.daos_options.obj_shards, 512u);
+  EXPECT_EQ(min_opts.daos_options.dkey_buckets, 32u);
   EXPECT_EQ(min_opts.daos_options.EffectivePool(), "p0");
   EXPECT_EQ(min_opts.daos_options.EffectiveContainer(), "c0");
 }
